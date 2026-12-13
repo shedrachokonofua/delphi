@@ -1,40 +1,14 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/logo-light.svg">
-    <img alt="Delphi" src="docs/logo-light.svg" width="360">
-  </picture>
-</p>
+# delphi
 
-<h3 align="center">
-  Self-hosted hybrid search, agent retrieval, and recommendations — in one Go binary and PostgreSQL 18.
-</h3>
+**Self-hosted hybrid search, agent retrieval, associative graph, Decision-Model Judge, and recommendations — in one Go binary and PostgreSQL 18.**
 
-<p align="center">
-  BM25 + split binary vectors · Associative graphs · Decision models · Recommendations · MCP
-</p>
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Go 1.26+](https://img.shields.io/badge/go-1.26%2B-00ADD8)](https://go.dev)
+[![OpenAPI 3.0.3 & 3.1](https://img.shields.io/badge/openapi-3.0.3%20%26%203.1-6BA539)](api/openapi-3.0.json)
 
-<p align="center">
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
-  <a href="https://go.dev"><img alt="Go 1.26+" src="https://img.shields.io/badge/go-1.26%2B-00ADD8"></a>
-  <a href="api/openapi-3.0.json"><img alt="OpenAPI 3.0.3 & 3.1" src="https://img.shields.io/badge/openapi-3.0.3%20%26%203.1-6BA539"></a>
-</p>
+**322.6 MiB** PG steady state (259k passages) · **37.8 ms** vector p95 · **99.6%** Recall@10 (25k real vectors)
 
-<p align="center">
-  <strong>322.6 MiB</strong> PG steady state (259k passages) &nbsp;·&nbsp;
-  <strong>37.8 ms</strong> vector p95 &nbsp;·&nbsp;
-  <strong>99.6%</strong> Recall@10 (25k real vectors)
-</p>
-
-<p align="center">
-  <a href="#quickstart">Quickstart</a> ·
-  <a href="#why-delphi">Why Delphi</a> ·
-  <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#api">API</a> ·
-  <a href="#clients">Clients</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="#development--testing">Testing</a>
-</p>
+[Quickstart](#quickstart) · [Why Delphi](#why-delphi) · [Benchmarks](#benchmarks) · [API](#api) · [Clients](#clients) · [Architecture](#architecture) · [Testing](#development--testing)
 
 ---
 
