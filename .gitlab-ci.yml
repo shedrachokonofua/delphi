@@ -1,26 +1,70 @@
+# Delphi CI pipeline (uses shared so/ci-templates@1 components).
 stages:
-  - test
+  - check
+  - build
   - publish
 
-variables:
-  GO_VERSION: "1.26"
+include:
+  - component: $CI_SERVER_FQDN/so/ci-templates/workflow@1
+  - component: $CI_SERVER_FQDN/so/ci-templates/nix-job@1
+    inputs:
+      job_name: check:go-and-openapi
+      stage: check
+      command: |
+        nix develop --command bash -c '
+          set -euo pipefail
+          go vet ./...
+          go test -race $(go list ./... | grep -v /internal/e2e)
+          go run ./cmd/delphi --dump-openapi-30 /tmp/openapi-3.0.json
+          diff -u api/openapi-3.0.json /tmp/openapi-3.0.json
+          gitleaks detect --no-banner --redact
+        '
+  - component: $CI_SERVER_FQDN/so/ci-templates/helm-chart@1
+    inputs:
+      job_prefix: chart
+      charts: chart
+      check_stage: check
+      publish_stage: publish
+      publish_needs: [check:go-and-openapi, chart:check, build:delphi]
+  - component: $CI_SERVER_FQDN/so/ci-templates/image@1
+    inputs:
+      job_name: build:delphi
+      stage: build
+      image_ref: "$CI_REGISTRY_IMAGE/delphi"
+      dockerfile: Dockerfile
+      platforms: "linux/amd64,linux/arm64"
+      branch_tag: latest
+      digest_var: DELPHI_IMAGE
+      needs: [check:go-and-openapi]
+  - component: $CI_SERVER_FQDN/so/ci-templates/image@1
+    inputs:
+      job_name: build:postgres
+      stage: build
+      image_ref: "$CI_REGISTRY_IMAGE/postgres"
+      context: ops/postgres
+      dockerfile: ops/postgres/Dockerfile
+      platforms: "linux/amd64"
+      branch_tag: latest
+      digest_var: DELPHI_POSTGRES_IMAGE
+      needs: [check:go-and-openapi]
+      rules:
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: [ops/postgres/**/*, .gitlab-ci.yml]
+        - if: $CI_COMMIT_TAG
+        - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+          changes: [ops/postgres/**/*]
 
-contract-and-tests:
-  stage: test
-  script:
-    - nix develop --command bash -c 'go test -race ./...'
-    - nix develop --command bash -c 'go run ./cmd/delphi --dump-openapi-30 api/openapi-3.0.json --dump-openapi-31 api/openapi-31.json'
-    - nix develop --command bash -c 'bash scripts/m0-codegen-gate.sh'
-    - nix develop --command bash -c 'gitleaks detect --no-banner --redact'
-
-publish-clients-and-chart:
+publish:clients:
   stage: publish
+  image: docker.io/nixos/nix:2.28.3@sha256:e623d73af9cac82d1b50784c83e0cf2a4b83bfd2cfe8d5b67809a2fc94e043ac
+  needs: [check:go-and-openapi, build:delphi]
+  interruptible: false
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/'
+  variables:
+    NIX_CONFIG: |
+      experimental-features = nix-command flakes
+      substituters = https://nix-cache.home.shdr.ch https://attic.home.shdr.ch/aether https://cache.nixos.org
+      trusted-public-keys = nix-cache.home.shdr.ch:BA5cmYbaozhF1DkvUP1pD1dTiV8B/xMv2HSj/ve5XmI= aether:sKnCiTyMC76DhWv4pS0/8qjABTey/YJ1fA/evBUn1Xc= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
   script:
-    - echo "Publish openapi-3.0.json (Generic), @so/delphi-client (GitLab npm), delphi-client (GitLab PyPI), Docker image, and Helm OCI chart"
-    - |
-      VER="${CI_COMMIT_TAG#v}"
-      curl --fail --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-        --upload-file api/openapi-3.0.json \
-        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/delphi-openapi/${VER}/openapi-3.0.json"
+    - nix develop --command bash -c 'bash scripts/publish-clients.sh'

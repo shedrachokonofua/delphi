@@ -16,8 +16,15 @@ import (
 	"github.com/jackc/pgx/v5"
 	pgvector "github.com/pgvector/pgvector-go"
 	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"gitlab.home.shdr.ch/so/delphi/internal/events"
 	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
+	"gitlab.home.shdr.ch/so/delphi/internal/judge"
 )
+
+// EvalExecutor runs an async eval_runs entry (wired from internal/eval to avoid import cycles).
+type EvalExecutor interface {
+	ExecuteEvalRun(ctx context.Context, runID uuid.UUID) error
+}
 
 // Embedder computes 1024-dim embeddings for a batch of input strings.
 type Embedder interface {
@@ -126,10 +133,14 @@ func (s *Scheduler) InteractiveActive() bool {
 	return s.activeInteractive.Load() > 0
 }
 
-// Worker processes CAS-leased async embedding jobs without holding DB connections across GPU calls.
+// Worker processes CAS-leased async embed, derived.* auto-tag, and eval jobs
+// without holding DB connections across GPU or external model calls.
 type Worker struct {
 	Store     *db.Store
 	Scheduler *Scheduler
+	Judges    map[string]judge.Judge
+	EvalExec  EvalExecutor
+	Publisher events.Publisher
 	PollEvery time.Duration
 	Logger    *slog.Logger
 }
@@ -141,7 +152,14 @@ func New(store *db.Store, sched *Scheduler, pollEvery time.Duration, logger *slo
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Worker{Store: store, Scheduler: sched, PollEvery: pollEvery, Logger: logger}
+	return &Worker{
+		Store:     store,
+		Scheduler: sched,
+		Judges:    map[string]judge.Judge{},
+		Publisher: events.Noop(),
+		PollEvery: pollEvery,
+		Logger:    logger,
+	}
 }
 
 func (w *Worker) Run(ctx context.Context) {
@@ -171,23 +189,23 @@ func (w *Worker) Run(ctx context.Context) {
 
 type leasedJob struct {
 	id            int64
+	jobKind       string
 	collectionID  int
-	generationID  int64
-	recordID      int64
-	epochSeq      int64
-	recordVersion int64
+	generationID  *int64
+	recordID      *int64
+	epochSeq      *int64
+	recordVersion *int64
 	leaseToken    uuid.UUID
-	setID         int64
+	payloadRaw    []byte
 }
 
-// ProcessOne claims one pending/expired-lease embed job, calls LiteLLM outside any DB tx,
-// and commits passage_bits + passage_vectors in a final CAS-fenced transaction.
+// ProcessOne claims one pending/expired-lease job (embed, tag, or eval), runs inference outside any DB tx,
+// and commits results in a final CAS-fenced transaction.
 func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 	leaseToken := uuid.New()
 	var job leasedJob
-	var payloadRaw []byte
 
-	// Phase 1: Acquire CAS lease (brief DB tx, released before GPU call)
+	// Phase 1: Acquire CAS lease (brief DB tx, released before GPU/HTTP call)
 	tx, err := w.Store.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -195,8 +213,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 	err = tx.QueryRow(ctx, `
 		WITH next_job AS (
 			SELECT id FROM jobs
-			WHERE job_kind = 'embed'
-			  AND (
+			WHERE (
 			    (status = 'pending' AND available_at <= now())
 			    OR (status = 'processing' AND lease_until < now())
 			  )
@@ -211,9 +228,9 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 		    attempts = attempts + 1
 		FROM next_job
 		WHERE j.id = next_job.id
-		RETURNING j.id, j.collection_id, j.generation_id, j.record_id, j.epoch_seq, j.record_version, j.payload`,
+		RETURNING j.id, j.job_kind, j.collection_id, j.generation_id, j.record_id, j.epoch_seq, j.record_version, j.payload`,
 		leaseToken,
-	).Scan(&job.id, &job.collectionID, &job.generationID, &job.recordID, &job.epochSeq, &job.recordVersion, &payloadRaw)
+	).Scan(&job.id, &job.jobKind, &job.collectionID, &job.generationID, &job.recordID, &job.epochSeq, &job.recordVersion, &job.payloadRaw)
 	if err != nil {
 		_ = tx.Rollback(ctx)
 		if err == pgx.ErrNoRows {
@@ -222,15 +239,32 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	job.leaseToken = leaseToken
+
+	if job.jobKind == "eval" {
+		_ = tx.Commit(ctx)
+		return true, w.processEvalJob(ctx, job)
+	}
+	if job.jobKind == "tag" {
+		_ = tx.Commit(ctx)
+		return true, w.processTagJob(ctx, job)
+	}
+
+	if job.generationID == nil || job.recordID == nil {
+		_, _ = tx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		_ = tx.Commit(ctx)
+		return true, nil
+	}
+	genID := *job.generationID
+	recID := *job.recordID
+
 	var payload struct {
 		SetID int64 `json:"set_id"`
 	}
-	_ = json.Unmarshal(payloadRaw, &payload)
-	job.setID = payload.SetID
+	_ = json.Unmarshal(job.payloadRaw, &payload)
 
 	// Read collection model + unembedded passages for this set
 	var colName, litellmModel string
-	if err := tx.QueryRow(ctx, `SELECT c.name, g.litellm_model FROM collections c JOIN embedding_generations g ON g.id = $2 WHERE c.id = $1`, job.collectionID, job.generationID).
+	if err := tx.QueryRow(ctx, `SELECT c.name, g.litellm_model FROM collections c JOIN embedding_generations g ON g.id = $2 WHERE c.id = $1`, job.collectionID, genID).
 		Scan(&colName, &litellmModel); err != nil {
 		_ = tx.Rollback(ctx)
 		return true, err
@@ -238,9 +272,11 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 
 	recTable := fmt.Sprintf("records_c%d", job.collectionID)
 	pasTable := fmt.Sprintf("passages_c%d", job.collectionID)
-	bitsTable := fmt.Sprintf("passage_bits_g%d", job.generationID)
-	vecTable := fmt.Sprintf("passage_vectors_g%d", job.generationID)
+	bitsTable := fmt.Sprintf("passage_bits_g%d", genID)
+	vecTable := fmt.Sprintf("passage_vectors_g%d", genID)
 
+	var externalID string
+	var recVer, recWriteSeq int64
 	var title *string
 	var groupKey, k1, k2 *string
 	var occurredAt, validFrom, validUntil *time.Time
@@ -249,15 +285,14 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 	var recDeleted bool
 	var curSetID *int64
 	if err := tx.QueryRow(ctx, fmt.Sprintf(`
-		SELECT title, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags, deleted, current_set_id
-		FROM %s WHERE id = $1`, recTable), job.recordID,
-	).Scan(&title, &groupKey, &occurredAt, &validFrom, &validUntil, &k1, &k2, &b1, &tags, &recDeleted, &curSetID); err != nil {
+		SELECT external_id, version, write_seq, title, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags, deleted, current_set_id
+		FROM %s WHERE id = $1`, recTable), recID,
+	).Scan(&externalID, &recVer, &recWriteSeq, &title, &groupKey, &occurredAt, &validFrom, &validUntil, &k1, &k2, &b1, &tags, &recDeleted, &curSetID); err != nil {
 		_ = tx.Rollback(ctx)
 		return true, err
 	}
 
-	if recDeleted || curSetID == nil || (job.setID > 0 && *curSetID != job.setID) {
-		// Stale job — discard atomically with lease CAS
+	if recDeleted || curSetID == nil || (payload.SetID > 0 && *curSetID != payload.SetID) {
 		_, _ = tx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
 		_ = tx.Commit(ctx)
 		return true, nil
@@ -274,7 +309,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 		FROM %s p
 		LEFT JOIN %s v ON v.generation_id = $2 AND v.passage_id = p.id
 		WHERE p.set_id = $1 AND v.passage_id IS NULL
-		ORDER BY p.chunk_index`, pasTable, vecTable), targetSetID, job.generationID)
+		ORDER BY p.chunk_index`, pasTable, vecTable), targetSetID, genID)
 	if err != nil {
 		_ = tx.Rollback(ctx)
 		return true, err
@@ -306,16 +341,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 		}
 		vecs, err := w.Scheduler.Embedder.Embed(ctx, litellmModel, inputs)
 		if err != nil {
-			// Release back to pending with backoff ONLY if our lease is still active
-			_, _ = w.Store.Pool.Exec(ctx, `
-				UPDATE jobs
-				SET status = CASE WHEN attempts >= 5 THEN 'failed' ELSE 'pending' END,
-				    last_error = $3,
-				    lease_token = NULL,
-				    lease_until = NULL,
-				    available_at = now() + (attempts * interval '5 seconds')
-				WHERE id = $1 AND lease_token = $2`,
-				job.id, job.leaseToken, err.Error())
+			w.failJob(ctx, job.id, job.leaseToken, err.Error())
 			return true, fmt.Errorf("embed job %d (%s): %w", job.id, colName, err)
 		}
 
@@ -326,7 +352,6 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 		}
 		defer pubTx.Rollback(ctx)
 
-		// Verify lease still owned, record still at exact (epoch_seq, version, NOT deleted, current_set_id), and generation active/building!
 		var stillValid bool
 		if err := pubTx.QueryRow(ctx, fmt.Sprintf(`
 			SELECT EXISTS (
@@ -346,7 +371,6 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 			return true, err
 		}
 		if !stillValid {
-			// Lost lease or superseded by newer write — silently discard obsolete embeddings!
 			return true, nil
 		}
 
@@ -363,7 +387,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 				INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags)
 				VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12)
 				ON CONFLICT (generation_id, passage_id) DO NOTHING`, bitsTable),
-				job.generationID, pp.id, job.recordID, bits, groupKey, occurredAt, validFrom, validUntil, k1, k2, b1, tags,
+				genID, pp.id, recID, bits, groupKey, occurredAt, validFrom, validUntil, k1, k2, b1, tags,
 			); err != nil {
 				return true, fmt.Errorf("publish passage_bits: %w", err)
 			}
@@ -371,7 +395,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 				INSERT INTO %s (generation_id, passage_id, chunk_input_hash, embedding)
 				VALUES ($1,$2,$3,$4)
 				ON CONFLICT (generation_id, passage_id) DO NOTHING`, vecTable),
-				job.generationID, pp.id, pp.inputHash, hv,
+				genID, pp.id, pp.inputHash, hv,
 			); err != nil {
 				return true, fmt.Errorf("publish passage_vectors: %w", err)
 			}
@@ -383,10 +407,143 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 		if err := pubTx.Commit(ctx); err != nil {
 			return true, err
 		}
+
+		if w.Publisher != nil {
+			w.Publisher.PublishRecordIndexed(events.RecordIndexedEvent{
+				Collection:    colName,
+				ExternalID:    externalID,
+				Version:       recVer,
+				WriteSeq:      recWriteSeq,
+				Deleted:       false,
+				SemanticReady: true,
+			})
+		}
 		return true, nil
 	}
 
-	// Nothing left to embed — CAS-delete job
 	_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
 	return true, nil
+}
+
+func (w *Worker) processEvalJob(ctx context.Context, job leasedJob) error {
+	if w.EvalExec == nil {
+		w.failJob(ctx, job.id, job.leaseToken, "eval executor not configured")
+		return nil
+	}
+	var p struct {
+		RunID string `json:"run_id"`
+	}
+	_ = json.Unmarshal(job.payloadRaw, &p)
+	runID, err := uuid.Parse(p.RunID)
+	if err != nil {
+		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		return err
+	}
+	if err := w.EvalExec.ExecuteEvalRun(ctx, runID); err != nil {
+		w.failJob(ctx, job.id, job.leaseToken, err.Error())
+		return err
+	}
+	_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+	return nil
+}
+
+// processTagJob executes a declarative derived.* classifier (Choice/Noul) via an authorized Judge
+// and stores provenance strictly inside records.derived[name] without mutating authoritative source fields.
+func (w *Worker) processTagJob(ctx context.Context, job leasedJob) error {
+	if job.recordID == nil {
+		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		return nil
+	}
+	var tg db.AutoTaggerConfig
+	if err := json.Unmarshal(job.payloadRaw, &tg); err != nil {
+		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		return err
+	}
+	var egressAllowed bool
+	if err := w.Store.Pool.QueryRow(ctx, `SELECT egress_allowed FROM collections WHERE id = $1`, job.collectionID).Scan(&egressAllowed); err != nil {
+		return err
+	}
+	j := w.Judges[tg.Provider]
+	if j == nil {
+		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("unknown tagger provider %q", tg.Provider))
+		return nil
+	}
+	if j.RequiresEgress() && !egressAllowed {
+		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("provider %q blocked by egress_allowed=false", tg.Provider))
+		return nil
+	}
+	cls, ok := j.(judge.Classifier)
+	if !ok {
+		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("provider %q does not implement Classifier", tg.Provider))
+		return nil
+	}
+
+	recTable := fmt.Sprintf("records_c%d", job.collectionID)
+	var title, body *string
+	var deleted bool
+	var recVer int64
+	if err := w.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT title, body, deleted, version FROM %s WHERE id = $1`, recTable), *job.recordID).
+		Scan(&title, &body, &deleted, &recVer); err != nil {
+		return err
+	}
+	if deleted {
+		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		return nil
+	}
+	txt := ""
+	if title != nil {
+		txt = *title + "\n"
+	}
+	if body != nil {
+		txt += *body
+	}
+	res, err := cls.Classify(ctx, judge.ClassifyRequest{Text: txt, Question: tg.Question, Options: tg.Options})
+	if err != nil {
+		w.failJob(ctx, job.id, job.leaseToken, err.Error())
+		return err
+	}
+
+	derivedEntry, _ := json.Marshal(map[string]any{
+		tg.Name: map[string]any{
+			"label":          res.Label,
+			"confidence":     res.Confidence,
+			"model_rev":      res.ModelRev,
+			"rubric_rev":     tg.RubricRev,
+			"source_version": recVer,
+		},
+	})
+	pubTx, err := w.Store.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer pubTx.Rollback(ctx)
+
+	var valid bool
+	_ = pubTx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT EXISTS (
+			SELECT 1 FROM jobs j JOIN %s r ON r.id = j.record_id
+			WHERE j.id = $1 AND j.lease_token = $2 AND r.epoch_seq = j.epoch_seq AND r.version = j.record_version AND NOT r.deleted
+		)`, recTable), job.id, job.leaseToken).Scan(&valid)
+	if !valid {
+		return nil
+	}
+	if _, err := pubTx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET derived = derived || $2::jsonb, updated_at = now() WHERE id = $1`, recTable), *job.recordID, derivedEntry); err != nil {
+		return err
+	}
+	if _, err := pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken); err != nil {
+		return err
+	}
+	return pubTx.Commit(ctx)
+}
+
+func (w *Worker) failJob(ctx context.Context, id int64, leaseToken uuid.UUID, msg string) {
+	_, _ = w.Store.Pool.Exec(ctx, `
+		UPDATE jobs
+		SET status = CASE WHEN attempts >= 5 THEN 'failed' ELSE 'pending' END,
+		    last_error = $3,
+		    lease_token = NULL,
+		    lease_until = NULL,
+		    available_at = now() + (attempts * interval '5 seconds')
+		WHERE id = $1 AND lease_token = $2`,
+		id, leaseToken, msg)
 }

@@ -14,10 +14,14 @@ import (
 	"gitlab.home.shdr.ch/so/delphi/internal/api"
 	"gitlab.home.shdr.ch/so/delphi/internal/auth"
 	"gitlab.home.shdr.ch/so/delphi/internal/config"
+	"gitlab.home.shdr.ch/so/delphi/internal/contextasm"
 	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"gitlab.home.shdr.ch/so/delphi/internal/eval"
+	"gitlab.home.shdr.ch/so/delphi/internal/events"
 	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
-	delphimcp "gitlab.home.shdr.ch/so/delphi/internal/mcp"
 	"gitlab.home.shdr.ch/so/delphi/internal/judge"
+	delphimcp "gitlab.home.shdr.ch/so/delphi/internal/mcp"
+	"gitlab.home.shdr.ch/so/delphi/internal/recommend"
 	"gitlab.home.shdr.ch/so/delphi/internal/search"
 	"gitlab.home.shdr.ch/so/delphi/internal/worker"
 )
@@ -30,7 +34,6 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	cfg := config.LoadFromEnv()
 
-	// Schema dump mode does not require DB or OIDC connectivity.
 	if *dump30 != "" || *dump31 != "" {
 		srv := &api.Server{}
 		_, humaAPI := srv.Handler()
@@ -76,6 +79,13 @@ func main() {
 	}
 	defer store.Close()
 
+	pub, err := events.ConnectNATS(cfg.NATSURL, cfg.NATSTLSCert, cfg.NATSTLSKey, cfg.NATSTLSCACert, logger)
+	if err != nil {
+		logger.Error("connect nats", "err", err)
+		os.Exit(1)
+	}
+	defer pub.Close()
+
 	verifier, err := auth.NewMultiIssuerVerifier(ctx, cfg.OIDCIssuers, cfg.AdminSubjects, cfg.AllowInsecureDev)
 	if err != nil {
 		logger.Error("init oidc verifiers", "err", err)
@@ -83,24 +93,42 @@ func main() {
 	}
 	authz := &auth.Authorizer{Store: store, Verifier: verifier}
 
+	// Single AI gateway: ALL local & external model calls pass through LiteLLM using one virtual key!
 	embedder := worker.NewLiteLLMEmbedder(cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey)
 	sched := worker.NewScheduler(embedder)
-	ing := ingest.NewService(store)
+
 	localJudge := judge.NewLocalRerankJudge(cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, cfg.RerankModel)
-	eng := search.NewEngine(store, sched, localJudge)
+	geminiJudge := judge.NewGeminiDecisionJudge(cfg.LiteLLMBaseURL+cfg.GeminiDecisionPath, cfg.LiteLLMAPIKey, cfg.GeminiDecisionModel, true)
+	jevJudge := judge.NewTypeSafeJevJudge(cfg.LiteLLMBaseURL+cfg.TypeSafeJevPath, cfg.LiteLLMAPIKey, cfg.TypeSafeJevVersion)
+
+	ing := ingest.NewService(store, pub)
+	eng := search.NewEngine(store, sched, localJudge, geminiJudge, jevJudge)
+	ctxAsm := contextasm.New(store)
+	evalSvc := eval.NewService(store, eng)
+	recEng := recommend.NewEngine(store, localJudge, geminiJudge, jevJudge)
 
 	if cfg.WorkerEnabled {
 		w := worker.New(store, sched, cfg.WorkerPollEvery, logger)
+		w.Judges = map[string]judge.Judge{
+			localJudge.Name():  localJudge,
+			geminiJudge.Name(): geminiJudge,
+			jevJudge.Name():    jevJudge,
+		}
+		w.EvalExec = evalSvc
+		w.Publisher = pub
 		go w.Run(ctx)
-		logger.Info("async CAS-leased embed worker started", "poll", cfg.WorkerPollEvery)
+		logger.Info("async CAS-leased worker started (embed + derived.* tag + eval)", "poll", cfg.WorkerPollEvery)
 	}
 
-	mcpHandler := delphimcp.NewHandler(store, authz, ing, eng)
+	mcpHandler := delphimcp.NewHandler(store, authz, ing, eng, ctxAsm)
 	apiSrv := &api.Server{
 		Store:       store,
 		Auth:        authz,
 		Ingest:      ing,
 		Search:      eng,
+		Context:     ctxAsm,
+		Eval:        evalSvc,
+		Recommend:   recEng,
 		EmbedModel:  cfg.EmbedModelID,
 		LiteLLMMod:  cfg.EmbedModel,
 		MaxBatchB:   cfg.MaxBatchBytes,
@@ -122,7 +150,11 @@ func main() {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
-	logger.Info("delphi server listening", "addr", cfg.ListenAddr, "embed_model", cfg.EmbedModel, "rerank_model", cfg.RerankModel)
+	logger.Info("delphi server listening",
+		"addr", cfg.ListenAddr,
+		"litellm", cfg.LiteLLMBaseURL,
+		"nats_enabled", cfg.NATSURL != "",
+	)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		logger.Error("http server error", "err", err)
 		os.Exit(1)

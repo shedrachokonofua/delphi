@@ -1,0 +1,398 @@
+package recommend
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"time"
+
+	pgvector "github.com/pgvector/pgvector-go"
+	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"gitlab.home.shdr.ch/so/delphi/internal/filter"
+	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
+	"gitlab.home.shdr.ch/so/delphi/internal/judge"
+)
+
+var ErrBadRequest = errors.New("bad request")
+
+// Request drives unified personal recommendations over the exact same indexed corpus.
+// Starts clean with stateless positive_ids/negative_ids + durable feedback profile + MMR + novelty + taste_rubric Judge.
+type Request struct {
+	PositiveExternalIDs []string
+	NegativeExternalIDs []string
+	UseFeedbackProfile  bool    // pull caller's durable positive/negative signals from feedback_events
+	Issuer              string
+	Subject             string
+	FilterExpr          *string
+	Where               *filter.Node
+	Limit               int
+	MMRDiversity        float64 // 0.0 = pure relevance, 0.5 = balanced, 1.0 = max diversity
+	Novelty             float64 // 0.0..1.0 exploration boost for less-obvious neighbors
+	TasteRubric         *string // optional plain-English taste rubric scored by Judge!
+	JudgeProvider       string  // pinned/authorized provider (e.g. local_rerank | gemini_decision | typesafe_jev)
+	ExcludeSeeds        bool
+}
+
+type Item struct {
+	RecordExternalID string            `json:"record_external_id"`
+	Score            float64           `json:"score"`
+	Cosine           float64           `json:"cosine"`
+	RubricScore      *float64          `json:"rubric_score,omitempty"`
+	Title            *string           `json:"title,omitempty"`
+	Snippet          *string           `json:"snippet,omitempty"`
+	Fields           map[string]string `json:"fields,omitempty"`
+}
+
+type RecommendResult struct {
+	Collection      string `json:"collection"`
+	Items           []Item `json:"items" nullable:"false"`
+	PositiveSeeds   int    `json:"positive_seeds"`
+	NegativeSeeds   int    `json:"negative_seeds"`
+	RubricApplied   bool   `json:"rubric_applied"`
+	TimingTotalMs   int    `json:"timing_total_ms"`
+}
+
+type Engine struct {
+	Store  *db.Store
+	Judges map[string]judge.Judge
+}
+
+func NewEngine(store *db.Store, judges ...judge.Judge) *Engine {
+	jm := map[string]judge.Judge{}
+	for _, j := range judges {
+		if j != nil {
+			jm[j.Name()] = j
+		}
+	}
+	return &Engine{Store: store, Judges: jm}
+}
+
+func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request) (*RecommendResult, error) {
+	t0 := time.Now()
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	lambda := 1.0 - math.Max(0, math.Min(1, req.MMRDiversity))
+	if req.MMRDiversity == 0 {
+		lambda = 0.75 // balanced MMR default
+	}
+
+	posIDs := append([]string{}, req.PositiveExternalIDs...)
+	negIDs := append([]string{}, req.NegativeExternalIDs...)
+
+	// Optionally merge durable user feedback signals (save/thumbs_up/read vs dismiss/thumbs_down)
+	if req.UseFeedbackProfile && req.Issuer != "" && req.Subject != "" {
+		rows, err := e.Store.Pool.Query(ctx, `
+			SELECT record_external_id, sum(weight) AS w
+			FROM feedback_events
+			WHERE issuer = $1 AND subject = $2 AND collection_id = $3
+			GROUP BY record_external_id
+			ORDER BY max(created_at) DESC
+			LIMIT 50`, req.Issuer, req.Subject, col.ID)
+		if err == nil {
+			for rows.Next() {
+				var ext string
+				var w float64
+				if err := rows.Scan(&ext, &w); err == nil {
+					if w > 0 {
+						posIDs = append(posIDs, ext)
+					} else if w < 0 {
+						negIDs = append(negIDs, ext)
+					}
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	if len(posIDs) == 0 {
+		return nil, fmt.Errorf("%w: at least one positive seed (or prior positive feedback) is required", ErrBadRequest)
+	}
+
+	// Fetch stored FP16 vectors for positive & negative seeds
+	posVecs, err := e.loadRecordVectors(ctx, col, posIDs)
+	if err != nil {
+		return nil, err
+	}
+	if len(posVecs) == 0 {
+		return nil, fmt.Errorf("%w: none of the positive seed records have embeddings yet", ErrBadRequest)
+	}
+	negVecs, _ := e.loadRecordVectors(ctx, col, negIDs)
+
+	// Build Rocchio-style taste query vector: norm(mean(pos) - 0.5 * mean(neg))
+	targetVec := make([]float32, 1024)
+	for _, v := range posVecs {
+		for i := range min(len(v), 1024) {
+			targetVec[i] += v[i] / float32(len(posVecs))
+		}
+	}
+	if len(negVecs) > 0 {
+		for _, v := range negVecs {
+			for i := range min(len(v), 1024) {
+				targetVec[i] -= 0.5 * v[i] / float32(len(negVecs))
+			}
+		}
+	}
+	normalizeVec(targetVec)
+
+	// Compile optional filter
+	rootFilter := req.Where
+	if req.FilterExpr != nil && *req.FilterExpr != "" {
+		parsed, err := filter.ParseExpression(*req.FilterExpr, col.FieldSchema)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrBadRequest, err)
+		}
+		rootFilter = parsed
+	}
+	compiled, err := filter.Compile(col, rootFilter, nil, "", nil, "b", "r", 4)
+	if err != nil {
+		return nil, err
+	}
+
+	excludeSet := map[string]bool{}
+	if req.ExcludeSeeds {
+		for _, id := range posIDs {
+			excludeSet[id] = true
+		}
+		for _, id := range negIDs {
+			excludeSet[id] = true
+		}
+	}
+
+	bitsStr := ingest.BinaryQuantize(targetVec)
+	hv := pgvector.NewHalfVector(targetVec)
+	fromBits := fmt.Sprintf("FROM %s b", col.BitsTable())
+	if compiled.NeedsRecordsJoin {
+		fromBits = fmt.Sprintf("FROM %s b JOIN %s r ON r.id = b.record_id", col.BitsTable(), col.RecordsTable())
+	}
+
+	poolSize := max(limit*4, 60)
+	sql := fmt.Sprintf(`
+		WITH cand AS MATERIALIZED (
+			SELECT b.passage_id
+			%s
+			WHERE (%s)
+			ORDER BY b.bits <~> $1::bit(1024)
+			LIMIT $3
+		),
+		rescored AS (
+			SELECT v.passage_id, v.embedding, (1.0 - (v.embedding <=> $2)) AS cosine
+			FROM cand c
+			JOIN %s v ON v.generation_id = %d AND v.passage_id = c.passage_id
+			ORDER BY v.embedding <=> $2
+			LIMIT %d
+		)
+		SELECT DISTINCT ON (r.id)
+		       r.external_id, r.title, COALESCE(r.body,''), r.fields, rs.embedding, rs.cosine
+		FROM rescored rs
+		JOIN %s p ON p.id = rs.passage_id
+		JOIN %s r ON r.id = p.record_id
+		WHERE NOT r.deleted
+		ORDER BY r.id, rs.cosine DESC`,
+		fromBits, compiled.SQL, col.VectorsTable(), col.ActiveGeneration, poolSize*2,
+		col.PassagesTable(), col.RecordsTable(),
+	)
+	args := append([]any{bitsStr, hv, 480}, compiled.Args...)
+
+	rows, err := e.Store.Pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type recCand struct {
+		ext         string
+		title       *string
+		body        string
+		fields      map[string]string
+		vec         []float32
+		cosine      float64
+		rubricScore *float64
+		rel         float64
+	}
+	var cands []recCand
+	for rows.Next() {
+		var ext, body string
+		var title *string
+		var fieldsRaw []byte
+		var emb pgvector.HalfVector
+		var cos float64
+		if err := rows.Scan(&ext, &title, &body, &fieldsRaw, &emb, &cos); err != nil {
+			return nil, err
+		}
+		if excludeSet[ext] {
+			continue
+		}
+		flds := map[string]string{}
+		_ = json.Unmarshal(fieldsRaw, &flds)
+		v := emb.Slice()
+		normalizeVec(v)
+		// Apply novelty modulation: gently penalize near-clone cosine > 0.96 when novelty > 0
+		rel := cos
+		if req.Novelty > 0 && cos > 0.92 {
+			rel -= req.Novelty * (cos - 0.92) * 2.0
+		}
+		cands = append(cands, recCand{ext: ext, title: title, body: body, fields: flds, vec: v, cosine: cos, rel: rel})
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].rel > cands[j].rel })
+	if len(cands) > poolSize {
+		cands = cands[:poolSize]
+	}
+
+	// Optional Decision-Model Taste-Rubric Scoring (zero-shot personal curation!)
+	rubricApplied := false
+	if req.TasteRubric != nil && *req.TasteRubric != "" && len(cands) > 0 {
+		prov := req.JudgeProvider
+		if prov == "" {
+			prov = "local_rerank"
+		}
+		if j := e.Judges[prov]; j != nil {
+			if j.RequiresEgress() && !col.EgressAllowed {
+				return nil, fmt.Errorf("%w: taste_rubric judge %q blocked by egress_allowed=false", ErrBadRequest, prov)
+			}
+			jc := make([]judge.Candidate, 0, min(len(cands), 40))
+			for i, c := range cands {
+				if i >= 40 {
+					break
+				}
+				txt := c.body
+				if c.title != nil {
+					txt = *c.title + "\n" + txt
+				}
+				jc = append(jc, judge.Candidate{Key: c.ext, Text: txt})
+			}
+			if jResp, err := j.Score(ctx, judge.ScoreRequest{
+				Query:         "Match user taste profile",
+				Criteria:      *req.TasteRubric,
+				Mode:          "rubric",
+				Candidates:    jc,
+				MaxCandidates: 40,
+				MaxTokens:     16000,
+				DeadlineMs:    4000,
+			}); err == nil {
+				rubricApplied = true
+				for i := range cands {
+					if sc, ok := jResp.Scores[cands[i].ext]; ok {
+						rs := sc.RawScore
+						cands[i].rubricScore = &rs
+						cands[i].rel = 0.65*rs + 0.35*cands[i].rel
+					}
+				}
+			}
+		}
+	}
+
+	// Maximal Marginal Relevance (MMR) greedy selection so feeds never collapse into near-duplicates!
+	selected := make([]recCand, 0, min(limit, len(cands)))
+	used := make([]bool, len(cands))
+	for len(selected) < limit && len(selected) < len(cands) {
+		bestIdx := -1
+		bestMMR := -1e9
+		for i, c := range cands {
+			if used[i] {
+				continue
+			}
+			maxSim := 0.0
+			for _, sel := range selected {
+				sim := dotVec(c.vec, sel.vec)
+				if sim > maxSim {
+					maxSim = sim
+				}
+			}
+			mmr := lambda*c.rel - (1.0-lambda)*maxSim
+			if mmr > bestMMR {
+				bestMMR = mmr
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		used[bestIdx] = true
+		selected = append(selected, cands[bestIdx])
+	}
+
+	items := make([]Item, 0, len(selected))
+	for _, s := range selected {
+		snip := s.body
+		if len(snip) > 240 {
+			snip = snip[:240] + "..."
+		}
+		items = append(items, Item{
+			RecordExternalID: s.ext,
+			Score:            s.rel,
+			Cosine:           s.cosine,
+			RubricScore:      s.rubricScore,
+			Title:            s.title,
+			Snippet:          &snip,
+			Fields:           s.fields,
+		})
+	}
+
+	return &RecommendResult{
+		Collection:    col.Name,
+		Items:         items,
+		PositiveSeeds: len(posVecs),
+		NegativeSeeds: len(negVecs),
+		RubricApplied: rubricApplied,
+		TimingTotalMs: int(time.Since(t0).Milliseconds()),
+	}, nil
+}
+
+func (e *Engine) loadRecordVectors(ctx context.Context, col *db.Collection, extIDs []string) ([][]float32, error) {
+	if len(extIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
+		SELECT DISTINCT ON (r.external_id) v.embedding
+		FROM %s r
+		JOIN %s p ON p.set_id = r.current_set_id
+		JOIN %s v ON v.generation_id = $2 AND v.passage_id = p.id
+		WHERE r.external_id = ANY($1) AND NOT r.deleted
+		ORDER BY r.external_id, p.chunk_index ASC`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable()),
+		extIDs, col.ActiveGeneration)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][]float32
+	for rows.Next() {
+		var hv pgvector.HalfVector
+		if err := rows.Scan(&hv); err == nil {
+			v := hv.Slice()
+			normalizeVec(v)
+			out = append(out, v)
+		}
+	}
+	return out, rows.Err()
+}
+
+func normalizeVec(v []float32) {
+	var sum float64
+	for _, x := range v {
+		sum += float64(x * x)
+	}
+	if sum == 0 {
+		return
+	}
+	inv := float32(1.0 / math.Sqrt(sum))
+	for i := range v {
+		v[i] *= inv
+	}
+}
+
+func dotVec(a, b []float32) float64 {
+	n := min(len(a), len(b))
+	var s float64
+	for i := range n {
+		s += float64(a[i] * b[i])
+	}
+	return s
+}

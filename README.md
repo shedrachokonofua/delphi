@@ -148,30 +148,33 @@ POST /v1/collections/mnemo.messages/search
 3. `POST .../sessions/{id}/commit` — validates `expected_count`, enforces `max_delete_pct` mass-delete guard, and tombstones **only** rows with `write_seq <= start_write_seq` (concurrent writes are never deleted).
 
 ### 4. Read-Only MCP (`/mcp`, Streamable HTTP)
-Exposes `list_collections`, `search` (default `view: "compact"`), and `get_record` (plus `get_context` in M1.5) over Streamable HTTP with per-caller OIDC / RFC 8693 token exchange.
+Exposes `list_collections`, `search` (single-collection or federated, default `view: "compact"`), `get_record`, and `get_context` over Streamable HTTP with per-caller OIDC / RFC 8693 token exchange.
 
 ---
 
-## Auto-Generated Clients (Zero Hand-Maintained SDKs)
+## Auto-Generated Clients & Package Registry (Zero Hand-Maintained SDKs)
 
-`delphi` serves both `/openapi.json` (3.1) and `/openapi-3.0.json` (3.0.3-safe subset with zero `oneOf`/`prefixItems` and decimal-string 64-bit fences):
+`delphi` serves both `/openapi.json` (3.1) and `/openapi-3.0.json` (3.0.3-safe subset with zero `oneOf`/`prefixItems` and decimal-string 64-bit fences), and publishes versioned client artifacts to the GitLab Package Registry on every `vX.Y.Z` tag:
 
-- **Go:** `oapi-codegen`
-- **TypeScript (Node & Browser):** `openapi-typescript` + `openapi-fetch`
-- **Python:** `openapi-python-client`
-- **Rust:** `progenitor`
-- **Elixir:** `oapi_generator`
+- **OpenAPI Spec:** GitLab Generic Package Registry (`delphi-openapi/<ver>/openapi-3.0.json`)
+- **TypeScript (Node & Browser):** `@so/delphi-client` on GitLab npm Registry (`openapi-typescript` + `openapi-fetch`)
+- **Python:** `delphi-client` on GitLab PyPI Registry (`openapi-python-client`)
+- **Go:** Native Go module + `oapi-codegen`
+- **Rust (`progenitor`) & Elixir (`oapi_generator`):** Generate directly from the versioned OpenAPI 3.0.3 spec
 
 Run `nix develop --command task m0:codegen` to regenerate, strictly compile/typecheck, and live-roundtrip all five clients in one command.
 
 ---
 
-## Roadmap
+## Platform Status
 
-- **M0 (Done):** 5-language OpenAPI 3.0.3 contract gate, live LiteLLM/`llama-swap` reranker + steering probes, 259k-row PG 18 3-way showdown (`37.8ms` split exact, `99.6%` real `qwen3-embedding:0.6b` Recall@10, `3.5ms` BM25, `322 MiB` RAM).
-- **M1 (In Progress):** Core Go server, multi-issuer OIDC + `collection_grants` + CORS, LIST partition & leaf-FK controller, versioned ingest/batch/reconcile + chunker + CAS-leased P0/P1/P2 worker, hybrid search + filter compiler + facets + `group_by` + 2-hop PPR graph + `local_rerank` `Judge`, read-only `/mcp`, Helm chart, and first migrations (`x-bridge` → `orion` Notes).
-- **M1.5:** Opt-in Decision-Model `Judge` plugins (`gemini-decision-1` via GCP WIF + `typesafe_jev` behind admin `egress_allowed`), `delphi.record.indexed` NATS JetStream events, durable feedback + async `/eval`, tree-aware `/context`, and embedded Search Playground & Eval UI.
-- **M2:** Blue/green generation lifecycle (`/generations`, `/promote`, instant `DETACH CONCURRENTLY`), federated `/v1/search/federated`, multimodal ingest (`qwen3.8-flash-next` / `qwen3-asr-0.6b` + `Qwen3-VL-Embedding-2B`), `derived.*` auto-taggers, unified `/recommend`, and heavy migrations (`pharos` → `mnemo` RAG & Inbox).
+All core capabilities are implemented and verified end-to-end against live PG 18 (`go test -race ./internal/e2e` — 15 stages, `1.4s`) and the 5-language OpenAPI contract gate:
+
+- **M0 Benchmarks & Contract (Done):** 5-language OpenAPI 3.0.3 codegen gate (`Go`, `TypeScript`, `Python`, `Rust`, `Elixir`), live LiteLLM/`llama-swap` reranker + steering probes, 259k-row PG 18 3-way showdown (`37.8ms` split exact, `99.6%` real `qwen3-embedding:0.6b` Recall@10, `3.5ms` BM25, `322 MiB` RAM).
+- **Core Search, Ingest & Authz (Done):** Multi-issuer OIDC + `collection_grants` + CORS, LIST partition & leaf-FK controller, versioned ingest/batch/reconcile + metadata-only zero-embed reuse + chunker + CAS-leased P0/P1/P2 worker, hybrid search + filter compiler + facets + `group_by` + 2-hop PPR graph + `local_rerank` `Judge`, read-only `/mcp`, Helm chart.
+- **Decision Models, Eval, Context, Events & UI (Done):** Single-gateway LiteLLM passthrough for opt-in Decision-Model `Judge` & `Classifier` plugins (`gemini-decision-1` + `typesafe_jev`, strictly gated by admin `egress_allowed`), `delphi.record.indexed.<collection>` `aether-nats` JetStream events (`step-ca` mTLS), durable `/feedback` + async `/eval`, tree-aware `/context`, and embedded Search Playground / Recommend / Eval UI at `/`.
+- **Generations, Federated Search, Auto-Taggers & Recommend (Done):** Blue/green `/generations` lifecycle (`create` + P2 backfill + atomic `/promote` + instant `DETACH PARTITION CONCURRENTLY`), `/v1/search/federated` with `egress_allowed` intersection, `derived.*` auto-taggers, and unified `/recommend` (Rocchio + MMR + novelty + optional taste rubric).
+- **Next:** Aether OpenTofu provisioning (`tofu/identity` + `tofu/k8s-apps/delphi.tf` + LiteLLM passthrough & virtual key) and workload migrations (`x-bridge` → `orion` Notes → `pharos` → `mnemo`).
 
 ---
 

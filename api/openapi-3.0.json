@@ -1,6 +1,87 @@
 {
   "components": {
     "schemas": {
+      "AncestorItem": {
+        "additionalProperties": false,
+        "properties": {
+          "excerpt": {
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "token_count": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "external_id",
+          "excerpt",
+          "token_count"
+        ],
+        "type": "object"
+      },
+      "AutoTaggerConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "rubric_rev": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "provider",
+          "question",
+          "rubric_rev"
+        ],
+        "type": "object"
+      },
+      "AutoTaggersResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/AutoTaggersResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "taggers": {
+            "items": {
+              "$ref": "#/components/schemas/AutoTaggerConfig"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "collection",
+          "taggers"
+        ],
+        "type": "object"
+      },
       "BatchItemStatus": {
         "additionalProperties": false,
         "properties": {
@@ -75,6 +156,76 @@
         ],
         "type": "object"
       },
+      "ChunkItem": {
+        "additionalProperties": false,
+        "properties": {
+          "chunk_id": {
+            "type": "string"
+          },
+          "chunk_index": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "is_center": {
+            "type": "boolean"
+          },
+          "provenance": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "text": {
+            "type": "string"
+          },
+          "token_count": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "chunk_id",
+          "chunk_index",
+          "text",
+          "token_count",
+          "is_center"
+        ],
+        "type": "object"
+      },
+      "CollectionStatusDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "hit_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "latency_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "degraded",
+              "error"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "status",
+          "hit_count",
+          "latency_ms"
+        ],
+        "type": "object"
+      },
       "CollectionSummary": {
         "additionalProperties": false,
         "properties": {
@@ -145,6 +296,144 @@
         ],
         "type": "object"
       },
+      "ContextRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ContextRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "chunk_id": {
+            "type": "string"
+          },
+          "expand_neighbors": {
+            "format": "int64",
+            "maximum": 5,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "include_parent": {
+            "type": "boolean"
+          },
+          "max_parent_depth": {
+            "format": "int64",
+            "maximum": 4,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_tokens": {
+            "format": "int64",
+            "maximum": 32000,
+            "minimum": 128,
+            "type": "integer"
+          },
+          "record_external_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "record_external_id"
+        ],
+        "type": "object"
+      },
+      "ContextResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ContextResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "ancestors": {
+            "items": {
+              "$ref": "#/components/schemas/AncestorItem"
+            },
+            "type": "array"
+          },
+          "chunks": {
+            "items": {
+              "$ref": "#/components/schemas/ChunkItem"
+            },
+            "type": "array"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "record_external_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "total_tokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "collection",
+          "record_external_id",
+          "ancestors",
+          "chunks",
+          "total_tokens",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "CreateGenerationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/CreateGenerationRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "chunker_version": {
+            "type": "string"
+          },
+          "embed_model": {
+            "type": "string"
+          },
+          "litellm_model": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "DeleteGenerationResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/DeleteGenerationResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "generation_id": {
+            "type": "string"
+          },
+          "retired": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "generation_id",
+          "retired"
+        ],
+        "type": "object"
+      },
       "ErrorDetail": {
         "additionalProperties": false,
         "properties": {
@@ -210,6 +499,96 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "EvalRunResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/EvalRunResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "completed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "generation_id": {
+            "type": "string"
+          },
+          "golden_set_name": {
+            "type": "string"
+          },
+          "mrr": {
+            "format": "double",
+            "type": "number"
+          },
+          "ndcg_at_10": {
+            "format": "double",
+            "type": "number"
+          },
+          "p50_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "p95_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "profile_name": {
+            "type": "string"
+          },
+          "query_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "recall_at_10": {
+            "format": "double",
+            "type": "number"
+          },
+          "recall_at_120": {
+            "format": "double",
+            "type": "number"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "zero_hit_rate": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "run_id",
+          "collection",
+          "golden_set_name",
+          "generation_id",
+          "profile_name",
+          "status",
+          "query_count",
+          "created_at"
+        ],
         "type": "object"
       },
       "ExecutionInfo": {
@@ -391,6 +770,284 @@
         ],
         "type": "object"
       },
+      "FederatedHitDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "chunk_id": {
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "fields": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "judge_prob": {
+            "format": "double",
+            "type": "number"
+          },
+          "provenance": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "record_external_id": {
+            "type": "string"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "record_external_id",
+          "version",
+          "score"
+        ],
+        "type": "object"
+      },
+      "FederatedSearchRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/FederatedSearchRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collections": {
+            "items": {
+              "$ref": "#/components/schemas/FederatedTargetInput"
+            },
+            "maxItems": 12,
+            "minItems": 1,
+            "nullable": true,
+            "type": "array"
+          },
+          "explain": {
+            "type": "boolean"
+          },
+          "global_judge": {
+            "type": "boolean"
+          },
+          "judge_criteria": {
+            "type": "string"
+          },
+          "judge_provider": {
+            "type": "string"
+          },
+          "limit": {
+            "format": "int64",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_per_collection": {
+            "format": "int64",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "partial_failure": {
+            "enum": [
+              "allow",
+              "error"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "view": {
+            "enum": [
+              "compact",
+              "full",
+              "ids_only"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "collections"
+        ],
+        "type": "object"
+      },
+      "FederatedSearchResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/FederatedSearchResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection_status": {
+            "items": {
+              "$ref": "#/components/schemas/CollectionStatusDTO"
+            },
+            "type": "array"
+          },
+          "egress_permitted": {
+            "type": "boolean"
+          },
+          "hits": {
+            "items": {
+              "$ref": "#/components/schemas/FederatedHitDTO"
+            },
+            "type": "array"
+          },
+          "judged": {
+            "type": "boolean"
+          },
+          "search_id": {
+            "type": "string"
+          },
+          "timing_total_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "search_id",
+          "hits",
+          "collection_status",
+          "egress_permitted",
+          "judged",
+          "timing_total_ms"
+        ],
+        "type": "object"
+      },
+      "FederatedTargetInput": {
+        "additionalProperties": false,
+        "properties": {
+          "filter": {
+            "type": "string"
+          },
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "reserve": {
+            "format": "int64",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "weight": {
+            "format": "double",
+            "type": "number"
+          },
+          "where": {
+            "$ref": "#/components/schemas/FilterNode"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "FeedbackRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/FeedbackRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "impression",
+              "click",
+              "save",
+              "read",
+              "skip",
+              "dismiss",
+              "thumbs_up",
+              "thumbs_down"
+            ],
+            "type": "string"
+          },
+          "collection": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "interaction_id": {
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "position": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "record_external_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "search_id": {
+            "type": "string"
+          },
+          "weight": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "collection",
+          "record_external_id",
+          "action"
+        ],
+        "type": "object"
+      },
+      "FeedbackResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/FeedbackResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "recorded": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "recorded"
+        ],
+        "type": "object"
+      },
       "FieldDef": {
         "additionalProperties": false,
         "properties": {
@@ -516,6 +1173,141 @@
           "indexed_write_seq",
           "pending_embed_jobs",
           "generation_coverage"
+        ],
+        "type": "object"
+      },
+      "GenerationResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/GenerationResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "chunker_version": {
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "dimensions": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "embed_model": {
+            "type": "string"
+          },
+          "embedded_count": {
+            "type": "string"
+          },
+          "failed_jobs": {
+            "type": "string"
+          },
+          "generation_id": {
+            "type": "string"
+          },
+          "litellm_model": {
+            "type": "string"
+          },
+          "pending_jobs": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "building",
+              "ready",
+              "active",
+              "retiring"
+            ],
+            "type": "string"
+          },
+          "total_passages": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "generation_id",
+          "collection",
+          "embed_model",
+          "litellm_model",
+          "dimensions",
+          "chunker_version",
+          "status",
+          "total_passages",
+          "embedded_count",
+          "pending_jobs",
+          "failed_jobs",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "GoldenQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_external_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "filter": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "unanswerable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "query",
+          "expected_external_ids"
+        ],
+        "type": "object"
+      },
+      "GoldenSet": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/GoldenSet.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "queries": {
+            "items": {
+              "$ref": "#/components/schemas/GoldenQuery"
+            },
+            "type": "array"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "name",
+          "description",
+          "queries",
+          "updated_at"
         ],
         "type": "object"
       },
@@ -676,6 +1468,44 @@
         },
         "type": "object"
       },
+      "Item": {
+        "additionalProperties": false,
+        "properties": {
+          "cosine": {
+            "format": "double",
+            "type": "number"
+          },
+          "fields": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "record_external_id": {
+            "type": "string"
+          },
+          "rubric_score": {
+            "format": "double",
+            "type": "number"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "record_external_id",
+          "score",
+          "cosine"
+        ],
+        "type": "object"
+      },
       "JudgeRequest": {
         "additionalProperties": false,
         "properties": {
@@ -738,6 +1568,50 @@
         },
         "required": [
           "collections"
+        ],
+        "type": "object"
+      },
+      "ListEvalRunsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ListEvalRunsResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/EvalRunResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "runs"
+        ],
+        "type": "object"
+      },
+      "ListGenerationsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ListGenerationsResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "generations": {
+            "items": {
+              "$ref": "#/components/schemas/GenerationResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "generations"
         ],
         "type": "object"
       },
@@ -818,6 +1692,114 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "RecommendRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/RecommendRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "exclude_seeds": {
+            "type": "boolean"
+          },
+          "filter": {
+            "type": "string"
+          },
+          "judge_provider": {
+            "type": "string"
+          },
+          "limit": {
+            "format": "int64",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mmr_diversity": {
+            "format": "double",
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "negative_external_ids": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "novelty": {
+            "format": "double",
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "positive_external_ids": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "taste_rubric": {
+            "type": "string"
+          },
+          "use_feedback_profile": {
+            "type": "boolean"
+          },
+          "where": {
+            "$ref": "#/components/schemas/FilterNode"
+          }
+        },
+        "type": "object"
+      },
+      "RecommendResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/RecommendResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            },
+            "type": "array"
+          },
+          "negative_seeds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "positive_seeds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rubric_applied": {
+            "type": "boolean"
+          },
+          "timing_total_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "collection",
+          "items",
+          "positive_seeds",
+          "negative_seeds",
+          "rubric_applied",
+          "timing_total_ms"
+        ],
         "type": "object"
       },
       "ReconcileCommitRequest": {
@@ -1491,6 +2473,29 @@
         ],
         "type": "object"
       },
+      "SetAutoTaggersRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/SetAutoTaggersRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "taggers": {
+            "items": {
+              "$ref": "#/components/schemas/AutoTaggerConfig"
+            },
+            "nullable": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "taggers"
+        ],
+        "type": "object"
+      },
       "SimilarToRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1526,6 +2531,36 @@
         },
         "required": [
           "field"
+        ],
+        "type": "object"
+      },
+      "StartEvalRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/StartEvalRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "generation_id": {
+            "pattern": "^[0-9]+$",
+            "type": "string"
+          },
+          "golden_set_name": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "sync": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "golden_set_name"
         ],
         "type": "object"
       },
@@ -1647,6 +2682,32 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "UpsertGoldenSetRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/UpsertGoldenSetRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "queries": {
+            "items": {
+              "$ref": "#/components/schemas/GoldenQuery"
+            },
+            "nullable": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "queries"
+        ],
         "type": "object"
       },
       "UpsertResult": {
@@ -1816,6 +2877,65 @@
         "summary": "Create or update a collection schema, profiles, and admin egress settings"
       }
     },
+    "/v1/collections/{col}/context": {
+      "post": {
+        "operationId": "assembleContext",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContextRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContextResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Assemble tree-aware parent + neighbor chunk context fitted to max_tokens"
+      }
+    },
     "/v1/collections/{col}/epochs": {
       "post": {
         "operationId": "rotateCollectionEpoch",
@@ -1875,6 +2995,459 @@
         "summary": "Explicitly rotate source_epoch after a source database restore"
       }
     },
+    "/v1/collections/{col}/eval": {
+      "get": {
+        "operationId": "listEvalRuns",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListEvalRunsResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List recent evaluation runs for a collection"
+      },
+      "post": {
+        "operationId": "startEvalRun",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartEvalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvalRunResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Run retrieval evaluation (Recall@10, Recall@120, nDCG@10, MRR, p95) against a golden set"
+      }
+    },
+    "/v1/collections/{col}/eval/sets/{name}": {
+      "put": {
+        "operationId": "upsertGoldenSet",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9._-]{1,64}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertGoldenSetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoldenSet"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Create or update a server-side golden evaluation query set"
+      }
+    },
+    "/v1/collections/{col}/eval/{run_id}": {
+      "get": {
+        "operationId": "getEvalRun",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvalRunResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Fetch a specific evaluation run result"
+      }
+    },
+    "/v1/collections/{col}/generations": {
+      "get": {
+        "operationId": "listGenerations",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListGenerationsResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List embedding generations and backfill progress for a collection"
+      },
+      "post": {
+        "operationId": "createGeneration",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateGenerationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenerationResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Create a blue/green embedding generation and enqueue P2 backfill"
+      }
+    },
+    "/v1/collections/{col}/generations/{gen}": {
+      "delete": {
+        "operationId": "retireGeneration",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "gen",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteGenerationResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Detach concurrently and drop an inactive generation's partitions"
+      }
+    },
+    "/v1/collections/{col}/generations/{gen}/promote": {
+      "post": {
+        "operationId": "promoteGeneration",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "gen",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenerationResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Atomically flip active_generation to a built generation (retains prior gen for rollback)"
+      }
+    },
     "/v1/collections/{col}/grants": {
       "post": {
         "operationId": "upsertCollectionGrant",
@@ -1932,6 +3505,65 @@
           }
         },
         "summary": "Grant read, write, or admin permission on a collection to an OIDC subject or role"
+      }
+    },
+    "/v1/collections/{col}/recommend": {
+      "post": {
+        "operationId": "recommendCollection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecommendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecommendResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Personal recommendations using positive/negative seeds, feedback profile, MMR diversity, novelty, and optional taste rubric Judge"
       }
     },
     "/v1/collections/{col}/reconcile/sessions": {
@@ -2600,6 +4232,161 @@
           }
         },
         "summary": "Single-collection hybrid, lexical, semantic, similar_to, or associative-graph search"
+      }
+    },
+    "/v1/collections/{col}/taggers": {
+      "put": {
+        "operationId": "setAutoTaggers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetAutoTaggersRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoTaggersResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Configure declarative async derived.* auto-taggers for a collection (admin only)"
+      }
+    },
+    "/v1/feedback": {
+      "post": {
+        "operationId": "recordFeedback",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedbackResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Record deduplicated user/agent interaction feedback for evals and recommendations"
+      }
+    },
+    "/v1/search/federated": {
+      "post": {
+        "operationId": "searchFederated",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FederatedSearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FederatedSearchResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Search across multiple authorized collections with reserves and egress intersection"
       }
     },
     "/v1/stats": {

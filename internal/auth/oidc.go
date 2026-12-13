@@ -211,9 +211,10 @@ func (a *Authorizer) AuthenticateRequest(r *http.Request) (*Principal, error) {
 // Middleware authenticates all non-public routes and injects Principal into request context.
 func (a *Authorizer) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Health and OpenAPI schema routes stay publicly readable for probes & codegen.
+		// Health, Playground static HTML shell, and OpenAPI schema routes stay publicly loadable;
+		// all /v1/* data and /mcp routes strictly require a valid OIDC Bearer JWT.
 		switch r.URL.Path {
-		case "/healthz", "/readyz", "/openapi.json", "/openapi-3.0.json", "/openapi.yaml", "/docs":
+		case "/", "/healthz", "/readyz", "/openapi.json", "/openapi-3.0.json", "/openapi.yaml", "/docs":
 			next.ServeHTTP(w, r)
 			return
 		}

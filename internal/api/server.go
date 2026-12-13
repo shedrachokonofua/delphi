@@ -12,10 +12,14 @@ import (
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
 	"github.com/google/uuid"
 	"gitlab.home.shdr.ch/so/delphi/internal/auth"
+	"gitlab.home.shdr.ch/so/delphi/internal/contextasm"
 	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"gitlab.home.shdr.ch/so/delphi/internal/eval"
 	"gitlab.home.shdr.ch/so/delphi/internal/filter"
 	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
+	"gitlab.home.shdr.ch/so/delphi/internal/recommend"
 	"gitlab.home.shdr.ch/so/delphi/internal/search"
+	"gitlab.home.shdr.ch/so/delphi/internal/ui"
 )
 
 // --- Collection, Grant, Epoch, Record Details & Stats DTOs (OpenAPI 3.0.3-safe) ---
@@ -100,6 +104,9 @@ type Server struct {
 	Auth        *auth.Authorizer
 	Ingest      *ingest.Service
 	Search      *search.Engine
+	Context     *contextasm.Assembler
+	Eval        *eval.Service
+	Recommend   *recommend.Engine
 	EmbedModel  string
 	LiteLLMMod  string
 	MaxBatchB   int64
@@ -134,6 +141,10 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 	humaAPI := humago.New(mux, cfg)
 
 	s.registerRoutes(humaAPI)
+	s.registerPlatformRoutes(humaAPI)
+
+	// Embedded Search Playground, Recommend Explorer & Eval/Generations UI
+	mux.Handle("GET /{$}", ui.Handler())
 
 	// Health & readiness probes
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {

@@ -72,8 +72,21 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		if _, err := pool.Exec(ctx, sqlschema.InitSQL); err != nil {
 			return fmt.Errorf("0001_init.sql: %w", err)
 		}
-		_, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0001_init') ON CONFLICT DO NOTHING`)
+		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0001_init') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
+	var m2 bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0002_full_platform')`).Scan(&m2); err != nil {
 		return err
+	}
+	if !m2 {
+		if _, err := pool.Exec(ctx, sqlschema.Migration0002SQL); err != nil {
+			return fmt.Errorf("0002_full_platform.sql: %w", err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0002_full_platform') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
 	}
 	return nil
 }

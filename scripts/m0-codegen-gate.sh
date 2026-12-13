@@ -29,7 +29,7 @@ generate:
   models: true
   client: true
 YAML
-(cd "$OUT/go" && oapi-codegen -config cfg.yaml "$SPEC")
+(cd "$OUT/go" && oapi-codegen -config cfg.yaml "$SPEC" && go mod init delphiclient-gate >/dev/null 2>&1 && go get github.com/oapi-codegen/runtime@v1.10.0 >/dev/null 2>&1)
 cat > "$OUT/go/roundtrip_test.go" <<EOF
 package delphiclient
 
@@ -204,7 +204,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let col: types::SearchCollectionCol = "orion.notes".parse()?;
     let req = types::SearchRequest {
         query: Some("dentist appointment".to_string()),
-        where_: Some(Box::new(types::FilterNode {
+        where_: Some(types::FilterNode {
             and: Some(vec![
                 types::FilterNode {
                     field: Some("is_bulk".to_string()),
@@ -220,7 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             ]),
             ..Default::default()
-        })),
+        }),
         ..Default::default()
     };
     let resp = client.search_collection(&col, &req).await?;

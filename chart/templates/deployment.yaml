@@ -5,6 +5,10 @@ metadata:
   labels:
     app.kubernetes.io/name: delphi
     app.kubernetes.io/instance: {{ .Release.Name }}
+  {{- with .Values.deploymentAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
@@ -16,7 +20,18 @@ spec:
       labels:
         app.kubernetes.io/name: delphi
         app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -40,6 +55,12 @@ spec:
                 name: {{ . }}
             {{- end }}
           {{- end }}
+          {{- if .Values.natsTLS.secretName }}
+          volumeMounts:
+            - name: nats-tls
+              mountPath: {{ .Values.natsTLS.mountPath }}
+              readOnly: true
+          {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           readinessProbe:
@@ -59,6 +80,12 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+      {{- if .Values.natsTLS.secretName }}
+      volumes:
+        - name: nats-tls
+          secret:
+            secretName: {{ .Values.natsTLS.secretName }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service

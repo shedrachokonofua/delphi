@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	pgvector "github.com/pgvector/pgvector-go"
 	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"gitlab.home.shdr.ch/so/delphi/internal/events"
 )
 
 var (
@@ -91,11 +92,16 @@ type RecordDetails struct {
 }
 
 type Service struct {
-	Store *db.Store
+	Store     *db.Store
+	Publisher events.Publisher
 }
 
-func NewService(store *db.Store) *Service {
-	return &Service{Store: store}
+func NewService(store *db.Store, pub ...events.Publisher) *Service {
+	var p events.Publisher = events.Noop()
+	if len(pub) > 0 && pub[0] != nil {
+		p = pub[0]
+	}
+	return &Service{Store: store, Publisher: p}
 }
 
 type slotValues struct {
@@ -518,8 +524,71 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 		_, _ = tx.Exec(ctx, `DELETE FROM jobs WHERE dedupe_key = $1`, dedupeKey)
 	}
 
+	// Dual-write: enqueue P2 embed jobs for any non-active 'building' / 'ready' blue/green generations!
+	if !in.SkipEmbedding && len(chunks) > 0 {
+		payload, _ := json.Marshal(map[string]any{"set_id": newSetID})
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO jobs (priority, job_kind, dedupe_key, collection_id, generation_id, record_id, epoch_seq, record_version, payload, status)
+			SELECT 2, 'embed', 'embed:g' || g.id::text || ':r' || ($2::bigint)::text, $1, g.id, $2::bigint, $3, $4, $5::jsonb, 'pending'
+			FROM embedding_generations g
+			WHERE g.collection_id = $1 AND g.id != $6 AND g.status IN ('building', 'ready')
+			ON CONFLICT (dedupe_key) DO UPDATE SET
+				epoch_seq = EXCLUDED.epoch_seq,
+				record_version = EXCLUDED.record_version,
+				payload = EXCLUDED.payload,
+				status = 'pending',
+				lease_token = NULL,
+				lease_until = NULL,
+				available_at = now()`,
+			col.ID, recordID, epochSeq, in.Version, payload, activeGen,
+		); err != nil {
+			return nil, fmt.Errorf("enqueue dual-write jobs: %w", err)
+		}
+	}
+
+	// Enqueue declarative derived.* auto-tagger P2 jobs if configured on collection
+	var taggersRaw []byte
+	if err := tx.QueryRow(ctx, `SELECT auto_taggers FROM collections WHERE id = $1`, col.ID).Scan(&taggersRaw); err != nil {
+		return nil, fmt.Errorf("read auto_taggers: %w", err)
+	}
+	var taggers []db.AutoTaggerConfig
+	_ = json.Unmarshal(taggersRaw, &taggers)
+	for _, tg := range taggers {
+		if tg.Name == "" || tg.Question == "" {
+			continue
+		}
+		tPayload, _ := json.Marshal(tg)
+		tKey := fmt.Sprintf("tag:%s:c%d:r%d", tg.Name, col.ID, recordID)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO jobs (priority, job_kind, dedupe_key, collection_id, generation_id, record_id, epoch_seq, record_version, payload, status)
+			VALUES (2, 'tag', $1, $2, $3, $4, $5, $6, $7::jsonb, 'pending')
+			ON CONFLICT (dedupe_key) DO UPDATE SET
+				epoch_seq = EXCLUDED.epoch_seq,
+				record_version = EXCLUDED.record_version,
+				payload = EXCLUDED.payload,
+				status = 'pending',
+				lease_token = NULL,
+				lease_until = NULL,
+				available_at = now()`,
+			tKey, col.ID, activeGen, recordID, epochSeq, in.Version, tPayload,
+		); err != nil {
+			return nil, fmt.Errorf("enqueue tagger job %s: %w", tg.Name, err)
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
+	}
+
+	if s.Publisher != nil {
+		s.Publisher.PublishRecordIndexed(events.RecordIndexedEvent{
+			Collection:    col.Name,
+			ExternalID:    in.ExternalID,
+			Version:       in.Version,
+			WriteSeq:      writeSeq,
+			Deleted:       false,
+			SemanticReady: semStatus == "reused" || semStatus == "ready",
+		})
 	}
 
 	return &UpsertOutput{
@@ -625,6 +694,16 @@ func (s *Service) DeleteRecord(ctx context.Context, col *db.Collection, external
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
+	}
+	if s.Publisher != nil {
+		s.Publisher.PublishRecordIndexed(events.RecordIndexedEvent{
+			Collection:    col.Name,
+			ExternalID:    externalID,
+			Version:       newVer,
+			WriteSeq:      writeSeq,
+			Deleted:       true,
+			SemanticReady: true,
+		})
 	}
 	return &UpsertOutput{
 		ExternalID:     externalID,

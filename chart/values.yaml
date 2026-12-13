@@ -3,7 +3,13 @@ image:
   tag: latest
   pullPolicy: IfNotPresent
 
+imagePullSecrets: []
+
 replicaCount: 1
+
+deploymentAnnotations: {}
+podAnnotations: {}
+podLabels: {}
 
 service:
   port: 8080
@@ -27,3 +33,8 @@ env:
 
 # Secret references injected via ExternalSecrets / CNPG credentials in tofu/k8s-apps/delphi.tf
 envFromSecrets: []
+
+# Optional step-ca mTLS secret for aether-nats JetStream event publishing.
+natsTLS:
+  secretName: ""
+  mountPath: "/var/run/delphi-nats"

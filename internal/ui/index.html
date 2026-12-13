@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>delphi — Search, RAG &amp; Recommendation Playground</title>
+  <style>
+    :root { --bg:#0b0e14; --panel:#121722; --border:#232c3d; --fg:#e6edf7; --muted:#8b9bb4; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); }
+    header { display:flex; gap:12px; align-items:center; justify-content:space-between; padding:14px 20px; border-bottom:1px solid var(--border); background:var(--panel); }
+    .brand { font-weight:700; letter-spacing:-0.02em; font-size:18px; }
+    .brand span { color:var(--accent); }
+    .tabs { display:flex; gap:8px; }
+    button, input, select, textarea { background:#0f141e; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:8px 10px; font-size:13px; }
+    button { cursor:pointer; }
+    button.primary { background:var(--accent); color:#07111f; border-color:var(--accent); font-weight:600; }
+    button.tab.active { border-color:var(--accent); color:var(--accent); }
+    main { max-width:1200px; margin:20px auto; padding:0 16px; display:grid; gap:16px; }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+    .grow { flex:1; min-width:220px; }
+    .hit { border-top:1px solid var(--border); padding:12px 0; }
+    .hit:first-child { border-top:none; }
+    .meta { display:flex; gap:8px; flex-wrap:wrap; font-size:12px; color:var(--muted); margin-top:4px; }
+    .pill { background:#1a2232; border:1px solid var(--border); border-radius:999px; padding:2px 8px; font-size:11px; color:var(--fg); }
+    .pill.ok { border-color:var(--ok); color:var(--ok); }
+    .pill.warn { border-color:var(--warn); color:var(--warn); }
+    pre { background:#090c11; border:1px solid var(--border); border-radius:6px; padding:10px; overflow:auto; font-size:12px; color:#c9d7ee; }
+    .hidden { display:none; }
+    b { color:var(--accent); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">delphi <span>playground</span></div>
+    <div class="tabs">
+      <button class="tab active" onclick="showTab('search')">Search &amp; Explain</button>
+      <button class="tab" onclick="showTab('recommend')">Recommend</button>
+      <button class="tab" onclick="showTab('eval')">Eval &amp; Generations</button>
+      <a href="/docs" style="color:var(--muted);font-size:13px;align-self:center;margin-left:8px;">OpenAPI Docs</a>
+    </div>
+    <div class="row">
+      <input id="token" type="password" placeholder="OIDC Bearer JWT" style="width:220px" />
+      <button onclick="loadCollections()">Connect</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="tab-search" class="card">
+      <div class="row" style="margin-bottom:10px">
+        <select id="col" style="min-width:180px"></select>
+        <input id="profile" value="default" placeholder="profile (default, rag, inbox)" style="width:140px" />
+        <input id="query" class="grow" placeholder="Query (e.g. why did we move off meilisearch)" />
+        <button class="primary" onclick="runSearch()">Search</button>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <input id="filter" class="grow" placeholder="Optional filter expression (e.g. is_bulk = false AND source_kind IN [email, note])" />
+        <input id="criteria" class="grow" placeholder="Optional Judge criteria (steerable relevance / taste)" />
+        <label style="font-size:12px;color:var(--muted)">Graph hops <input id="hops" type="number" min="0" max="2" value="0" style="width:54px" /></label>
+      </div>
+      <div id="exec-bar" class="meta" style="margin-bottom:10px"></div>
+      <div id="hits"></div>
+    </section>
+
+    <section id="tab-recommend" class="card hidden">
+      <div class="row" style="margin-bottom:10px">
+        <input id="rec-pos" class="grow" placeholder="Positive seed external_ids (comma-separated)" />
+        <input id="rec-neg" class="grow" placeholder="Negative seed external_ids (optional)" />
+        <button class="primary" onclick="runRecommend()">Recommend</button>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <input id="rec-rubric" class="grow" placeholder="Optional plain-English taste rubric (Decision Model Judge)" />
+        <label style="font-size:12px;color:var(--muted)">MMR <input id="rec-mmr" type="number" step="0.1" min="0" max="1" value="0.3" style="width:64px" /></label>
+        <label style="font-size:12px;color:var(--muted)">Novelty <input id="rec-nov" type="number" step="0.1" min="0" max="1" value="0.2" style="width:64px" /></label>
+      </div>
+      <div id="rec-out"></div>
+    </section>
+
+    <section id="tab-eval" class="card hidden">
+      <div class="row" style="margin-bottom:10px">
+        <button onclick="loadOps()">Refresh Generations &amp; Eval Runs</button>
+      </div>
+      <h4 style="margin:8px 0">Embedding Generations</h4>
+      <pre id="gens-out">Connect to inspect generations...</pre>
+      <h4 style="margin:8px 0">Recent Evaluation Runs</h4>
+      <pre id="evals-out">Connect to inspect eval runs...</pre>
+    </section>
+  </main>
+
+  <script>
+    const tokEl = document.getElementById('token');
+    tokEl.value = sessionStorage.getItem('delphi_token') || '';
+    tokEl.addEventListener('change', () => sessionStorage.setItem('delphi_token', tokEl.value));
+
+    function headers() {
+      const h = { 'Content-Type': 'application/json' };
+      if (tokEl.value.trim()) h['Authorization'] = 'Bearer ' + tokEl.value.trim();
+      return h;
+    }
+
+    function showTab(name) {
+      for (const t of ['search', 'recommend', 'eval']) {
+        document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
+      }
+      document.querySelectorAll('button.tab').forEach((b, i) => {
+        b.classList.toggle('active', ['search', 'recommend', 'eval'][i] === name);
+      });
+      if (name === 'eval') loadOps();
+    }
+
+    async function loadCollections() {
+      const r = await fetch('/v1/collections', { headers: headers() });
+      const d = await r.json();
+      const sel = document.getElementById('col');
+      sel.innerHTML = '';
+      for (const c of (d.collections || [])) {
+        const opt = document.createElement('option');
+        opt.value = c.name;
+        opt.textContent = `${c.name} (gen ${c.active_generation}, egress=${c.egress_allowed})`;
+        sel.appendChild(opt);
+      }
+    }
+
+    async function runSearch() {
+      const col = document.getElementById('col').value;
+      if (!col) return alert('Select a collection first');
+      const body = {
+        profile: document.getElementById('profile').value || 'default',
+        query: document.getElementById('query').value,
+        explain: true,
+        graph: { hops: Number(document.getElementById('hops').value || 0) }
+      };
+      const f = document.getElementById('filter').value.trim();
+      if (f) body.filter = f;
+      const cr = document.getElementById('criteria').value.trim();
+      if (cr) body.judge = { criteria: cr };
+
+      const r = await fetch(`/v1/collections/${encodeURIComponent(col)}/search`, {
+        method: 'POST', headers: headers(), body: JSON.stringify(body)
+      });
+      const d = await r.json();
+      if (!r.ok) {
+        document.getElementById('hits').innerHTML = `<pre>${JSON.stringify(d, null, 2)}</pre>`;
+        return;
+      }
+      const ex = d.execution;
+      document.getElementById('exec-bar').innerHTML = `
+        <span class="pill ok">outcome: ${ex.outcome}</span>
+        <span class="pill">vector: ${ex.vector_path}</span>
+        <span class="pill">profile: ${ex.resolved_profile} v${ex.profile_version}</span>
+        <span class="pill">cal: ${ex.calibration_state}</span>
+        <span class="pill">total: ${ex.timing_ms.total}ms (bm25 ${ex.timing_ms.lexical}ms · vec ${ex.timing_ms.vector}ms · graph ${ex.timing_ms.graph}ms · judge ${ex.timing_ms.judge}ms)</span>
+      `;
+      document.getElementById('hits').innerHTML = (d.hits || []).map(h => `
+        <div class="hit">
+          <div><strong>${h.title || h.record_external_id}</strong> <span style="color:var(--muted);font-size:12px">${h.record_external_id}</span></div>
+          <div style="margin-top:4px;font-size:13px">${h.snippet || ''}</div>
+          <div class="meta">
+            <span class="pill">score: ${Number(h.score).toFixed(4)}</span>
+            ${h.explain?.lexical_bm25 ? `<span class="pill">bm25: ${h.explain.lexical_bm25.toFixed(2)} (#${h.explain.lexical_rank})</span>` : ''}
+            ${h.explain?.fp16_cosine ? `<span class="pill">cos: ${h.explain.fp16_cosine.toFixed(3)} (#${h.explain.vector_rank})</span>` : ''}
+            ${h.explain?.graph_boost ? `<span class="pill ok">graph +${h.explain.graph_boost.toFixed(4)}</span>` : ''}
+            ${h.explain?.judge_raw != null ? `<span class="pill warn">judge: ${h.explain.judge_raw.toFixed(3)} (${h.explain.decision_type})</span>` : ''}
+          </div>
+        </div>
+      `).join('') || '<div class="meta">No hits</div>';
+    }
+
+    async function runRecommend() {
+      const col = document.getElementById('col').value;
+      const pos = document.getElementById('rec-pos').value.split(',').map(s => s.trim()).filter(Boolean);
+      const neg = document.getElementById('rec-neg').value.split(',').map(s => s.trim()).filter(Boolean);
+      const body = {
+        positive_external_ids: pos,
+        negative_external_ids: neg,
+        mmr_diversity: Number(document.getElementById('rec-mmr').value || 0.3),
+        novelty: Number(document.getElementById('rec-nov').value || 0.2),
+        exclude_seeds: true
+      };
+      const rub = document.getElementById('rec-rubric').value.trim();
+      if (rub) body.taste_rubric = rub;
+      const r = await fetch(`/v1/collections/${encodeURIComponent(col)}/recommend`, {
+        method: 'POST', headers: headers(), body: JSON.stringify(body)
+      });
+      const d = await r.json();
+      document.getElementById('rec-out').innerHTML = `<pre>${JSON.stringify(d, null, 2)}</pre>`;
+    }
+
+    async function loadOps() {
+      const col = document.getElementById('col').value;
+      if (!col) return;
+      const [g, e] = await Promise.all([
+        fetch(`/v1/collections/${encodeURIComponent(col)}/generations`, { headers: headers() }).then(r => r.json()),
+        fetch(`/v1/collections/${encodeURIComponent(col)}/eval`, { headers: headers() }).then(r => r.json()),
+      ]);
+      document.getElementById('gens-out').textContent = JSON.stringify(g, null, 2);
+      document.getElementById('evals-out').textContent = JSON.stringify(e, null, 2);
+    }
+  </script>
+</body>
+</html>

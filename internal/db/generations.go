@@ -1,0 +1,240 @@
+package db
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// AutoTaggerConfig declares a background derived.* classifier (Choice/Noul) for a collection.
+type AutoTaggerConfig struct {
+	Name       string   `json:"name"`               // stored at records.derived[name]
+	Provider   string   `json:"provider"`           // gemini_decision | typesafe_jev
+	Question   string   `json:"question"`
+	Options    []string `json:"options,omitempty"`  // empty => yes/no Noul; non-empty => Choice
+	RubricRev  string   `json:"rubric_rev"`
+}
+
+// Generation represents one immutable embedding/chunker generation for a collection.
+type Generation struct {
+	ID              int64     `json:"generation_id"`
+	Collection      string    `json:"collection"`
+	EmbedModel      string    `json:"embed_model"`
+	LiteLLMModel    string    `json:"litellm_model"`
+	Dimensions      int       `json:"dimensions"`
+	ChunkerVersion  string    `json:"chunker_version"`
+	Status          string    `json:"status"` // building | ready | active | retiring
+	TotalPassages   int64     `json:"total_passages"`
+	EmbeddedCount   int64     `json:"embedded_count"`
+	PendingJobs     int64     `json:"pending_jobs"`
+	FailedJobs      int64     `json:"failed_jobs"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// CreateGeneration provisions a new blue/green embedding generation (new passage_bits_g{id} & passage_vectors_g{id}
+// leaf partitions) and enqueues P2 backfill jobs for all live records without interrupting the active generation.
+func (s *Store) CreateGeneration(ctx context.Context, col *Collection, embedModel, litellmModel, chunkerVersion string) (*Generation, error) {
+	if embedModel == "" {
+		embedModel = "qwen3-0.6b-q8-1024d-v1"
+	}
+	if litellmModel == "" {
+		litellmModel = "aether/qwen3-embedding:0.6b"
+	}
+	if chunkerVersion == "" {
+		chunkerVersion = "v1"
+	}
+
+	s.ddlMu.Lock()
+	defer s.ddlMu.Unlock()
+
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var genID int64
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO embedding_generations (collection_id, embed_model, litellm_model, dimensions, chunker_version, status)
+		VALUES ($1, $2, $3, 1024, $4, 'building')
+		RETURNING id`,
+		col.ID, embedModel, litellmModel, chunkerVersion,
+	).Scan(&genID); err != nil {
+		return nil, fmt.Errorf("insert generation: %w", err)
+	}
+
+	ddl := []string{
+		fmt.Sprintf(`CREATE TABLE passage_bits_g%d PARTITION OF passage_bits FOR VALUES IN (%d)`, genID, genID),
+		fmt.Sprintf(`CREATE TABLE passage_vectors_g%d PARTITION OF passage_vectors FOR VALUES IN (%d)`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_rec_idx ON passage_bits_g%d (record_id)`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k1_idx ON passage_bits_g%d (slot_k1) WHERE slot_k1 IS NOT NULL`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k2_idx ON passage_bits_g%d (slot_k2) WHERE slot_k2 IS NOT NULL`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_b1_idx ON passage_bits_g%d (slot_b1) WHERE slot_b1 IS NOT NULL`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_occ_idx ON passage_bits_g%d (occurred_at DESC) WHERE occurred_at IS NOT NULL`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_tags_idx ON passage_bits_g%d USING gin (tags)`, genID, genID),
+	}
+	for _, stmt := range ddl {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			return nil, fmt.Errorf("create generation partition: %w", err)
+		}
+	}
+
+	// Enqueue P2 background backfill jobs for all live, non-skipped records in this collection
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`
+		INSERT INTO jobs (priority, job_kind, dedupe_key, collection_id, generation_id, record_id, epoch_seq, record_version, payload, status)
+		SELECT 2, 'embed', 'embed:g' || ($2::bigint)::text || ':r' || r.id::text, $1, $2::bigint, r.id, r.epoch_seq, r.version,
+		       jsonb_build_object('set_id', r.current_set_id), 'pending'
+		FROM %s r
+		WHERE NOT r.deleted AND NOT r.skip_embedding AND r.current_set_id IS NOT NULL
+		ON CONFLICT (dedupe_key) DO NOTHING`, col.RecordsTable()),
+		col.ID, genID,
+	); err != nil {
+		return nil, fmt.Errorf("enqueue backfill jobs: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetGeneration(ctx, col, genID)
+}
+
+func (s *Store) GetGeneration(ctx context.Context, col *Collection, genID int64) (*Generation, error) {
+	var g Generation
+	g.Collection = col.Name
+	err := s.Pool.QueryRow(ctx, `
+		SELECT id, embed_model, litellm_model, dimensions, chunker_version, status, created_at
+		FROM embedding_generations
+		WHERE id = $1 AND collection_id = $2`,
+		genID, col.ID,
+	).Scan(&g.ID, &g.EmbedModel, &g.LiteLLMModel, &g.Dimensions, &g.ChunkerVersion, &g.Status, &g.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, col.PassagesTable())).Scan(&g.TotalPassages)
+	if g.Status != "retiring" {
+		_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM passage_bits_g%d`, genID)).Scan(&g.EmbeddedCount)
+	}
+	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE collection_id=$1 AND generation_id=$2 AND job_kind='embed' AND status IN ('pending','processing')`, col.ID, genID).Scan(&g.PendingJobs)
+	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE collection_id=$1 AND generation_id=$2 AND job_kind='embed' AND status='failed'`, col.ID, genID).Scan(&g.FailedJobs)
+
+	if g.Status == "building" && g.PendingJobs == 0 && g.FailedJobs == 0 {
+		g.Status = "ready"
+	}
+	return &g, nil
+}
+
+func (s *Store) ListGenerations(ctx context.Context, col *Collection) ([]Generation, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id FROM embedding_generations WHERE collection_id = $1 ORDER BY id DESC`, col.ID)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	out := make([]Generation, 0, len(ids))
+	for _, id := range ids {
+		if g, err := s.GetGeneration(ctx, col, id); err == nil {
+			out = append(out, *g)
+		}
+	}
+	return out, nil
+}
+
+// PromoteGeneration atomically swaps collections.active_generation and marks the prior generation 'ready' for instant rollback.
+func (s *Store) PromoteGeneration(ctx context.Context, col *Collection, genID int64) (*Generation, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var status string
+	err = tx.QueryRow(ctx, `SELECT status FROM embedding_generations WHERE id = $1 AND collection_id = $2 FOR UPDATE`, genID, col.ID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if status == "retiring" {
+		return nil, fmt.Errorf("%w: cannot promote retiring generation %d", ErrConflict, genID)
+	}
+
+	// Mark prior active generation as 'ready' (retained for rollback until explicitly retired)
+	if _, err := tx.Exec(ctx, `UPDATE embedding_generations SET status = 'ready' WHERE collection_id = $1 AND status = 'active' AND id != $2`, col.ID, genID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE embedding_generations SET status = 'active' WHERE id = $1`, genID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE collections SET active_generation = $2, updated_at = now() WHERE id = $1`, col.ID, genID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetGeneration(ctx, col, genID)
+}
+
+// RetireGeneration safely detaches (CONCURRENTLY) and drops an inactive generation's partitions with zero bloat!
+func (s *Store) RetireGeneration(ctx context.Context, col *Collection, genID int64) error {
+	s.ddlMu.Lock()
+	defer s.ddlMu.Unlock()
+
+	var status string
+	err := s.Pool.QueryRow(ctx, `SELECT status FROM embedding_generations WHERE id = $1 AND collection_id = $2`, genID, col.ID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if status == "active" || col.ActiveGeneration == genID {
+		return fmt.Errorf("%w: cannot retire active generation %d", ErrConflict, genID)
+	}
+
+	_, _ = s.Pool.Exec(ctx, `UPDATE embedding_generations SET status = 'retiring' WHERE id = $1`, genID)
+	_, _ = s.Pool.Exec(ctx, `DELETE FROM jobs WHERE collection_id = $1 AND generation_id = $2`, col.ID, genID)
+
+	// DETACH CONCURRENTLY cannot run inside a multi-statement transaction block!
+	_, _ = s.Pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE passage_bits DETACH PARTITION passage_bits_g%d CONCURRENTLY`, genID))
+	_, _ = s.Pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE passage_vectors DETACH PARTITION passage_vectors_g%d CONCURRENTLY`, genID))
+	_, _ = s.Pool.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS passage_bits_g%d, passage_vectors_g%d`, genID, genID))
+	_, err = s.Pool.Exec(ctx, `DELETE FROM embedding_generations WHERE id = $1`, genID)
+	return err
+}
+
+// GetAutoTaggers reads declarative derived.* auto-taggers configured on a collection.
+func (s *Store) GetAutoTaggers(ctx context.Context, colID int) ([]AutoTaggerConfig, error) {
+	var raw []byte
+	if err := s.Pool.QueryRow(ctx, `SELECT auto_taggers FROM collections WHERE id = $1`, colID).Scan(&raw); err != nil {
+		return nil, err
+	}
+	var out []AutoTaggerConfig
+	_ = json.Unmarshal(raw, &out)
+	return out, nil
+}
+
+func (s *Store) SetAutoTaggers(ctx context.Context, colID int, taggers []AutoTaggerConfig) error {
+	if taggers == nil {
+		taggers = []AutoTaggerConfig{}
+	}
+	raw, err := json.Marshal(taggers)
+	if err != nil {
+		return err
+	}
+	_, err = s.Pool.Exec(ctx, `UPDATE collections SET auto_taggers = $2, updated_at = now() WHERE id = $1`, colID, raw)
+	return err
+}

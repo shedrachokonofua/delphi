@@ -10,25 +10,30 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"gitlab.home.shdr.ch/so/delphi/internal/api"
 	"gitlab.home.shdr.ch/so/delphi/internal/auth"
+	"gitlab.home.shdr.ch/so/delphi/internal/contextasm"
 	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"gitlab.home.shdr.ch/so/delphi/internal/eval"
+	"gitlab.home.shdr.ch/so/delphi/internal/events"
 	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
 	"gitlab.home.shdr.ch/so/delphi/internal/judge"
 	delphimcp "gitlab.home.shdr.ch/so/delphi/internal/mcp"
+	"gitlab.home.shdr.ch/so/delphi/internal/recommend"
 	"gitlab.home.shdr.ch/so/delphi/internal/search"
 	"gitlab.home.shdr.ch/so/delphi/internal/worker"
 )
 
 // deterministicEmbedder maps text tokens into stable 1024d unit vectors so hybrid/vector/similar_to tests are 100% reproducible.
 type deterministicEmbedder struct {
-	calls int
+	calls atomic.Int64
 }
 
 func (e *deterministicEmbedder) Embed(_ context.Context, _ string, inputs []string) ([][]float32, error) {
-	e.calls += len(inputs)
+	e.calls.Add(int64(len(inputs)))
 	out := make([][]float32, len(inputs))
 	for i, txt := range inputs {
 		v := make([]float32, 1024)
@@ -147,21 +152,61 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Mock LiteLLM passthrough HTTP server for gemini-decision-1 (:decide)
+	mockLiteLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Questions []struct {
+				ID      string   `json:"id"`
+				Type    string   `json:"type"`
+				Options []string `json:"options"`
+			} `json:"questions"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var decs []map[string]any
+		for _, q := range body.Questions {
+			switch q.Type {
+			case "choice":
+				lbl := "deep_dive"
+				if len(q.Options) > 0 {
+					lbl = q.Options[0]
+				}
+				decs = append(decs, map[string]any{"id": q.ID, "label": lbl, "probability": 0.91})
+			case "score":
+				decs = append(decs, map[string]any{"id": q.ID, "score": 4.5})
+			default:
+				decs = append(decs, map[string]any{"id": q.ID, "probability": 0.88})
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"decisions": decs})
+	}))
+	defer mockLiteLLM.Close()
+
 	authz := &auth.Authorizer{Store: store, Verifier: verifier}
 	emb := &deterministicEmbedder{}
 	sched := worker.NewScheduler(emb)
-	ing := ingest.NewService(store)
+	ing := ingest.NewService(store, events.Noop())
 	mj := &mockJudge{}
-	eng := search.NewEngine(store, sched, mj)
+	gemJudge := judge.NewGeminiDecisionJudge(mockLiteLLM.URL+"/gemini/v1beta", "test-vkey", "gemini-decision-1", true)
+	eng := search.NewEngine(store, sched, mj, gemJudge)
+	ctxAsm := contextasm.New(store)
+	evalSvc := eval.NewService(store, eng)
+	recEng := recommend.NewEngine(store, mj, gemJudge)
+
 	w := worker.New(store, sched, 0, nil)
+	w.Judges = map[string]judge.Judge{mj.Name(): mj, gemJudge.Name(): gemJudge}
+	w.EvalExec = evalSvc
 
 	srv := &api.Server{
 		Store:       store,
 		Auth:        authz,
 		Ingest:      ing,
 		Search:      eng,
+		Context:     ctxAsm,
+		Eval:        evalSvc,
+		Recommend:   recEng,
 		CORSOrigins: []string{"https://orion.home.shdr.ch"},
-		MCPHandler:  delphimcp.NewHandler(store, authz, ing, eng),
+		MCPHandler:  delphimcp.NewHandler(store, authz, ing, eng, ctxAsm),
 	}
 	h, _ := srv.Handler()
 	ts := httptest.NewServer(h)
@@ -288,7 +333,7 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 			break
 		}
 	}
-	callsBeforeMeta := emb.calls
+	callsBeforeMeta := emb.calls.Load()
 
 	// Metadata-only update (version 11, same content_hash, new meta_hash) MUST reuse embeddings (zero GPU calls!)
 	resp, metaBody := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/upsert", writerTok, map[string]any{
@@ -304,7 +349,7 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 		t.Fatalf("expected metadata-only semantic_status=reused, got %d %v", resp.StatusCode, metaBody)
 	}
 	worked, _ := w.ProcessOne(ctx)
-	if worked || emb.calls != callsBeforeMeta {
+	if worked || emb.calls.Load() != callsBeforeMeta {
 		t.Fatalf("metadata-only edit should not have queued an embed job!")
 	}
 
@@ -407,5 +452,206 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 	resp, concRec := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/lookup", readerTok, map[string]any{"external_id": "notes/concurrent-new.md"})
 	if resp.StatusCode != 200 || concRec["deleted"] != false {
 		t.Fatalf("concurrent write MUST NOT be deleted by reconcile! got %d %v", resp.StatusCode, concRec)
+	}
+
+	// 10. Embedded Playground UI loads at GET /
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil || uiResp.StatusCode != 200 {
+		t.Fatalf("expected 200 for embedded UI /, got err=%v status=%v", err, uiResp)
+	}
+	_ = uiResp.Body.Close()
+
+	// 11. Tree-Aware Context Assembly (/context with parent_external_id + neighbor expansion)
+	parentExt := "notes/arch/meilisearch.md"
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/upsert", writerTok, map[string]any{
+		"external_id": "notes/arch/meilisearch-part2.md", "parent_external_id": parentExt,
+		"source_epoch": "e1", "version": "1", "content_hash": "p2c", "meta_hash": "p2m",
+		"title": "Follow-up Metrics",
+		"chunks": []map[string]any{
+			{"chunk_id": "c0", "text": "Chunk zero latency baseline."},
+			{"chunk_id": "c1", "text": "Chunk one split bits proof."},
+			{"chunk_id": "c2", "text": "Chunk two Barman PITR verified."},
+		},
+		"chunking": "explicit",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("upsert child record failed: %d", resp.StatusCode)
+	}
+	resp, ctxBody := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/context", readerTok, map[string]any{
+		"record_external_id": "notes/arch/meilisearch-part2.md",
+		"chunk_id":           "c1",
+		"expand_neighbors":   1,
+		"include_parent":     true,
+		"max_tokens":         2000,
+	})
+	if resp.StatusCode != 200 || len(ctxBody["ancestors"].([]any)) != 1 || len(ctxBody["chunks"].([]any)) != 3 {
+		t.Fatalf("unexpected context assembly result %d: %v", resp.StatusCode, ctxBody)
+	}
+
+	// 12. Durable Feedback + Golden Set + Async P2 Eval Run
+	resp, fb1 := doJSON(t, ts, http.MethodPost, "/v1/feedback", readerTok, map[string]any{
+		"interaction_id": "int-1", "collection": "orion.notes", "record_external_id": "notes/arch/meilisearch.md", "action": "save",
+	})
+	if resp.StatusCode != 200 || fb1["recorded"] != true {
+		t.Fatalf("feedback failed: %d %v", resp.StatusCode, fb1)
+	}
+	// Duplicate interaction_id is safely deduplicated
+	resp, fb2 := doJSON(t, ts, http.MethodPost, "/v1/feedback", readerTok, map[string]any{
+		"interaction_id": "int-1", "collection": "orion.notes", "record_external_id": "notes/arch/meilisearch.md", "action": "save",
+	})
+	if resp.StatusCode != 200 || fb2["recorded"] != false {
+		t.Fatalf("expected duplicate feedback recorded=false, got %d %v", resp.StatusCode, fb2)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/collections/orion.notes/eval/sets/core", writerTok, map[string]any{
+		"description": "Core recall suite",
+		"queries": []map[string]any{
+			{"query": "why did we remove meilisearch", "expected_external_ids": []string{"notes/arch/meilisearch.md"}},
+		},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("upsert golden set failed: %d", resp.StatusCode)
+	}
+	resp, evalRun := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/eval", readerTok, map[string]any{
+		"golden_set_name": "core", "profile": "rag",
+	})
+	if resp.StatusCode != 200 || evalRun["status"] != "pending" {
+		t.Fatalf("start async eval failed: %d %v", resp.StatusCode, evalRun)
+	}
+	for {
+		worked, err := w.ProcessOne(ctx)
+		if err != nil {
+			t.Fatalf("worker drain: %v", err)
+		}
+		if !worked {
+			break
+		}
+	}
+	resp, evalDone := doJSON(t, ts, http.MethodGet, "/v1/collections/orion.notes/eval/"+evalRun["run_id"].(string), readerTok, nil)
+	if resp.StatusCode != 200 || evalDone["status"] != "completed" || evalDone["recall_at_10"].(float64) < 0.99 {
+		t.Fatalf("expected completed eval with Recall@10=1.0, got %d %v", resp.StatusCode, evalDone)
+	}
+
+	// 13. Blue/Green Generation Create -> P2 Backfill -> Atomic Promote -> Retire (DETACH CONCURRENTLY + DROP TABLE)
+	resp, gen2 := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/generations", adminTok, map[string]any{
+		"embed_model": "qwen3-0.6b-q8-1024d-v2", "litellm_model": "aether/qwen3-embedding:0.6b",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("create generation failed: %d %v", resp.StatusCode, gen2)
+	}
+	gen2ID := gen2["generation_id"].(string)
+	for {
+		worked, err := w.ProcessOne(ctx)
+		if err != nil {
+			t.Fatalf("worker backfill gen2: %v", err)
+		}
+		if !worked {
+			break
+		}
+	}
+	resp, prom := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/generations/"+gen2ID+"/promote", adminTok, nil)
+	if resp.StatusCode != 200 || prom["status"] != "active" {
+		t.Fatalf("promote gen2 failed: %d %v", resp.StatusCode, prom)
+	}
+	resp, ret := doJSON(t, ts, http.MethodDelete, "/v1/collections/orion.notes/generations/1", adminTok, nil)
+	if resp.StatusCode != 200 || ret["retired"] != true {
+		t.Fatalf("retire old gen1 failed: %d %v", resp.StatusCode, ret)
+	}
+
+	// 14. Second collection (pharos.library, egress_allowed=true) -> Gemini Decision Judge + Derived Auto-Tagger + Federated Search + /recommend!
+	egTrue := true
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/collections/pharos.library", adminTok, map[string]any{
+		"trust_domain":   "personal",
+		"description":    "Pharos book library",
+		"egress_allowed": &egTrue,
+		"source_epoch":   "e1",
+		"profiles": map[string]any{
+			"default": map[string]any{"mode": "hybrid", "target": "passages", "judge_provider": "gemini_decision"},
+		},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("create pharos.library failed: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/pharos.library/grants", adminTok, map[string]any{
+		"issuer": "https://auth.home.shdr.ch/realms/aether", "principal_type": "role", "principal_value": "orion-reader", "permission": "read",
+	})
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/collections/pharos.library/taggers", adminTok, map[string]any{
+		"taggers": []map[string]any{
+			{"name": "content_kind", "provider": "gemini_decision", "question": "Classify passage type", "options": []string{"deep_dive", "promo"}, "rubric_rev": "v1"},
+		},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("set auto-taggers failed: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/pharos.library/records/upsert", adminTok, map[string]any{
+		"external_id": "ddia-ch7", "source_epoch": "e1", "version": "1", "content_hash": "d1", "meta_hash": "dm1",
+		"title": "DDIA Ch7 Transactions", "text": "Snapshot isolation and MVCC in PostgreSQL storage engines.",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("upsert pharos doc failed: %d", resp.StatusCode)
+	}
+	for {
+		worked, err := w.ProcessOne(ctx)
+		if err != nil {
+			t.Fatalf("worker pharos embed+tag: %v", err)
+		}
+		if !worked {
+			break
+		}
+	}
+
+	// Verify derived.* auto-tagger wrote provenance without mutating source fields!
+	var derivedJSON string
+	if err := store.Pool.QueryRow(ctx, `SELECT derived::text FROM records_c2 WHERE external_id = 'ddia-ch7'`).Scan(&derivedJSON); err != nil || !strings.Contains(derivedJSON, `"content_kind"`) {
+		t.Fatalf("expected derived.content_kind populated, got err=%v derived=%s", err, derivedJSON)
+	}
+
+	// Verify Gemini Decision Judge works on egress_allowed=true collection with calibrated probability!
+	resp, gemSearch := doJSON(t, ts, http.MethodPost, "/v1/collections/pharos.library/search", readerTok, map[string]any{
+		"query": "postgresql mvcc snapshot isolation",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("gemini decision search failed %d: %v", resp.StatusCode, gemSearch)
+	}
+	gemExec := gemSearch["execution"].(map[string]any)
+	if gemExec["calibration_state"] != "calibrated" {
+		t.Fatalf("expected calibrated gemini_decision judge, got %v", gemExec)
+	}
+
+	// Verify Federated Search across orion.notes (egress=false) + pharos.library (egress=true):
+	// 1) Local federated succeeds with hits from BOTH collections;
+	// 2) Attempting external gemini_decision global_judge is BLOCKED (422) by egress intersection!
+	resp, fedOK := doJSON(t, ts, http.MethodPost, "/v1/search/federated", readerTok, map[string]any{
+		"query": "postgresql storage meilisearch",
+		"collections": []map[string]any{
+			{"name": "orion.notes", "reserve": 10},
+			{"name": "pharos.library", "reserve": 10},
+		},
+		"limit": 10,
+	})
+	if resp.StatusCode != 200 || fedOK["egress_permitted"] != false || len(fedOK["hits"].([]any)) < 2 {
+		t.Fatalf("unexpected federated search result %d: %v", resp.StatusCode, fedOK)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/search/federated", readerTok, map[string]any{
+		"query":          "postgresql",
+		"collections":    []map[string]any{{"name": "orion.notes"}, {"name": "pharos.library"}},
+		"global_judge":   true,
+		"judge_provider": "gemini_decision",
+	})
+	if resp.StatusCode != 422 {
+		t.Fatalf("expected 422 blocking external federated judge when one collection has egress_allowed=false, got %d", resp.StatusCode)
+	}
+
+	// 15. Unified Personal /recommend with positive seed + MMR diversity + taste_rubric Judge!
+	resp, recRes := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/recommend", readerTok, map[string]any{
+		"positive_external_ids": []string{"notes/arch/meilisearch.md"},
+		"mmr_diversity":         0.4,
+		"novelty":               0.2,
+		"taste_rubric":          "Prefer deep storage engineering over fluff",
+		"judge_provider":        "local_rerank",
+		"exclude_seeds":         true,
+		"limit":                 5,
+	})
+	if resp.StatusCode != 200 || recRes["rubric_applied"] != true || len(recRes["items"].([]any)) == 0 {
+		t.Fatalf("unexpected recommend result %d: %v", resp.StatusCode, recRes)
 	}
 }
