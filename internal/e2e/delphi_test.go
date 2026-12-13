@@ -148,7 +148,7 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 	defer store.Close()
 
 	verifier, err := auth.NewMultiIssuerVerifier(ctx, nil, map[string]bool{
-		"https://auth.home.shdr.ch/realms/aether|admin-sub": true,
+		"https://auth.example.com/realms/main|admin-sub": true,
 	}, true)
 	if err != nil {
 		t.Fatal(err)
@@ -233,16 +233,16 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 		Context:     ctxAsm,
 		Eval:        evalSvc,
 		Recommend:   recEng,
-		CORSOrigins: []string{"https://orion.home.shdr.ch"},
+		CORSOrigins: []string{"https://app.example.com"},
 		MCPHandler:  delphimcp.NewHandler(store, authz, ing, eng, ctxAsm),
 	}
 	h, _ := srv.Handler()
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
-	adminTok := "dev:https://auth.home.shdr.ch/realms/aether|admin-sub|admin"
-	readerTok := "dev:https://auth.home.shdr.ch/realms/aether|reader-sub|orion-reader"
-	writerTok := "dev:https://auth.home.shdr.ch/realms/aether|writer-sub|orion-writer"
+	adminTok := "dev:https://auth.example.com/realms/main|admin-sub|admin"
+	readerTok := "dev:https://auth.example.com/realms/main|reader-sub|orion-reader"
+	writerTok := "dev:https://auth.example.com/realms/main|writer-sub|orion-writer"
 
 	// 1. Unauthenticated request must return 401 RFC 9457 problem+json
 	resp, _ := doJSON(t, ts, http.MethodGet, "/v1/collections", "", nil)
@@ -279,13 +279,13 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 
 	// 4. Grant role-based read & write permissions
 	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/grants", adminTok, map[string]any{
-		"issuer": "https://auth.home.shdr.ch/realms/aether", "principal_type": "role", "principal_value": "orion-reader", "permission": "read",
+		"issuer": "https://auth.example.com/realms/main", "principal_type": "role", "principal_value": "orion-reader", "permission": "read",
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("grant read failed: %d", resp.StatusCode)
 	}
 	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/grants", adminTok, map[string]any{
-		"issuer": "https://auth.home.shdr.ch/realms/aether", "principal_type": "role", "principal_value": "orion-writer", "permission": "write",
+		"issuer": "https://auth.example.com/realms/main", "principal_type": "role", "principal_value": "orion-writer", "permission": "write",
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("grant write failed: %d", resp.StatusCode)
@@ -600,7 +600,7 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 		t.Fatalf("create pharos.library failed: %d", resp.StatusCode)
 	}
 	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/pharos.library/grants", adminTok, map[string]any{
-		"issuer": "https://auth.home.shdr.ch/realms/aether", "principal_type": "role", "principal_value": "orion-reader", "permission": "read",
+		"issuer": "https://auth.example.com/realms/main", "principal_type": "role", "principal_value": "orion-reader", "permission": "read",
 	})
 	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/collections/pharos.library/taggers", adminTok, map[string]any{
 		"taggers": []map[string]any{
