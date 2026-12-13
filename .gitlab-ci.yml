@@ -44,7 +44,7 @@ include:
       context: ops/postgres
       dockerfile: ops/postgres/Dockerfile
       platforms: "linux/amd64"
-      branch_tag: latest
+      branch_tag: "18.6-pgts1.6.1"
       digest_var: DELPHI_POSTGRES_IMAGE
       needs: [check:go-and-openapi]
       rules:
