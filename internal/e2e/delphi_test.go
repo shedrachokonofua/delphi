@@ -152,33 +152,60 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Mock LiteLLM passthrough HTTP server for gemini-decision-1 (:decide)
+	// Mock LiteLLM native POST /v1/decisions endpoint (OpenAIDecisionRequest -> OpenAIDecisionResponse).
 	mockLiteLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/decisions" {
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+			return
+		}
 		var body struct {
+			Model     string `json:"model"`
 			Questions []struct {
-				ID      string   `json:"id"`
-				Type    string   `json:"type"`
-				Options []string `json:"options"`
+				Name    string `json:"name"`
+				Type    string `json:"type"`
+				Choices []struct {
+					Value any `json:"value"`
+				} `json:"choices"`
 			} `json:"questions"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		var decs []map[string]any
+		var answers []map[string]any
 		for _, q := range body.Questions {
 			switch q.Type {
 			case "choice":
-				lbl := "deep_dive"
-				if len(q.Options) > 0 {
-					lbl = q.Options[0]
+				lbl := any("deep_dive")
+				if len(q.Choices) > 0 {
+					lbl = q.Choices[0].Value
 				}
-				decs = append(decs, map[string]any{"id": q.ID, "label": lbl, "probability": 0.91})
+				answers = append(answers, map[string]any{
+					"type":       "choice",
+					"name":       q.Name,
+					"choice":     lbl,
+					"confidence": 0.91,
+					"probabilities": []map[string]any{
+						{"value": lbl, "probability": 0.91},
+					},
+				})
 			case "score":
-				decs = append(decs, map[string]any{"id": q.ID, "score": 4.5})
+				answers = append(answers, map[string]any{
+					"type":       "score",
+					"name":       q.Name,
+					"score":      4.5,
+					"confidence": 0.89,
+				})
 			default:
-				decs = append(decs, map[string]any{"id": q.ID, "probability": 0.88})
+				answers = append(answers, map[string]any{
+					"type":        "predicate",
+					"name":        q.Name,
+					"probability": 0.88,
+				})
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"decisions": decs})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":   body.Model,
+			"answers": answers,
+		})
 	}))
 	defer mockLiteLLM.Close()
 
@@ -187,7 +214,7 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 	sched := worker.NewScheduler(emb)
 	ing := ingest.NewService(store, events.Noop())
 	mj := &mockJudge{}
-	gemJudge := judge.NewGeminiDecisionJudge(mockLiteLLM.URL+"/gemini/v1beta", "test-vkey", "gemini-decision-1", true)
+	gemJudge := judge.NewLiteLLMDecisionJudge("gemini_decision", mockLiteLLM.URL, "test-vkey", "gemini/gemini-decision-1", true)
 	eng := search.NewEngine(store, sched, mj, gemJudge)
 	ctxAsm := contextasm.New(store)
 	evalSvc := eval.NewService(store, eng)

@@ -98,21 +98,23 @@ func main() {
 	sched := worker.NewScheduler(embedder)
 
 	localJudge := judge.NewLocalRerankJudge(cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, cfg.RerankModel)
-	geminiJudge := judge.NewGeminiDecisionJudge(cfg.LiteLLMBaseURL+cfg.GeminiDecisionPath, cfg.LiteLLMAPIKey, cfg.GeminiDecisionModel, true)
-	jevJudge := judge.NewTypeSafeJevJudge(cfg.LiteLLMBaseURL+cfg.TypeSafeJevPath, cfg.LiteLLMAPIKey, cfg.TypeSafeJevVersion)
+	decisionJudge := judge.NewLiteLLMDecisionJudge("decision", cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, cfg.DecisionModel, true)
+	geminiJudge := judge.NewLiteLLMDecisionJudge("gemini_decision", cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, cfg.DecisionModel, true)
+	jevJudge := judge.NewLiteLLMDecisionJudge("typesafe_jev", cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, cfg.TypeSafeJevModel, true)
 
 	ing := ingest.NewService(store, pub)
-	eng := search.NewEngine(store, sched, localJudge, geminiJudge, jevJudge)
+	eng := search.NewEngine(store, sched, localJudge, decisionJudge, geminiJudge, jevJudge)
 	ctxAsm := contextasm.New(store)
 	evalSvc := eval.NewService(store, eng)
-	recEng := recommend.NewEngine(store, localJudge, geminiJudge, jevJudge)
+	recEng := recommend.NewEngine(store, localJudge, decisionJudge, geminiJudge, jevJudge)
 
 	if cfg.WorkerEnabled {
 		w := worker.New(store, sched, cfg.WorkerPollEvery, logger)
 		w.Judges = map[string]judge.Judge{
-			localJudge.Name():  localJudge,
-			geminiJudge.Name(): geminiJudge,
-			jevJudge.Name():    jevJudge,
+			localJudge.Name():    localJudge,
+			decisionJudge.Name(): decisionJudge,
+			geminiJudge.Name():   geminiJudge,
+			jevJudge.Name():      jevJudge,
 		}
 		w.EvalExec = evalSvc
 		w.Publisher = pub
