@@ -1,0 +1,29 @@
+version: "3"
+
+tasks:
+  m0:openapi:
+    desc: Dump OpenAPI 3.0.3 and 3.1 specs from the Huma v2 contract server
+    cmds:
+      - mkdir -p api
+      - go run ./cmd/delphi-stub --dump-openapi-30 api/openapi-3.0.json --dump-openapi-31 api/openapi-3.1.json
+
+  m0:codegen:
+    desc: Run the 5-language OpenAPI 3.0.3 client codegen + compile + roundtrip gate
+    deps: [m0:openapi]
+    cmds:
+      - bash scripts/m0-codegen-gate.sh
+
+  m0:probe-models:
+    desc: Probe live LiteLLM / llama-swap reranker (warm/cold/instruction/score) and multimodal embeddings
+    cmds:
+      - go run ./cmd/m0-model-probe
+
+  m0:pg-build:
+    desc: Build local PG 18 + pgvector + pg_textsearch 1.6.1 test image
+    cmds:
+      - docker build -f ops/postgres/Dockerfile.test -t delphi-test-pg18:m0 ops/postgres
+
+  m0:bench:
+    desc: Run PG 18 3-way vector + pg_textsearch + concurrency + cold-cache benchmark
+    cmds:
+      - go run ./cmd/m0-bench {{.CLI_ARGS}}

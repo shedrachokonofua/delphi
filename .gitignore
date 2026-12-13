@@ -1,0 +1,5 @@
+bin/
+.tmp/
+clients/generated/
+*.log
+.DS_Store
