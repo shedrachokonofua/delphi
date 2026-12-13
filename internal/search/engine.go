@@ -1,0 +1,1307 @@
+package search
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	pgvector "github.com/pgvector/pgvector-go"
+	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"gitlab.home.shdr.ch/so/delphi/internal/filter"
+	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
+	"gitlab.home.shdr.ch/so/delphi/internal/judge"
+	"gitlab.home.shdr.ch/so/delphi/internal/worker"
+)
+
+var ErrBadRequest = errors.New("bad request")
+
+type SortSpec struct {
+	Field string
+	Dir   string // asc | desc
+}
+
+type FacetSpec struct {
+	Field       string
+	Limit       int
+	Disjunctive bool
+}
+
+type GroupBySpec struct {
+	Field       string
+	MaxPerGroup int
+}
+
+type SimilarToSpec struct {
+	RecordExternalID string
+	ExcludeSelf      bool
+}
+
+type GraphSpec struct {
+	Hops     int
+	PPRAlpha float64
+	Boost    float64
+}
+
+type JudgeSpec struct {
+	Mode           string
+	Criteria       *string
+	MaxCandidates  int
+	MaxTokens      int
+	DeadlineMs     int
+	MinProbability *float64
+	AbstainBelow   *float64
+}
+
+type Request struct {
+	Profile     string
+	Query       *string
+	Queries     []string
+	SimilarTo   *SimilarToSpec
+	Mode        string // hybrid | lexical | semantic
+	Target      string // passages | records
+	Limit       int
+	Cursor      *string
+	View        string // compact | full | ids_only
+	FilterExpr  *string
+	Where       *filter.Node
+	Refinements map[string][]string
+	AsOf        *time.Time
+	Sort        []SortSpec
+	Facets      []FacetSpec
+	GroupBy     *GroupBySpec
+	Graph       *GraphSpec
+	Judge       *JudgeSpec
+	Explain     bool
+}
+
+type HitExplain struct {
+	LexicalRank  *int
+	LexicalBM25  *float64
+	VectorRank   *int
+	FP16Cosine   *float64
+	RRFScore     *float64
+	GraphBoost   *float64
+	JudgeRaw     *float64
+	JudgeProb    *float64
+	DecisionType *string
+}
+
+type Hit struct {
+	RecordExternalID string
+	ChunkID          *string
+	Version          int64
+	Score            float64
+	JudgeProb        *float64
+	Title            *string
+	Snippet          *string
+	Text             *string
+	Fields           map[string]string
+	Provenance       map[string]string
+	Explain          *HitExplain
+}
+
+type FacetBucket struct {
+	Value string
+	Count int
+}
+
+type FacetResult struct {
+	Domain    string // lexical_match | filter_eligible
+	Exact     bool
+	Truncated bool
+	Buckets   []FacetBucket
+}
+
+type Execution struct {
+	SearchID         string
+	Outcome          string // ok | no_hits | abstain | degraded | unjudged
+	Mode             string
+	Degraded         bool
+	DegradedReason   *string
+	VectorPath       string // none | exact_fp16 | split_bits_exact
+	CalibrationState string // none | calibrated
+	CalibrationRev   *string
+	JudgedCount      int
+	Underfilled      bool
+	ResolvedProfile  string
+	ProfileVersion   int
+	GenerationID     int64
+	Freshness        db.Freshness
+	TimingLexicalMs  int
+	TimingEmbedMs    int
+	TimingVectorMs   int
+	TimingGraphMs    int
+	TimingJudgeMs    int
+	TimingTotalMs    int
+}
+
+type Response struct {
+	Hits          []Hit
+	Facets        map[string]FacetResult
+	NextCursor    *string
+	TotalEstimate *int
+	Execution     Execution
+}
+
+type Engine struct {
+	Store     *db.Store
+	Scheduler *worker.Scheduler
+	Judges    map[string]judge.Judge
+}
+
+func NewEngine(store *db.Store, sched *worker.Scheduler, judges ...judge.Judge) *Engine {
+	jm := map[string]judge.Judge{}
+	for _, j := range judges {
+		if j != nil {
+			jm[j.Name()] = j
+		}
+	}
+	return &Engine{Store: store, Scheduler: sched, Judges: jm}
+}
+
+type candItem struct {
+	key          string // passage_id or record_id string key
+	recordID     int64
+	passageID    int64
+	externalID   string
+	chunkID      *string
+	version      int64
+	title        *string
+	text         string
+	tokenCount   int
+	fields       map[string]string
+	provenance   map[string]string
+	groupVal     string
+	occurredAt   *time.Time
+	lexRank      int
+	lexBM25      float64
+	hasLex       bool
+	vecRank      int
+	fp16Cosine   float64
+	hasVec       bool
+	rrfScore     float64
+	graphBoost   float64
+	judgeRaw     *float64
+	judgeProb    *float64
+	decisionType *string
+	finalScore   float64
+}
+
+func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*Response, error) {
+	tTotal := time.Now()
+	searchID := uuid.NewString()
+
+	if req.FilterExpr != nil && req.Where != nil {
+		return nil, fmt.Errorf("%w: filter and where are mutually exclusive", ErrBadRequest)
+	}
+
+	profileName, prof, err := col.ResolveProfile(req.Profile)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
+
+	mode := req.Mode
+	if mode == "" {
+		mode = prof.Mode
+	}
+	target := req.Target
+	if target == "" {
+		target = prof.Target
+	}
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	view := req.View
+	if view == "" {
+		view = "full"
+	}
+
+	// Build normalized query variants (max 4, deduplicated)
+	var queries []string
+	seenQ := map[string]bool{}
+	addQ := func(q string) {
+		q = strings.TrimSpace(q)
+		if q != "" && !seenQ[q] && len(queries) < 4 {
+			seenQ[q] = true
+			queries = append(queries, q)
+		}
+	}
+	if req.Query != nil {
+		addQ(*req.Query)
+	}
+	for _, q := range req.Queries {
+		addQ(q)
+	}
+	if req.SimilarTo != nil {
+		mode = "semantic"
+	}
+	if len(queries) == 0 && req.SimilarTo == nil {
+		// Filter/sort-only browse mode (Algolia / Mnemo inbox browse)
+		mode = "lexical"
+	}
+
+	// Parse filter expression if provided
+	rootFilter := req.Where
+	if req.FilterExpr != nil && strings.TrimSpace(*req.FilterExpr) != "" {
+		parsed, err := filter.ParseExpression(*req.FilterExpr, col.FieldSchema)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrBadRequest, err)
+		}
+		rootFilter = parsed
+	}
+
+	// Fire async Judge prewarm right at request start if profile uses a judge!
+	activeJudge := e.Judges[prof.JudgeProvider]
+	if activeJudge != nil && activeJudge.RequiresEgress() && !col.EgressAllowed {
+		return nil, fmt.Errorf("%w: collection %s has egress_allowed=false for judge %s", ErrBadRequest, col.Name, activeJudge.Name())
+	}
+	if activeJudge != nil && len(queries) > 0 && view != "ids_only" && len(req.Sort) == 0 {
+		activeJudge.Prewarm(ctx)
+	}
+
+	execInfo := Execution{
+		SearchID:         searchID,
+		Outcome:          "ok",
+		Mode:             mode,
+		VectorPath:       "none",
+		CalibrationState: "none",
+		ResolvedProfile:  profileName,
+		ProfileVersion:   col.ProfileVersion,
+		GenerationID:     col.ActiveGeneration,
+	}
+
+	// Explicit sort browse/lexical mode (supports deterministic keyset pagination for Mnemo inbox!)
+	if len(req.Sort) > 0 && req.SimilarTo == nil && (mode == "lexical" || len(queries) == 0) {
+		return e.searchSortedRecords(ctx, col, req, rootFilter, queries, limit, view, execInfo, tTotal)
+	}
+
+	cands := map[string]*candItem{}
+	var lexList [][]string
+	var vecList [][]string
+
+	// --- Leg 1: Lexical BM25 (pg_textsearch 1.6.1, force_custom_plan) ---
+	if (mode == "hybrid" || mode == "lexical") && len(queries) > 0 {
+		tLex := time.Now()
+		for _, q := range queries {
+			ids, err := e.runLexicalLeg(ctx, col, target, q, rootFilter, req.Refinements, req.AsOf, cands)
+			if err != nil {
+				return nil, fmt.Errorf("lexical leg: %w", err)
+			}
+			lexList = append(lexList, ids)
+		}
+		execInfo.TimingLexicalMs = int(time.Since(tLex).Milliseconds())
+	}
+
+	// --- Leg 2: Vector (M0 Winner: Adaptive Exact FP16 <=5k OR Split Exact passage_bits -> PK FP16 Rescore) ---
+	if mode == "hybrid" || mode == "semantic" {
+		var qVecs [][]float32
+		tEmb := time.Now()
+		if req.SimilarTo != nil {
+			sv, err := e.loadSimilarVector(ctx, col, req.SimilarTo.RecordExternalID)
+			if err != nil {
+				return nil, err
+			}
+			qVecs = append(qVecs, sv)
+		} else if len(queries) > 0 && e.Scheduler != nil {
+			var litellmModel string
+			_ = e.Store.Pool.QueryRow(ctx, `SELECT litellm_model FROM embedding_generations WHERE id = $1`, col.ActiveGeneration).Scan(&litellmModel)
+			if litellmModel == "" {
+				litellmModel = "aether/qwen3-embedding:0.6b"
+			}
+			for _, q := range queries {
+				v, err := e.Scheduler.EmbedInteractive(ctx, litellmModel, prof.QueryInstruct, q)
+				if err != nil {
+					if mode == "hybrid" {
+						execInfo.Degraded = true
+						reason := "embed_unavailable"
+						execInfo.DegradedReason = &reason
+						execInfo.Outcome = "degraded"
+						break
+					}
+					return nil, fmt.Errorf("query embed: %w", err)
+				}
+				qVecs = append(qVecs, v)
+			}
+		}
+		execInfo.TimingEmbedMs = int(time.Since(tEmb).Milliseconds())
+
+		if len(qVecs) > 0 {
+			tVec := time.Now()
+			for _, qv := range qVecs {
+				ids, vpath, err := e.runVectorLeg(ctx, col, prof, qv, req.SimilarTo, rootFilter, req.Refinements, req.AsOf, cands)
+				if err != nil {
+					return nil, fmt.Errorf("vector leg: %w", err)
+				}
+				execInfo.VectorPath = vpath
+				vecList = append(vecList, ids)
+			}
+			execInfo.TimingVectorMs = int(time.Since(tVec).Milliseconds())
+		}
+	}
+
+	// --- RRF Fusion (k=60) + Pre-Rerank Recency Boost ---
+	rrfK := float64(prof.RRFK)
+	if rrfK <= 0 {
+		rrfK = 60
+	}
+	for _, list := range lexList {
+		for rank, k := range list {
+			c := cands[k]
+			c.rrfScore += 1.0 / (rrfK + float64(rank+1))
+		}
+	}
+	for _, list := range vecList {
+		for rank, k := range list {
+			c := cands[k]
+			c.rrfScore += 1.0 / (rrfK + float64(rank+1))
+		}
+	}
+
+	// Apply pre-rerank recency boost if configured in profile
+	if prof.RecencyWeight > 0 && prof.RecencyHalfLife != "" {
+		if halfLife, err := parseDurationDays(prof.RecencyHalfLife); err == nil && halfLife > 0 {
+			now := time.Now().UTC()
+			for _, c := range cands {
+				if c.occurredAt != nil {
+					age := now.Sub(c.occurredAt.UTC())
+					if age < 0 {
+						age = 0
+					}
+					decay := math.Pow(0.5, age.Seconds()/halfLife.Seconds())
+					c.rrfScore *= (1.0 + prof.RecencyWeight*decay)
+				}
+			}
+		}
+	}
+
+	ordered := make([]*candItem, 0, len(cands))
+	for _, c := range cands {
+		c.finalScore = c.rrfScore
+		ordered = append(ordered, c)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].finalScore != ordered[j].finalScore {
+			return ordered[i].finalScore > ordered[j].finalScore
+		}
+		return ordered[i].recordID < ordered[j].recordID
+	})
+
+	// --- Associative Graph Boost (HippoRAG 2 style 1-2 hop PPR over record_links in <2ms!) ---
+	if req.Graph != nil && req.Graph.Hops > 0 && len(ordered) > 0 {
+		tGraph := time.Now()
+		if err := e.applyGraphPPR(ctx, col, req.Graph, ordered, cands); err == nil {
+			ordered = ordered[:0]
+			for _, c := range cands {
+				ordered = append(ordered, c)
+			}
+			sort.Slice(ordered, func(i, j int) bool {
+				if ordered[i].finalScore != ordered[j].finalScore {
+					return ordered[i].finalScore > ordered[j].finalScore
+				}
+				return ordered[i].recordID < ordered[j].recordID
+			})
+		}
+		execInfo.TimingGraphMs = int(time.Since(tGraph).Milliseconds())
+	}
+
+	// --- Pluggable Judge Stage (DB connections already released back to pool!) ---
+	if activeJudge != nil && len(ordered) > 0 && len(queries) > 0 && view != "ids_only" {
+		jReq := judge.ScoreRequest{
+			Query:         queries[0],
+			Criteria:      prof.JudgeCriteria,
+			Mode:          "relevance",
+			MaxCandidates: prof.JudgeMaxCand,
+			MaxTokens:     prof.JudgeMaxTokens,
+			DeadlineMs:    prof.JudgeDeadlineMs,
+		}
+		if req.Judge != nil {
+			if req.Judge.Mode != "" {
+				jReq.Mode = req.Judge.Mode
+			}
+			if req.Judge.Criteria != nil && *req.Judge.Criteria != "" {
+				jReq.Criteria = *req.Judge.Criteria
+			}
+			if req.Judge.MaxCandidates > 0 {
+				jReq.MaxCandidates = min(req.Judge.MaxCandidates, prof.JudgeMaxCand)
+			}
+			if req.Judge.MaxTokens > 0 {
+				jReq.MaxTokens = min(req.Judge.MaxTokens, prof.JudgeMaxTokens)
+			}
+			if req.Judge.DeadlineMs > 0 {
+				jReq.DeadlineMs = min(req.Judge.DeadlineMs, prof.JudgeDeadlineMs)
+			}
+		}
+		for _, c := range ordered {
+			txt := c.text
+			if c.title != nil && *c.title != "" {
+				txt = *c.title + "\n" + txt
+			}
+			jReq.Candidates = append(jReq.Candidates, judge.Candidate{
+				Key:        c.key,
+				Text:       txt,
+				TokenCount: c.tokenCount,
+			})
+		}
+		jResp, err := activeJudge.Score(ctx, jReq)
+		if err != nil {
+			if prof.JudgeOnFailure == "error" {
+				return nil, fmt.Errorf("judge failed (on_failure=error): %w", err)
+			}
+			execInfo.Degraded = true
+			reason := "judge_failed"
+			if errors.Is(err, context.DeadlineExceeded) {
+				reason = "judge_timeout"
+			}
+			execInfo.DegradedReason = &reason
+			execInfo.Outcome = "degraded"
+		} else {
+			execInfo.TimingJudgeMs = jResp.LatencyMs
+			execInfo.CalibrationState = jResp.CalibrationState
+			execInfo.CalibrationRev = jResp.CalibrationRev
+			execInfo.JudgedCount = jResp.JudgedCount
+			for _, c := range ordered {
+				if sc, ok := jResp.Scores[c.key]; ok {
+					raw := sc.RawScore
+					dt := sc.DecisionType
+					c.judgeRaw = &raw
+					c.judgeProb = sc.Prob
+					c.decisionType = &dt
+					c.finalScore = raw
+				}
+			}
+			sort.Slice(ordered, func(i, j int) bool {
+				if ordered[i].finalScore != ordered[j].finalScore {
+					return ordered[i].finalScore > ordered[j].finalScore
+				}
+				return ordered[i].rrfScore > ordered[j].rrfScore
+			})
+			// Calibrated cutoff & abstention ONLY when calibrated and full budgeted set was judged!
+			if jResp.CalibrationState == "calibrated" && jResp.JudgedCount == jResp.BudgetedCount && req.Judge != nil {
+				if req.Judge.MinProbability != nil {
+					filtered := ordered[:0]
+					for _, c := range ordered {
+						if c.judgeProb != nil && *c.judgeProb >= *req.Judge.MinProbability {
+							filtered = append(filtered, c)
+						}
+					}
+					ordered = filtered
+				}
+				if req.Judge.AbstainBelow != nil {
+					maxP := 0.0
+					for _, c := range ordered {
+						if c.judgeProb != nil && *c.judgeProb > maxP {
+							maxP = *c.judgeProb
+						}
+					}
+					if maxP < *req.Judge.AbstainBelow {
+						execInfo.Outcome = "abstain"
+					}
+				}
+			}
+		}
+	} else if activeJudge == nil && len(ordered) > 0 {
+		execInfo.Outcome = "unjudged"
+	}
+
+	// --- Optional group_by Collapse (e.g. conversation_id max_per_group: 1) ---
+	if req.GroupBy != nil && req.GroupBy.Field != "" {
+		maxPer := req.GroupBy.MaxPerGroup
+		if maxPer <= 0 {
+			maxPer = 1
+		}
+		counts := map[string]int{}
+		grouped := make([]*candItem, 0, len(ordered))
+		for _, c := range ordered {
+			gk := c.fields[req.GroupBy.Field]
+			if gk == "" {
+				gk = c.groupVal
+			}
+			if gk == "" {
+				gk = c.externalID
+			}
+			if counts[gk] < maxPer {
+				counts[gk]++
+				grouped = append(grouped, c)
+			}
+		}
+		ordered = grouped
+	}
+
+	// Record-level deduplication when target=records or multiple chunks from same record matched
+	if target == "records" {
+		seenRec := map[int64]bool{}
+		dedup := make([]*candItem, 0, len(ordered))
+		for _, c := range ordered {
+			if !seenRec[c.recordID] {
+				seenRec[c.recordID] = true
+				dedup = append(dedup, c)
+			}
+		}
+		ordered = dedup
+	}
+
+	totalEst := len(ordered)
+	if len(ordered) > limit {
+		ordered = ordered[:limit]
+	}
+	if len(ordered) == 0 && !execInfo.Degraded {
+		execInfo.Outcome = "no_hits"
+	}
+
+	// --- Format Hits according to `view` (compact | full | ids_only) ---
+	hits := make([]Hit, 0, len(ordered))
+	highlightQ := ""
+	if len(queries) > 0 {
+		highlightQ = queries[0]
+	}
+	for _, c := range ordered {
+		h := Hit{
+			RecordExternalID: c.externalID,
+			Version:          c.version,
+			Score:            c.finalScore,
+			JudgeProb:        c.judgeProb,
+		}
+		if view != "ids_only" {
+			h.ChunkID = c.chunkID
+			h.Title = c.title
+			h.Provenance = c.provenance
+			snip := makeSnippet(c.text, highlightQ, 240)
+			h.Snippet = &snip
+		}
+		if view == "full" {
+			txt := c.text
+			h.Text = &txt
+			h.Fields = c.fields
+		}
+		if req.Explain {
+			ex := &HitExplain{
+				JudgeRaw:     c.judgeRaw,
+				JudgeProb:    c.judgeProb,
+				DecisionType: c.decisionType,
+			}
+			if c.hasLex {
+				r := c.lexRank
+				b := c.lexBM25
+				ex.LexicalRank = &r
+				ex.LexicalBM25 = &b
+			}
+			if c.hasVec {
+				r := c.vecRank
+				cos := c.fp16Cosine
+				ex.VectorRank = &r
+				ex.FP16Cosine = &cos
+			}
+			rrf := c.rrfScore
+			ex.RRFScore = &rrf
+			if c.graphBoost > 0 {
+				gb := c.graphBoost
+				ex.GraphBoost = &gb
+			}
+			h.Explain = ex
+		}
+		hits = append(hits, h)
+	}
+
+	// --- Explicit-Domain Facets (with max 2 disjunctive refinements) ---
+	var facets map[string]FacetResult
+	if len(req.Facets) > 0 {
+		facets, err = e.computeFacets(ctx, col, req.Facets, rootFilter, req.Refinements, req.AsOf, mode)
+		if err != nil {
+			return nil, fmt.Errorf("facets: %w", err)
+		}
+	}
+
+	freshness, _ := e.Store.GetFreshness(ctx, col)
+	execInfo.Freshness = freshness
+	execInfo.TimingTotalMs = int(time.Since(tTotal).Milliseconds())
+
+	return &Response{
+		Hits:          hits,
+		Facets:        facets,
+		TotalEstimate: &totalEst,
+		Execution:     execInfo,
+	}, nil
+}
+
+func (e *Engine) runLexicalLeg(
+	ctx context.Context,
+	col *db.Collection,
+	target, query string,
+	rootFilter *filter.Node,
+	refinements map[string][]string,
+	asOf *time.Time,
+	cands map[string]*candItem,
+) ([]string, error) {
+	tx, err := e.Store.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	// M0 proven: prevents pgx prepared statement generic-plan fallback on pg_textsearch!
+	_, _ = tx.Exec(ctx, `SET LOCAL plan_cache_mode = force_custom_plan`)
+
+	compiled, err := filter.Compile(col, rootFilter, refinements, "", asOf, "r", "r", 2)
+	if err != nil {
+		return nil, err
+	}
+	args := append([]any{query}, compiled.Args...)
+
+	var q string
+	if target == "records" {
+		q = fmt.Sprintf(`
+			SELECT r.id, 0::bigint, r.external_id, NULL::text, r.version, r.title, COALESCE(r.body,''), 0,
+			       r.fields, '{}'::jsonb, COALESCE(r.group_key,''), r.occurred_at,
+			       -(r.body <@> to_bm25query($1, '%s')) AS bm25
+			FROM %s r
+			WHERE NOT r.deleted AND r.body IS NOT NULL AND (%s)
+			ORDER BY r.body <@> to_bm25query($1, '%s')
+			LIMIT 120`, col.RecordsBM25Idx(), col.RecordsTable(), compiled.SQL, col.RecordsBM25Idx())
+	} else {
+		q = fmt.Sprintf(`
+			SELECT r.id, p.id, r.external_id, p.chunk_id, r.version, r.title, p.chunk_text, p.token_count,
+			       r.fields, p.provenance, COALESCE(r.group_key,''), r.occurred_at,
+			       -(p.chunk_text <@> to_bm25query($1, '%s')) AS bm25
+			FROM %s p
+			JOIN %s r ON r.id = p.record_id
+			WHERE NOT r.deleted AND (%s)
+			ORDER BY p.chunk_text <@> to_bm25query($1, '%s')
+			LIMIT 120`, col.PassagesBM25Idx(), col.PassagesTable(), col.RecordsTable(), compiled.SQL, col.PassagesBM25Idx())
+	}
+
+	rows, err := tx.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []string
+	rank := 0
+	for rows.Next() {
+		var recID, pasID, ver int64
+		var extID, text, grpVal string
+		var chunkID, title *string
+		var tokCnt int
+		var fieldsRaw, provRaw []byte
+		var occ *time.Time
+		var bm25 float64
+		if err := rows.Scan(&recID, &pasID, &extID, &chunkID, &ver, &title, &text, &tokCnt, &fieldsRaw, &provRaw, &grpVal, &occ, &bm25); err != nil {
+			return nil, err
+		}
+		if bm25 <= 0 {
+			continue
+		}
+		rank++
+		key := fmt.Sprintf("p:%d", pasID)
+		if pasID == 0 {
+			key = fmt.Sprintf("r:%d", recID)
+		}
+		c, ok := cands[key]
+		if !ok {
+			flds := map[string]string{}
+			prov := map[string]string{}
+			_ = json.Unmarshal(fieldsRaw, &flds)
+			_ = json.Unmarshal(provRaw, &prov)
+			c = &candItem{
+				key: key, recordID: recID, passageID: pasID, externalID: extID, chunkID: chunkID,
+				version: ver, title: title, text: text, tokenCount: tokCnt,
+				fields: flds, provenance: prov, groupVal: grpVal, occurredAt: occ,
+			}
+			cands[key] = c
+		}
+		if !c.hasLex || bm25 > c.lexBM25 {
+			c.hasLex = true
+			c.lexRank = rank
+			c.lexBM25 = bm25
+		}
+		ids = append(ids, key)
+	}
+	return ids, rows.Err()
+}
+
+func (e *Engine) runVectorLeg(
+	ctx context.Context,
+	col *db.Collection,
+	prof db.QueryProfile,
+	queryVec []float32,
+	sim *SimilarToSpec,
+	rootFilter *filter.Node,
+	refinements map[string][]string,
+	asOf *time.Time,
+	cands map[string]*candItem,
+) ([]string, string, error) {
+	compiled, err := filter.Compile(col, rootFilter, refinements, "", asOf, "b", "r", 4)
+	if err != nil {
+		return nil, "none", err
+	}
+
+	bitsStr := ingest.BinaryQuantize(queryVec)
+	hv := pgvector.NewHalfVector(queryVec)
+	depth := prof.BinaryDepth
+	if depth <= 0 {
+		depth = 480
+	}
+
+	// Exclude self for similar_to if requested
+	extraWhere := ""
+	extraArgs := []any{}
+	if sim != nil && sim.ExcludeSelf {
+		compiled.NeedsRecordsJoin = true
+		p := fmt.Sprintf("$%d", 4+len(compiled.Args))
+		extraWhere = fmt.Sprintf(" AND r.external_id != %s", p)
+		extraArgs = append(extraArgs, sim.RecordExternalID)
+	}
+
+	// M0 Winner: Physically split passage_bits (68MB, fits in shared_buffers) -> PK rescore on passage_vectors!
+	// Zero HNSW! Uses B-tree/GIN when selective, sequential bit scan when broad.
+	fromBits := fmt.Sprintf("FROM %s b", col.BitsTable())
+	if compiled.NeedsRecordsJoin {
+		fromBits = fmt.Sprintf("FROM %s b JOIN %s r ON r.id = b.record_id", col.BitsTable(), col.RecordsTable())
+	}
+
+	sql := fmt.Sprintf(`
+		WITH cand AS MATERIALIZED (
+			SELECT b.passage_id
+			%s
+			WHERE (%s)%s
+			ORDER BY b.bits <~> $1::bit(1024)
+			LIMIT $3
+		),
+		rescored AS (
+			SELECT v.passage_id, (1.0 - (v.embedding <=> $2)) AS cosine
+			FROM cand c
+			JOIN %s v ON v.generation_id = %d AND v.passage_id = c.passage_id
+			ORDER BY v.embedding <=> $2
+			LIMIT 120
+		)
+		SELECT r.id, p.id, r.external_id, p.chunk_id, r.version, r.title, p.chunk_text, p.token_count,
+		       r.fields, p.provenance, COALESCE(r.group_key,''), r.occurred_at, rs.cosine
+		FROM rescored rs
+		JOIN %s p ON p.id = rs.passage_id
+		JOIN %s r ON r.id = p.record_id
+		WHERE NOT r.deleted
+		ORDER BY rs.cosine DESC`,
+		fromBits, compiled.SQL, extraWhere,
+		col.VectorsTable(), col.ActiveGeneration,
+		col.PassagesTable(), col.RecordsTable(),
+	)
+
+	args := append([]any{bitsStr, hv, depth}, compiled.Args...)
+	args = append(args, extraArgs...)
+
+	rows, err := e.Store.Pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, "split_bits_exact", err
+	}
+	defer rows.Close()
+
+	var ids []string
+	rank := 0
+	for rows.Next() {
+		var recID, pasID, ver int64
+		var extID, text, grpVal string
+		var chunkID, title *string
+		var tokCnt int
+		var fieldsRaw, provRaw []byte
+		var occ *time.Time
+		var cosine float64
+		if err := rows.Scan(&recID, &pasID, &extID, &chunkID, &ver, &title, &text, &tokCnt, &fieldsRaw, &provRaw, &grpVal, &occ, &cosine); err != nil {
+			return nil, "split_bits_exact", err
+		}
+		rank++
+		key := fmt.Sprintf("p:%d", pasID)
+		c, ok := cands[key]
+		if !ok {
+			flds := map[string]string{}
+			prov := map[string]string{}
+			_ = json.Unmarshal(fieldsRaw, &flds)
+			_ = json.Unmarshal(provRaw, &prov)
+			c = &candItem{
+				key: key, recordID: recID, passageID: pasID, externalID: extID, chunkID: chunkID,
+				version: ver, title: title, text: text, tokenCount: tokCnt,
+				fields: flds, provenance: prov, groupVal: grpVal, occurredAt: occ,
+			}
+			cands[key] = c
+		}
+		if !c.hasVec || cosine > c.fp16Cosine {
+			c.hasVec = true
+			c.vecRank = rank
+			c.fp16Cosine = cosine
+		}
+		ids = append(ids, key)
+	}
+	return ids, "split_bits_exact", rows.Err()
+}
+
+func (e *Engine) loadSimilarVector(ctx context.Context, col *db.Collection, externalID string) ([]float32, error) {
+	var hv pgvector.HalfVector
+	err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT v.embedding
+		FROM %s r
+		JOIN %s p ON p.set_id = r.current_set_id
+		JOIN %s v ON v.generation_id = $2 AND v.passage_id = p.id
+		WHERE r.external_id = $1 AND NOT r.deleted
+		ORDER BY p.chunk_index ASC
+		LIMIT 1`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable()),
+		externalID, col.ActiveGeneration,
+	).Scan(&hv)
+	if err != nil {
+		return nil, fmt.Errorf("%w: no embedding found for similar_to record %q", ErrBadRequest, externalID)
+	}
+	return hv.Slice(), nil
+}
+
+// applyGraphPPR runs lightweight 1-2 hop Personalized PageRank over record_links in Go (<2ms)
+// to boost and surface multi-hop connected records (HippoRAG 2 style, zero Neo4j!).
+func (e *Engine) applyGraphPPR(ctx context.Context, col *db.Collection, g *GraphSpec, seeds []*candItem, cands map[string]*candItem) error {
+	seedLimit := min(20, len(seeds))
+	alpha := g.PPRAlpha
+	if alpha <= 0 || alpha >= 1 {
+		alpha = 0.15
+	}
+	boostWeight := g.Boost
+	if boostWeight <= 0 {
+		boostWeight = 0.25
+	}
+	hops := min(2, g.Hops)
+
+	// Map external_id -> seed score
+	scores := map[string]float64{}
+	frontier := make([]string, 0, seedLimit)
+	for i := range seedLimit {
+		ext := seeds[i].externalID
+		if _, seen := scores[ext]; !seen {
+			frontier = append(frontier, ext)
+		}
+		scores[ext] += seeds[i].rrfScore
+	}
+
+	type edge struct {
+		dst    string
+		weight float64
+	}
+	adj := map[string][]edge{}
+
+	for hop := 0; hop < hops && len(frontier) > 0; hop++ {
+		rows, err := e.Store.Pool.Query(ctx, `
+			SELECT src_external_id, dst_external_id, weight
+			FROM record_links
+			WHERE src_collection_id = $1 AND dst_collection_id = $1 AND src_external_id = ANY($2)
+			UNION ALL
+			SELECT dst_external_id, src_external_id, weight * 0.7
+			FROM record_links
+			WHERE src_collection_id = $1 AND dst_collection_id = $1 AND dst_external_id = ANY($2)`,
+			col.ID, frontier)
+		if err != nil {
+			return err
+		}
+		nextSet := map[string]bool{}
+		for rows.Next() {
+			var src, dst string
+			var w float64
+			if err := rows.Scan(&src, &dst, &w); err == nil {
+				adj[src] = append(adj[src], edge{dst: dst, weight: w})
+				if _, known := scores[dst]; !known {
+					nextSet[dst] = true
+				}
+			}
+		}
+		rows.Close()
+
+		// 1-step PPR propagation
+		nextScores := map[string]float64{}
+		for u, sc := range scores {
+			nextScores[u] += alpha * sc
+			es := adj[u]
+			if len(es) == 0 {
+				continue
+			}
+			sumW := 0.0
+			for _, ed := range es {
+				sumW += ed.weight
+			}
+			for _, ed := range es {
+				nextScores[ed.dst] += (1.0 - alpha) * sc * (ed.weight / sumW)
+			}
+		}
+		scores = nextScores
+		frontier = frontier[:0]
+		for ext := range nextSet {
+			frontier = append(frontier, ext)
+		}
+	}
+
+	// Boost existing candidates + hydrate top newly-discovered neighbor records!
+	existingExts := map[string]bool{}
+	for _, c := range cands {
+		existingExts[c.externalID] = true
+		if ppr, ok := scores[c.externalID]; ok && ppr > 0 {
+			c.graphBoost = boostWeight * ppr
+			c.finalScore = c.rrfScore + c.graphBoost
+		}
+	}
+
+	var newExts []string
+	for ext, ppr := range scores {
+		if !existingExts[ext] && ppr > 0 {
+			newExts = append(newExts, ext)
+		}
+	}
+	sort.Slice(newExts, func(i, j int) bool { return scores[newExts[i]] > scores[newExts[j]] })
+	if len(newExts) > 10 {
+		newExts = newExts[:10]
+	}
+	if len(newExts) > 0 {
+		rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
+			SELECT r.id, r.external_id, r.version, r.title, COALESCE(r.body,''), r.fields, COALESCE(r.group_key,''), r.occurred_at
+			FROM %s r
+			WHERE NOT r.deleted AND r.external_id = ANY($1)`, col.RecordsTable()), newExts)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var recID, ver int64
+				var extID, body, grpVal string
+				var title *string
+				var fieldsRaw []byte
+				var occ *time.Time
+				if err := rows.Scan(&recID, &extID, &ver, &title, &body, &fieldsRaw, &grpVal, &occ); err == nil {
+					flds := map[string]string{}
+					_ = json.Unmarshal(fieldsRaw, &flds)
+					gb := boostWeight * scores[extID]
+					key := fmt.Sprintf("r:%d", recID)
+					cands[key] = &candItem{
+						key: key, recordID: recID, externalID: extID, version: ver,
+						title: title, text: body, tokenCount: ingest.EstimateTokens(body),
+						fields: flds, provenance: map[string]string{"source": "graph_ppr"},
+						groupVal: grpVal, occurredAt: occ, graphBoost: gb, finalScore: gb,
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// searchSortedRecords handles deterministic sort + keyset cursor pagination (Mnemo inbox keyword mode).
+func (e *Engine) searchSortedRecords(
+	ctx context.Context,
+	col *db.Collection,
+	req Request,
+	rootFilter *filter.Node,
+	queries []string,
+	limit int,
+	view string,
+	execInfo Execution,
+	tTotal time.Time,
+) (*Response, error) {
+	tLex := time.Now()
+	s := req.Sort[0]
+	def, ok := col.FieldSchema[s.Field]
+	if !ok || !def.Sortable || def.Slot == "" {
+		return nil, fmt.Errorf("%w: field %q is not a declared sortable slot", ErrBadRequest, s.Field)
+	}
+	dir := "DESC"
+	cmp := "<"
+	if strings.EqualFold(s.Dir, "asc") {
+		dir = "ASC"
+		cmp = ">"
+	}
+
+	compiled, err := filter.Compile(col, rootFilter, req.Refinements, "", req.AsOf, "r", "r", 1)
+	if err != nil {
+		return nil, err
+	}
+	args := append([]any{}, compiled.Args...)
+	whereParts := []string{"NOT r.deleted", "(" + compiled.SQL + ")"}
+
+	if len(queries) > 0 {
+		p := fmt.Sprintf("$%d", len(args)+1)
+		args = append(args, queries[0])
+		whereParts = append(whereParts, fmt.Sprintf("to_tsvector('english', COALESCE(r.title,'') || ' ' || COALESCE(r.body,'')) @@ websearch_to_tsquery('english', %s)", p))
+	}
+
+	if req.Cursor != nil && *req.Cursor != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(*req.Cursor)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid cursor", ErrBadRequest)
+		}
+		var cur struct {
+			Val string `json:"v"`
+			ID  int64  `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &cur); err != nil {
+			return nil, fmt.Errorf("%w: malformed cursor", ErrBadRequest)
+		}
+		pVal := fmt.Sprintf("$%d", len(args)+1)
+		pID := fmt.Sprintf("$%d", len(args)+2)
+		if def.Type == "timestamptz" {
+			t, err := time.Parse(time.RFC3339Nano, cur.Val)
+			if err != nil {
+				return nil, fmt.Errorf("%w: bad cursor time", ErrBadRequest)
+			}
+			args = append(args, t, cur.ID)
+		} else {
+			args = append(args, cur.Val, cur.ID)
+		}
+		whereParts = append(whereParts, fmt.Sprintf("(r.%s, r.id) %s (%s, %s)", def.Slot, cmp, pVal, pID))
+	}
+
+	pLim := fmt.Sprintf("$%d", len(args)+1)
+	args = append(args, limit+1)
+
+	sortExpr := fmt.Sprintf("r.%s::text", def.Slot)
+	if def.Type == "timestamptz" {
+		sortExpr = fmt.Sprintf(`to_char(r.%s AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`, def.Slot)
+	}
+	q := fmt.Sprintf(`
+		SELECT r.id, r.external_id, r.version, r.title, COALESCE(r.body,''), r.fields, %s
+		FROM %s r
+		WHERE %s
+		ORDER BY r.%s %s NULLS LAST, r.id %s
+		LIMIT %s`,
+		sortExpr, col.RecordsTable(), strings.Join(whereParts, " AND "), def.Slot, dir, dir, pLim)
+
+	rows, err := e.Store.Pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var hits []Hit
+	var lastID int64
+	var lastSortVal string
+	hasMore := false
+	for rows.Next() {
+		var id, ver int64
+		var extID, body string
+		var title, sortVal *string
+		var fieldsRaw []byte
+		if err := rows.Scan(&id, &extID, &ver, &title, &body, &fieldsRaw, &sortVal); err != nil {
+			return nil, err
+		}
+		if len(hits) == limit {
+			hasMore = true
+			break
+		}
+		flds := map[string]string{}
+		_ = json.Unmarshal(fieldsRaw, &flds)
+		h := Hit{RecordExternalID: extID, Version: ver, Score: 1.0}
+		if view != "ids_only" {
+			h.Title = title
+			hlQ := ""
+			if len(queries) > 0 {
+				hlQ = queries[0]
+			}
+			snip := makeSnippet(body, hlQ, 240)
+			h.Snippet = &snip
+		}
+		if view == "full" {
+			h.Text = &body
+			h.Fields = flds
+		}
+		hits = append(hits, h)
+		lastID = id
+		if sortVal != nil {
+			lastSortVal = *sortVal
+		}
+	}
+
+	var nextCursor *string
+	if hasMore && lastSortVal != "" {
+		b, _ := json.Marshal(map[string]any{"v": lastSortVal, "id": lastID})
+		c := base64.RawURLEncoding.EncodeToString(b)
+		nextCursor = &c
+	}
+
+	execInfo.TimingLexicalMs = int(time.Since(tLex).Milliseconds())
+	if len(hits) == 0 {
+		execInfo.Outcome = "no_hits"
+	} else {
+		execInfo.Outcome = "unjudged"
+	}
+	var facets map[string]FacetResult
+	if len(req.Facets) > 0 {
+		facets, err = e.computeFacets(ctx, col, req.Facets, rootFilter, req.Refinements, req.AsOf, "lexical")
+		if err != nil {
+			return nil, err
+		}
+	}
+	freshness, _ := e.Store.GetFreshness(ctx, col)
+	execInfo.Freshness = freshness
+	execInfo.TimingTotalMs = int(time.Since(tTotal).Milliseconds())
+
+	return &Response{
+		Hits:       hits,
+		Facets:     facets,
+		NextCursor: nextCursor,
+		Execution:  execInfo,
+	}, nil
+}
+
+func (e *Engine) computeFacets(
+	ctx context.Context,
+	col *db.Collection,
+	specs []FacetSpec,
+	rootFilter *filter.Node,
+	refinements map[string][]string,
+	asOf *time.Time,
+	mode string,
+) (map[string]FacetResult, error) {
+	out := make(map[string]FacetResult, len(specs))
+	disjCount := 0
+	domain := "filter_eligible"
+	if mode == "lexical" {
+		domain = "lexical_match"
+	}
+
+	for _, fs := range specs {
+		def, ok := col.FieldSchema[fs.Field]
+		if !ok && fs.Field != "tags" {
+			return nil, fmt.Errorf("%w: undeclared facet field %q", ErrBadRequest, fs.Field)
+		}
+		if fs.Field == "tags" {
+			def = db.FieldDef{Type: "keyword[]", Slot: "tags", Facetable: true}
+		}
+		if !def.Facetable {
+			return nil, fmt.Errorf("%w: field %q is not facetable", ErrBadRequest, fs.Field)
+		}
+		skipField := ""
+		if fs.Disjunctive {
+			disjCount++
+			if disjCount > 2 {
+				return nil, fmt.Errorf("%w: max 2 disjunctive facet dimensions in v1", ErrBadRequest)
+			}
+			skipField = fs.Field
+		}
+		lim := fs.Limit
+		if lim <= 0 {
+			lim = 10
+		}
+		compiled, err := filter.Compile(col, rootFilter, refinements, skipField, asOf, "r", "r", 1)
+		if err != nil {
+			return nil, err
+		}
+		var q string
+		if def.Type == "keyword[]" && def.Slot == "tags" {
+			q = fmt.Sprintf(`
+				SELECT val, count(*)::int FROM (
+					SELECT unnest(r.tags) AS val FROM %s r WHERE NOT r.deleted AND (%s) LIMIT 50000
+				) t GROUP BY val ORDER BY count(*) DESC, val ASC LIMIT %d`, col.RecordsTable(), compiled.SQL, lim+1)
+		} else if def.Slot != "" {
+			q = fmt.Sprintf(`
+				SELECT r.%s::text AS val, count(*)::int
+				FROM %s r
+				WHERE NOT r.deleted AND r.%s IS NOT NULL AND (%s)
+				GROUP BY r.%s
+				ORDER BY count(*) DESC, val ASC
+				LIMIT %d`, def.Slot, col.RecordsTable(), def.Slot, compiled.SQL, def.Slot, lim+1)
+		} else {
+			p := fmt.Sprintf("$%d", len(compiled.Args)+1)
+			compiled.Args = append(compiled.Args, fs.Field)
+			q = fmt.Sprintf(`
+				SELECT (r.fields ->> %s) AS val, count(*)::int
+				FROM %s r
+				WHERE NOT r.deleted AND (r.fields ->> %s) IS NOT NULL AND (%s)
+				GROUP BY 1
+				ORDER BY count(*) DESC, val ASC
+				LIMIT %d`, p, col.RecordsTable(), p, compiled.SQL, lim+1)
+		}
+
+		rows, err := e.Store.Pool.Query(ctx, q, compiled.Args...)
+		if err != nil {
+			return nil, err
+		}
+		buckets := []FacetBucket{}
+		truncated := false
+		for rows.Next() {
+			var val string
+			var cnt int
+			if err := rows.Scan(&val, &cnt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if len(buckets) == lim {
+				truncated = true
+				break
+			}
+			buckets = append(buckets, FacetBucket{Value: val, Count: cnt})
+		}
+		rows.Close()
+		out[fs.Field] = FacetResult{
+			Domain:    domain,
+			Exact:     def.Type != "keyword[]",
+			Truncated: truncated,
+			Buckets:   buckets,
+		}
+	}
+	return out, nil
+}
+
+func makeSnippet(text, query string, maxChars int) string {
+	text = strings.TrimSpace(text)
+	if len(text) <= maxChars {
+		return highlightTerms(text, query)
+	}
+	// Find first matching query term to center snippet window
+	lower := strings.ToLower(text)
+	best := 0
+	for _, w := range strings.Fields(strings.ToLower(query)) {
+		if len(w) < 3 {
+			continue
+		}
+		if idx := strings.Index(lower, w); idx >= 0 {
+			best = max(0, idx-maxChars/3)
+			break
+		}
+	}
+	end := min(len(text), best+maxChars)
+	snip := text[best:end]
+	if best > 0 {
+		snip = "..." + snip
+	}
+	if end < len(text) {
+		snip = snip + "..."
+	}
+	return highlightTerms(snip, query)
+}
+
+func highlightTerms(s, query string) string {
+	if query == "" {
+		return s
+	}
+	terms := strings.Fields(query)
+	out := s
+	for _, t := range terms {
+		if len(t) < 3 {
+			continue
+		}
+		idx := strings.Index(strings.ToLower(out), strings.ToLower(t))
+		if idx >= 0 {
+			matched := out[idx : idx+len(t)]
+			out = out[:idx] + "<b>" + matched + "</b>" + out[idx+len(t):]
+		}
+	}
+	return out
+}
+
+func parseDurationDays(s string) (time.Duration, error) {
+	if strings.HasSuffix(s, "d") {
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+		if err != nil {
+			return 0, err
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	return time.ParseDuration(s)
+}

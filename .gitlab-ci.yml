@@ -1,0 +1,26 @@
+stages:
+  - test
+  - publish
+
+variables:
+  GO_VERSION: "1.26"
+
+contract-and-tests:
+  stage: test
+  script:
+    - nix develop --command bash -c 'go test -race ./...'
+    - nix develop --command bash -c 'go run ./cmd/delphi --dump-openapi-30 api/openapi-3.0.json --dump-openapi-31 api/openapi-31.json'
+    - nix develop --command bash -c 'bash scripts/m0-codegen-gate.sh'
+    - nix develop --command bash -c 'gitleaks detect --no-banner --redact'
+
+publish-clients-and-chart:
+  stage: publish
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/'
+  script:
+    - echo "Publish openapi-3.0.json (Generic), @so/delphi-client (GitLab npm), delphi-client (GitLab PyPI), Docker image, and Helm OCI chart"
+    - |
+      VER="${CI_COMMIT_TAG#v}"
+      curl --fail --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        --upload-file api/openapi-3.0.json \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/delphi-openapi/${VER}/openapi-3.0.json"

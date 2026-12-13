@@ -1,0 +1,29 @@
+image:
+  repository: registry.gitlab.home.shdr.ch/so/delphi/delphi
+  tag: latest
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+service:
+  port: 8080
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 1000m
+    memory: 256Mi
+
+env:
+  DELPHI_LISTEN_ADDR: ":8080"
+  DELPHI_DB_MAX_CONNS: "8"
+  DELPHI_EMBED_MODEL: "aether/qwen3-embedding:0.6b"
+  DELPHI_EMBED_MODEL_ID: "qwen3-0.6b-q8-1024d-v1"
+  DELPHI_RERANK_MODEL: "aether/qwen3-reranker-4b"
+  DELPHI_WORKER_ENABLED: "true"
+  GOMEMLIMIT: "190MiB"
+
+# Secret references injected via ExternalSecrets / CNPG credentials in tofu/k8s-apps/delphi.tf
+envFromSecrets: []

@@ -75,6 +75,76 @@
         ],
         "type": "object"
       },
+      "CollectionSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/CollectionSummary.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "active_generation": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "egress_allowed": {
+            "type": "boolean"
+          },
+          "epoch_seq": {
+            "type": "string"
+          },
+          "field_schema": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/FieldDef"
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "profile_version": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "profiles": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/QueryProfile"
+            },
+            "type": "object"
+          },
+          "source_epoch": {
+            "type": "string"
+          },
+          "trust_domain": {
+            "type": "string"
+          },
+          "valid_time_default": {
+            "type": "string"
+          },
+          "write_seq": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "trust_domain",
+          "description",
+          "egress_allowed",
+          "valid_time_default",
+          "source_epoch",
+          "epoch_seq",
+          "write_seq",
+          "profile_version",
+          "active_generation",
+          "field_schema",
+          "profiles"
+        ],
+        "type": "object"
+      },
       "ErrorDetail": {
         "additionalProperties": false,
         "properties": {
@@ -321,6 +391,30 @@
         ],
         "type": "object"
       },
+      "FieldDef": {
+        "additionalProperties": false,
+        "properties": {
+          "facetable": {
+            "type": "boolean"
+          },
+          "filterable": {
+            "type": "boolean"
+          },
+          "slot": {
+            "type": "string"
+          },
+          "sortable": {
+            "type": "boolean"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
       "FilterNode": {
         "additionalProperties": false,
         "properties": {
@@ -422,6 +516,83 @@
           "indexed_write_seq",
           "pending_embed_jobs",
           "generation_coverage"
+        ],
+        "type": "object"
+      },
+      "GrantRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/GrantRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "issuer": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "permission": {
+            "enum": [
+              "read",
+              "write",
+              "admin"
+            ],
+            "type": "string"
+          },
+          "principal_type": {
+            "enum": [
+              "subject",
+              "role"
+            ],
+            "type": "string"
+          },
+          "principal_value": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "issuer",
+          "principal_type",
+          "principal_value",
+          "permission"
+        ],
+        "type": "object"
+      },
+      "GrantResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/GrantResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "permission": {
+            "type": "string"
+          },
+          "principal_type": {
+            "type": "string"
+          },
+          "principal_value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "issuer",
+          "principal_type",
+          "principal_value",
+          "permission"
         ],
         "type": "object"
       },
@@ -548,6 +719,28 @@
         },
         "type": "object"
       },
+      "ListCollectionsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ListCollectionsResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collections": {
+            "items": {
+              "$ref": "#/components/schemas/CollectionSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "collections"
+        ],
+        "type": "object"
+      },
       "MediaAttachment": {
         "additionalProperties": false,
         "properties": {
@@ -570,6 +763,61 @@
           "uri",
           "mime_type"
         ],
+        "type": "object"
+      },
+      "QueryProfile": {
+        "additionalProperties": false,
+        "properties": {
+          "binary_depth": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "exact_crossover": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "judge_criteria": {
+            "type": "string"
+          },
+          "judge_deadline_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "judge_max_candidates": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "judge_max_tokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "judge_on_failure": {
+            "type": "string"
+          },
+          "judge_provider": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "query_instruct": {
+            "type": "string"
+          },
+          "recency_half_life": {
+            "type": "string"
+          },
+          "recency_weight": {
+            "format": "double",
+            "type": "number"
+          },
+          "rrf_k": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "ReconcileCommitRequest": {
@@ -938,6 +1186,106 @@
         ],
         "type": "object"
       },
+      "RecordResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/RecordResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "chunk_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "content_hash": {
+            "type": "string"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "embedded_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "epoch_seq": {
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "fields": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "meta_hash": {
+            "type": "string"
+          },
+          "parent_external_id": {
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "text": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "write_seq": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "external_id",
+          "epoch_seq",
+          "version",
+          "write_seq",
+          "content_hash",
+          "meta_hash",
+          "deleted",
+          "tags",
+          "chunk_count",
+          "embedded_count",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "RotateEpochRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/RotateEpochRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "source_epoch": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_epoch"
+        ],
+        "type": "object"
+      },
       "SearchHit": {
         "additionalProperties": false,
         "properties": {
@@ -1181,6 +1529,41 @@
         ],
         "type": "object"
       },
+      "StatsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/StatsResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collections": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "failed_jobs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "pending_jobs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "running_jobs": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "collections",
+          "pending_jobs",
+          "failed_jobs",
+          "running_jobs"
+        ],
+        "type": "object"
+      },
       "TimingMs": {
         "additionalProperties": false,
         "properties": {
@@ -1217,6 +1600,53 @@
           "judge",
           "total"
         ],
+        "type": "object"
+      },
+      "UpsertCollectionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/UpsertCollectionRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "egress_allowed": {
+            "type": "boolean"
+          },
+          "field_schema": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/FieldDef"
+            },
+            "type": "object"
+          },
+          "profiles": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/QueryProfile"
+            },
+            "type": "object"
+          },
+          "source_epoch": {
+            "type": "string"
+          },
+          "text_config": {
+            "type": "string"
+          },
+          "trust_domain": {
+            "type": "string"
+          },
+          "valid_time_default": {
+            "enum": [
+              "all",
+              "current"
+            ],
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "UpsertResult": {
@@ -1289,6 +1719,221 @@
   },
   "openapi": "3.0.3",
   "paths": {
+    "/v1/collections": {
+      "get": {
+        "operationId": "listCollections",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListCollectionsResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List collections the authenticated caller is authorized to read"
+      }
+    },
+    "/v1/collections/{col}": {
+      "put": {
+        "operationId": "upsertCollection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertCollectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollectionSummary"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Create or update a collection schema, profiles, and admin egress settings"
+      }
+    },
+    "/v1/collections/{col}/epochs": {
+      "post": {
+        "operationId": "rotateCollectionEpoch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateEpochRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollectionSummary"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Explicitly rotate source_epoch after a source database restore"
+      }
+    },
+    "/v1/collections/{col}/grants": {
+      "post": {
+        "operationId": "upsertCollectionGrant",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrantResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Grant read, write, or admin permission on a collection to an OIDC subject or role"
+      }
+    },
     "/v1/collections/{col}/reconcile/sessions": {
       "post": {
         "operationId": "openReconcileSession",
@@ -1298,7 +1943,7 @@
             "name": "col",
             "required": true,
             "schema": {
-              "pattern": "^[a-z0-9._-]+$",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
               "type": "string"
             }
           }
@@ -1357,7 +2002,7 @@
             "name": "col",
             "required": true,
             "schema": {
-              "pattern": "^[a-z0-9._-]+$",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
               "type": "string"
             }
           },
@@ -1424,7 +2069,7 @@
             "name": "col",
             "required": true,
             "schema": {
-              "pattern": "^[a-z0-9._-]+$",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
               "type": "string"
             }
           },
@@ -1491,7 +2136,7 @@
             "name": "col",
             "required": true,
             "schema": {
-              "pattern": "^[a-z0-9._-]+$",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
               "type": "string"
             }
           }
@@ -1538,7 +2183,7 @@
             "description": "Error"
           }
         },
-        "summary": "Bulk record upsert (typed JSON array, max 250 items)"
+        "summary": "Bulk record upsert (typed JSON array, max 250 items, bounded concurrency)"
       }
     },
     "/v1/collections/{col}/records/delete": {
@@ -1550,7 +2195,7 @@
             "name": "col",
             "required": true,
             "schema": {
-              "pattern": "^[a-z0-9._-]+$",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
               "type": "string"
             }
           }
@@ -1600,6 +2245,65 @@
         "summary": "Tombstone delete by body (supports arbitrary external_id including paths)"
       }
     },
+    "/v1/collections/{col}/records/lookup": {
+      "post": {
+        "operationId": "lookupRecordByBody",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Fetch stored record details by body external_id (supports paths)"
+      }
+    },
     "/v1/collections/{col}/records/upsert": {
       "post": {
         "operationId": "upsertRecordByBody",
@@ -1609,7 +2313,7 @@
             "name": "col",
             "required": true,
             "schema": {
-              "pattern": "^[a-z0-9._-]+$",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
               "type": "string"
             }
           }
@@ -1659,6 +2363,186 @@
         "summary": "Idempotent versioned record upsert (supports arbitrary external_id including paths)"
       }
     },
+    "/v1/collections/{col}/records/{external_id}": {
+      "delete": {
+        "operationId": "deleteRecord",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "external_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._~-]{1,256}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpsertResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Tombstone delete by path external_id"
+      },
+      "get": {
+        "operationId": "getRecord",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "external_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._~-]{1,256}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Fetch stored record details by path external_id"
+      },
+      "put": {
+        "operationId": "upsertRecord",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "external_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._~-]{1,256}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpsertResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Idempotent versioned record upsert by path external_id"
+      }
+    },
     "/v1/collections/{col}/search": {
       "post": {
         "operationId": "searchCollection",
@@ -1668,7 +2552,7 @@
             "name": "col",
             "required": true,
             "schema": {
-              "pattern": "^[a-z0-9._-]+$",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
               "type": "string"
             }
           }
@@ -1715,7 +2599,45 @@
             "description": "Error"
           }
         },
-        "summary": "Single-collection hybrid, lexical, semantic, or similar_to search"
+        "summary": "Single-collection hybrid, lexical, semantic, similar_to, or associative-graph search"
+      }
+    },
+    "/v1/stats": {
+      "get": {
+        "operationId": "getStats",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatsResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Inspect collection count and async embed queue status"
       }
     }
   },

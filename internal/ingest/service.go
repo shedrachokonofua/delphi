@@ -1,0 +1,1033 @@
+package ingest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	pgvector "github.com/pgvector/pgvector-go"
+	"gitlab.home.shdr.ch/so/delphi/internal/db"
+)
+
+var (
+	ErrConflict       = errors.New("conflict")
+	ErrBadRequest     = errors.New("bad request")
+	ErrNotFound       = errors.New("not found")
+	ErrMassDeleteStop = errors.New("mass delete guard triggered")
+)
+
+type LinkInput struct {
+	TargetCollection string
+	TargetExternalID string
+	Relation         string
+	Weight           float64
+}
+
+type MediaInput struct {
+	URI        string  `json:"uri"`
+	MimeType   string  `json:"mime_type"`
+	Caption    *string `json:"caption,omitempty"`
+	Transcript *string `json:"transcript,omitempty"`
+}
+
+type ExplicitChunkInput struct {
+	ChunkID    string
+	Text       string
+	Provenance map[string]string
+}
+
+type UpsertInput struct {
+	ExternalID       string
+	ParentExternalID *string
+	SourceEpoch      string
+	Version          int64
+	ContentHash      string
+	MetaHash         string
+	ValidFrom        *time.Time
+	ValidUntil       *time.Time
+	Title            *string
+	Text             *string
+	Fields           map[string]string
+	Tags             []string
+	Chunks           []ExplicitChunkInput
+	Links            []LinkInput
+	Media            []MediaInput
+	Chunking         string
+	SkipEmbedding    bool
+}
+
+type UpsertOutput struct {
+	ExternalID     string
+	Status         string // accepted | unchanged | ignored_stale
+	Version        int64
+	WriteSeq       int64
+	LexicalVisible bool
+	SemanticStatus string // queued | reused | skipped | ready
+	GenerationID   int64
+}
+
+type RecordDetails struct {
+	ExternalID       string
+	ParentExternalID *string
+	EpochSeq         int64
+	Version          int64
+	WriteSeq         int64
+	ContentHash      string
+	MetaHash         string
+	Deleted          bool
+	Title            *string
+	Text             *string
+	Fields           map[string]string
+	Tags             []string
+	ChunkCount       int
+	EmbeddedCount    int
+	UpdatedAt        time.Time
+}
+
+type Service struct {
+	Store *db.Store
+}
+
+func NewService(store *db.Store) *Service {
+	return &Service{Store: store}
+}
+
+type slotValues struct {
+	groupKey   *string
+	occurredAt *time.Time
+	actorLabel *string
+	tags       []string
+	k1, k2, k3, k4 *string
+	b1, b2     *bool
+	i1, i2     *int64
+}
+
+func extractSlots(col *db.Collection, fields map[string]string, tags []string) (slotValues, error) {
+	sv := slotValues{tags: tags}
+	if sv.tags == nil {
+		sv.tags = []string{}
+	}
+	for fname, def := range col.FieldSchema {
+		raw, ok := fields[fname]
+		if !ok || def.Slot == "" {
+			continue
+		}
+		switch def.Slot {
+		case "group_key":
+			v := raw
+			sv.groupKey = &v
+		case "actor_label":
+			v := raw
+			sv.actorLabel = &v
+		case "occurred_at":
+			t, err := time.Parse(time.RFC3339, raw)
+			if err != nil {
+				return sv, fmt.Errorf("%w: invalid RFC3339 timestamp for %q: %v", ErrBadRequest, fname, err)
+			}
+			utc := t.UTC()
+			sv.occurredAt = &utc
+		case "slot_k1":
+			v := raw
+			sv.k1 = &v
+		case "slot_k2":
+			v := raw
+			sv.k2 = &v
+		case "slot_k3":
+			v := raw
+			sv.k3 = &v
+		case "slot_k4":
+			v := raw
+			sv.k4 = &v
+		case "slot_b1":
+			b, err := strconv.ParseBool(raw)
+			if err != nil {
+				return sv, fmt.Errorf("%w: invalid bool for %q: %v", ErrBadRequest, fname, err)
+			}
+			sv.b1 = &b
+		case "slot_b2":
+			b, err := strconv.ParseBool(raw)
+			if err != nil {
+				return sv, fmt.Errorf("%w: invalid bool for %q: %v", ErrBadRequest, fname, err)
+			}
+			sv.b2 = &b
+		case "slot_i1":
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return sv, fmt.Errorf("%w: invalid int64 for %q: %v", ErrBadRequest, fname, err)
+			}
+			sv.i1 = &n
+		case "slot_i2":
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return sv, fmt.Errorf("%w: invalid int64 for %q: %v", ErrBadRequest, fname, err)
+			}
+			sv.i2 = &n
+		}
+	}
+	return sv, nil
+}
+
+// UpsertRecord atomically commits record + immutable passage_sets + passages + links + embed job.
+// Keyword BM25 search is live immediately on commit; metadata-only edits skip re-embedding;
+// partial text edits reuse embeddings for unchanged chunks via chunk_input_hash.
+func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in UpsertInput) (*UpsertOutput, error) {
+	if in.ExternalID == "" || in.ExternalID == "." || in.ExternalID == ".." {
+		return nil, fmt.Errorf("%w: invalid external_id", ErrBadRequest)
+	}
+	if in.SourceEpoch != col.SourceEpoch {
+		return nil, fmt.Errorf("%w: source_epoch %q does not match active epoch %q", ErrConflict, in.SourceEpoch, col.SourceEpoch)
+	}
+	slots, err := extractSlots(col, in.Fields, in.Tags)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := s.Store.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	// Re-verify active collection epoch & advance monotonic write_seq under row lock.
+	var epochSeq, writeSeq, activeGen int64
+	var activeEpoch string
+	if err := tx.QueryRow(ctx, `
+		UPDATE collections
+		SET write_seq = write_seq + 1, updated_at = now()
+		WHERE id = $1
+		RETURNING source_epoch, epoch_seq, write_seq, active_generation`,
+		col.ID,
+	).Scan(&activeEpoch, &epochSeq, &writeSeq, &activeGen); err != nil {
+		return nil, err
+	}
+	if activeEpoch != in.SourceEpoch {
+		return nil, fmt.Errorf("%w: source_epoch rotated concurrently", ErrConflict)
+	}
+
+	var embedModel string
+	if err := tx.QueryRow(ctx, `SELECT embed_model FROM embedding_generations WHERE id = $1`, activeGen).Scan(&embedModel); err != nil {
+		return nil, err
+	}
+
+	// Check existing record fence (FOR UPDATE prevents concurrent duplicate writers)
+	var existingID int64
+	var existingEpoch, existingVer, existingWriteSeq int64
+	var existingContentHash, existingMetaHash string
+	var existingDeleted bool
+	var existingSetID *int64
+	err = tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT id, epoch_seq, version, write_seq, content_hash, meta_hash, deleted, current_set_id
+		FROM %s WHERE external_id = $1 FOR UPDATE`, col.RecordsTable()), in.ExternalID,
+	).Scan(&existingID, &existingEpoch, &existingVer, &existingWriteSeq, &existingContentHash, &existingMetaHash, &existingDeleted, &existingSetID)
+	hasExisting := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+
+	if hasExisting {
+		if existingEpoch > epochSeq || (existingEpoch == epochSeq && in.Version < existingVer) {
+			return &UpsertOutput{
+				ExternalID:     in.ExternalID,
+				Status:         "ignored_stale",
+				Version:        existingVer,
+				WriteSeq:       existingWriteSeq,
+				LexicalVisible: !existingDeleted,
+				SemanticStatus: "ready",
+				GenerationID:   activeGen,
+			}, nil
+		}
+		if existingEpoch == epochSeq && in.Version == existingVer {
+			if existingContentHash == in.ContentHash && existingMetaHash == in.MetaHash && !existingDeleted {
+				return &UpsertOutput{
+					ExternalID:     in.ExternalID,
+					Status:         "unchanged",
+					Version:        existingVer,
+					WriteSeq:       existingWriteSeq,
+					LexicalVisible: true,
+					SemanticStatus: "ready",
+					GenerationID:   activeGen,
+				}, nil
+			}
+			return nil, fmt.Errorf("%w: same version %d with differing hash", ErrConflict, in.Version)
+		}
+	}
+
+	fieldsJSON, _ := json.Marshal(in.Fields)
+	if in.Fields == nil {
+		fieldsJSON = []byte("{}")
+	}
+	mediaJSON, _ := json.Marshal(in.Media)
+	if in.Media == nil {
+		mediaJSON = []byte("[]")
+	}
+
+	titleStr := ""
+	if in.Title != nil {
+		titleStr = *in.Title
+	}
+	bodyStr := ""
+	if in.Text != nil {
+		bodyStr = *in.Text
+	}
+
+	// Fast path: metadata-only edit (content_hash unchanged & not previously deleted & has active set)
+	if hasExisting && !existingDeleted && existingContentHash == in.ContentHash && existingSetID != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`
+			UPDATE %s
+			SET parent_external_id = $2, epoch_seq = $3, version = $4, write_seq = $5,
+			    meta_hash = $6, skip_embedding = $7, valid_from = $8, valid_until = $9,
+			    group_key = $10, occurred_at = $11, slot_k1 = $12, slot_k2 = $13, slot_k3 = $14, slot_k4 = $15,
+			    slot_b1 = $16, slot_b2 = $17, slot_i1 = $18, slot_i2 = $19, actor_label = $20,
+			    tags = $21, fields = $22, media = $23, updated_at = now()
+			WHERE id = $1`, col.RecordsTable()),
+			existingID, in.ParentExternalID, epochSeq, in.Version, writeSeq,
+			in.MetaHash, in.SkipEmbedding, in.ValidFrom, in.ValidUntil,
+			slots.groupKey, slots.occurredAt, slots.k1, slots.k2, slots.k3, slots.k4,
+			slots.b1, slots.b2, slots.i1, slots.i2, slots.actorLabel,
+			slots.tags, fieldsJSON, mediaJSON,
+		); err != nil {
+			return nil, fmt.Errorf("update metadata-only record: %w", err)
+		}
+		// Sync hot filter columns on narrow passage_bits partition (cheap, zero re-embed!)
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`
+			UPDATE %s
+			SET group_key = $2, occurred_at = $3, valid_from = $4, valid_until = $5,
+			    slot_k1 = $6, slot_k2 = $7, slot_b1 = $8, tags = $9
+			WHERE record_id = $1`, col.BitsTable()),
+			existingID, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil,
+			slots.k1, slots.k2, slots.b1, slots.tags,
+		); err != nil {
+			return nil, fmt.Errorf("sync passage_bits metadata: %w", err)
+		}
+		if err := s.replaceLinksTx(ctx, tx, col.ID, in.ExternalID, in.Links); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		return &UpsertOutput{
+			ExternalID:     in.ExternalID,
+			Status:         "accepted",
+			Version:        in.Version,
+			WriteSeq:       writeSeq,
+			LexicalVisible: true,
+			SemanticStatus: "reused",
+			GenerationID:   activeGen,
+		}, nil
+	}
+
+	// Capture existing chunk embeddings by chunk_input_hash BEFORE replacing passage_sets
+	// so partial edits reuse unchanged chunk vectors with zero GPU calls!
+	type cachedVec struct {
+		bits string
+		vec  pgvector.HalfVector
+	}
+	reusable := map[string]cachedVec{}
+	if hasExisting && !existingDeleted && existingSetID != nil {
+		rows, err := tx.Query(ctx, fmt.Sprintf(`
+			SELECT v.chunk_input_hash, b.bits::text, v.embedding
+			FROM %s p
+			JOIN %s b ON b.generation_id = $2 AND b.passage_id = p.id
+			JOIN %s v ON v.generation_id = $2 AND v.passage_id = p.id
+			WHERE p.set_id = $1`, col.PassagesTable(), col.BitsTable(), col.VectorsTable()),
+			*existingSetID, activeGen)
+		if err == nil {
+			for rows.Next() {
+				var ch, bstr string
+				var hv pgvector.HalfVector
+				if err := rows.Scan(&ch, &bstr, &hv); err == nil {
+					reusable[ch] = cachedVec{bits: bstr, vec: hv}
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	// Build chunks (explicit or deterministic auto-chunker)
+	var chunks []Chunk
+	if in.Chunking == "explicit" || len(in.Chunks) > 0 {
+		for idx, c := range in.Chunks {
+			cid := c.ChunkID
+			if cid == "" {
+				cid = fmt.Sprintf("c%d", idx)
+			}
+			prov := c.Provenance
+			if prov == nil {
+				prov = map[string]string{}
+			}
+			chunks = append(chunks, Chunk{
+				ChunkIndex: idx,
+				ChunkID:    cid,
+				Text:       c.Text,
+				TokenCount: EstimateTokens(c.Text),
+				InputHash:  ComputeChunkInputHash(embedModel, titleStr, c.Text),
+				Provenance: prov,
+			})
+		}
+	} else {
+		chunks = ChunkText(embedModel, titleStr, bodyStr)
+	}
+
+	// Upsert record row
+	var recordID int64
+	if hasExisting {
+		recordID = existingID
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`
+			UPDATE %s
+			SET parent_external_id = $2, epoch_seq = $3, version = $4, write_seq = $5,
+			    content_hash = $6, meta_hash = $7, deleted = false, skip_embedding = $8,
+			    valid_from = $9, valid_until = $10, group_key = $11, occurred_at = $12,
+			    slot_k1 = $13, slot_k2 = $14, slot_k3 = $15, slot_k4 = $16,
+			    slot_b1 = $17, slot_b2 = $18, slot_i1 = $19, slot_i2 = $20,
+			    actor_label = $21, tags = $22, fields = $23, media = $24,
+			    title = $25, body = $26, updated_at = now()
+			WHERE id = $1`, col.RecordsTable()),
+			recordID, in.ParentExternalID, epochSeq, in.Version, writeSeq,
+			in.ContentHash, in.MetaHash, in.SkipEmbedding,
+			in.ValidFrom, in.ValidUntil, slots.groupKey, slots.occurredAt,
+			slots.k1, slots.k2, slots.k3, slots.k4,
+			slots.b1, slots.b2, slots.i1, slots.i2,
+			slots.actorLabel, slots.tags, fieldsJSON, mediaJSON,
+			in.Title, in.Text,
+		); err != nil {
+			return nil, fmt.Errorf("update record: %w", err)
+		}
+	} else {
+		if err := tx.QueryRow(ctx, fmt.Sprintf(`
+			INSERT INTO %s (
+				collection_id, external_id, parent_external_id, epoch_seq, version, write_seq,
+				content_hash, meta_hash, deleted, skip_embedding,
+				valid_from, valid_until, group_key, occurred_at,
+				slot_k1, slot_k2, slot_k3, slot_k4, slot_b1, slot_b2, slot_i1, slot_i2,
+				actor_label, tags, fields, media, title, body
+			) VALUES (
+				$1,$2,$3,$4,$5,$6,$7,$8,false,$9,$10,$11,$12,$13,
+				$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27
+			) RETURNING id`, col.RecordsTable()),
+			col.ID, in.ExternalID, in.ParentExternalID, epochSeq, in.Version, writeSeq,
+			in.ContentHash, in.MetaHash, in.SkipEmbedding,
+			in.ValidFrom, in.ValidUntil, slots.groupKey, slots.occurredAt,
+			slots.k1, slots.k2, slots.k3, slots.k4, slots.b1, slots.b2, slots.i1, slots.i2,
+			slots.actorLabel, slots.tags, fieldsJSON, mediaJSON, in.Title, in.Text,
+		).Scan(&recordID); err != nil {
+			return nil, fmt.Errorf("insert record: %w", err)
+		}
+	}
+
+	// Create immutable passage_set and insert passages; reuse unchanged chunk vectors immediately!
+	var newSetID int64
+	if err := tx.QueryRow(ctx, fmt.Sprintf(`
+		INSERT INTO %s (collection_id, record_id, epoch_seq, record_version, chunker_version, chunk_count)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id`, col.PassageSetsTable()),
+		col.ID, recordID, epochSeq, in.Version, DefaultChunkerVersion, len(chunks),
+	).Scan(&newSetID); err != nil {
+		return nil, fmt.Errorf("insert passage_set: %w", err)
+	}
+
+	missingEmbeddings := 0
+	for _, ch := range chunks {
+		provJSON, _ := json.Marshal(ch.Provenance)
+		var passageID int64
+		if err := tx.QueryRow(ctx, fmt.Sprintf(`
+			INSERT INTO %s (collection_id, set_id, record_id, chunk_index, chunk_id, chunk_input_hash, token_count, chunk_text, provenance)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			RETURNING id`, col.PassagesTable()),
+			col.ID, newSetID, recordID, ch.ChunkIndex, ch.ChunkID, ch.InputHash, ch.TokenCount, ch.Text, provJSON,
+		).Scan(&passageID); err != nil {
+			return nil, fmt.Errorf("insert passage: %w", err)
+		}
+		if !in.SkipEmbedding {
+			if cached, ok := reusable[ch.InputHash]; ok {
+				if _, err := tx.Exec(ctx, fmt.Sprintf(`
+					INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags)
+					VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12)`, col.BitsTable()),
+					activeGen, passageID, recordID, cached.bits, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil, slots.k1, slots.k2, slots.b1, slots.tags,
+				); err != nil {
+					return nil, fmt.Errorf("reuse passage_bits: %w", err)
+				}
+				if _, err := tx.Exec(ctx, fmt.Sprintf(`
+					INSERT INTO %s (generation_id, passage_id, chunk_input_hash, embedding)
+					VALUES ($1,$2,$3,$4)`, col.VectorsTable()),
+					activeGen, passageID, ch.InputHash, cached.vec,
+				); err != nil {
+					return nil, fmt.Errorf("reuse passage_vectors: %w", err)
+				}
+			} else {
+				missingEmbeddings++
+			}
+		}
+	}
+
+	// Atomically publish new passage_set and delete superseded set + orphaned embeddings in same tx!
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET current_set_id = $2 WHERE id = $1`, col.RecordsTable()), recordID, newSetID); err != nil {
+		return nil, err
+	}
+	if existingSetID != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE set_id = $1)`, col.BitsTable(), col.PassagesTable()), *existingSetID); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE set_id = $1)`, col.VectorsTable(), col.PassagesTable()), *existingSetID); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, col.PassageSetsTable()), *existingSetID); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := s.replaceLinksTx(ctx, tx, col.ID, in.ExternalID, in.Links); err != nil {
+		return nil, err
+	}
+
+	// Enqueue CAS-fenced embed job if needed (invalidating any in-flight lease on previous version!)
+	semStatus := "skipped"
+	dedupeKey := fmt.Sprintf("embed:g%d:r%d", activeGen, recordID)
+	if !in.SkipEmbedding && len(chunks) > 0 {
+		if missingEmbeddings == 0 {
+			semStatus = "reused"
+			_, _ = tx.Exec(ctx, `DELETE FROM jobs WHERE dedupe_key = $1`, dedupeKey)
+		} else {
+			semStatus = "queued"
+			payload, _ := json.Marshal(map[string]any{"set_id": newSetID})
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO jobs (priority, job_kind, dedupe_key, collection_id, generation_id, record_id, epoch_seq, record_version, payload, status, lease_token, lease_until, attempts, last_error, available_at)
+				VALUES (1, 'embed', $1, $2, $3, $4, $5, $6, $7, 'pending', NULL, NULL, 0, '', now())
+				ON CONFLICT (dedupe_key) DO UPDATE SET
+					priority = 1,
+					epoch_seq = EXCLUDED.epoch_seq,
+					record_version = EXCLUDED.record_version,
+					payload = EXCLUDED.payload,
+					status = 'pending',
+					lease_token = NULL,
+					lease_until = NULL,
+					attempts = 0,
+					last_error = '',
+					available_at = now()`,
+				dedupeKey, col.ID, activeGen, recordID, epochSeq, in.Version, payload,
+			); err != nil {
+				return nil, fmt.Errorf("enqueue embed job: %w", err)
+			}
+		}
+	} else {
+		_, _ = tx.Exec(ctx, `DELETE FROM jobs WHERE dedupe_key = $1`, dedupeKey)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	return &UpsertOutput{
+		ExternalID:     in.ExternalID,
+		Status:         "accepted",
+		Version:        in.Version,
+		WriteSeq:       writeSeq,
+		LexicalVisible: true,
+		SemanticStatus: semStatus,
+		GenerationID:   activeGen,
+	}, nil
+}
+
+func (s *Service) replaceLinksTx(ctx context.Context, tx pgx.Tx, srcColID int, srcExtID string, links []LinkInput) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM record_links WHERE src_collection_id = $1 AND src_external_id = $2 AND provenance = 'source'`, srcColID, srcExtID); err != nil {
+		return err
+	}
+	for _, ln := range links {
+		if ln.TargetExternalID == "" || ln.Relation == "" {
+			continue
+		}
+		dstColID := srcColID
+		if ln.TargetCollection != "" {
+			if err := tx.QueryRow(ctx, `SELECT id FROM collections WHERE name = $1`, ln.TargetCollection).Scan(&dstColID); err != nil {
+				// Ignore dangling cross-collection link if target collection doesn't exist yet
+				continue
+			}
+		}
+		w := ln.Weight
+		if w <= 0 {
+			w = 1.0
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO record_links (src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation, weight, provenance)
+			VALUES ($1, $2, $3, $4, $5, $6, 'source')
+			ON CONFLICT (src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation)
+			DO UPDATE SET weight = EXCLUDED.weight`,
+			srcColID, srcExtID, dstColID, ln.TargetExternalID, ln.Relation, w,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteRecord performs a version-fenced tombstone delete clearing all searchable text, passages,
+// embeddings, derived tags, links, and pending jobs.
+func (s *Service) DeleteRecord(ctx context.Context, col *db.Collection, externalID string, sourceEpoch *string, version *int64) (*UpsertOutput, error) {
+	if externalID == "" {
+		return nil, fmt.Errorf("%w: external_id required", ErrBadRequest)
+	}
+	tx, err := s.Store.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var epochSeq, writeSeq, activeGen int64
+	var activeEpoch string
+	if err := tx.QueryRow(ctx, `
+		UPDATE collections SET write_seq = write_seq + 1, updated_at = now()
+		WHERE id = $1
+		RETURNING source_epoch, epoch_seq, write_seq, active_generation`,
+		col.ID,
+	).Scan(&activeEpoch, &epochSeq, &writeSeq, &activeGen); err != nil {
+		return nil, err
+	}
+	if sourceEpoch != nil && *sourceEpoch != "" && *sourceEpoch != activeEpoch {
+		return nil, fmt.Errorf("%w: source_epoch mismatch", ErrConflict)
+	}
+
+	var recID, existingEpoch, existingVer, existingWriteSeq int64
+	var existingDeleted bool
+	err = tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT id, epoch_seq, version, write_seq, deleted
+		FROM %s WHERE external_id = $1 FOR UPDATE`, col.RecordsTable()), externalID,
+	).Scan(&recID, &existingEpoch, &existingVer, &existingWriteSeq, &existingDeleted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	newVer := existingVer + 1
+	if version != nil {
+		if existingEpoch == epochSeq && *version < existingVer {
+			return &UpsertOutput{
+				ExternalID:     externalID,
+				Status:         "ignored_stale",
+				Version:        existingVer,
+				WriteSeq:       existingWriteSeq,
+				LexicalVisible: !existingDeleted,
+				SemanticStatus: "skipped",
+				GenerationID:   activeGen,
+			}, nil
+		}
+		newVer = *version
+	}
+
+	if err := s.tombstoneRecordTx(ctx, tx, col, recID, externalID, epochSeq, newVer, writeSeq); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &UpsertOutput{
+		ExternalID:     externalID,
+		Status:         "accepted",
+		Version:        newVer,
+		WriteSeq:       writeSeq,
+		LexicalVisible: false,
+		SemanticStatus: "skipped",
+		GenerationID:   activeGen,
+	}, nil
+}
+
+func (s *Service) tombstoneRecordTx(ctx context.Context, tx pgx.Tx, col *db.Collection, recID int64, externalID string, epochSeq, newVer, writeSeq int64) error {
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.BitsTable()), recID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE record_id = $1)`, col.VectorsTable(), col.PassagesTable()), recID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.PassageSetsTable()), recID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM record_links WHERE src_collection_id = $1 AND src_external_id = $2`, col.ID, externalID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM jobs WHERE collection_id = $1 AND record_id = $2`, col.ID, recID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, fmt.Sprintf(`
+		UPDATE %s
+		SET deleted = true, epoch_seq = $2, version = $3, write_seq = $4,
+		    current_set_id = NULL, title = NULL, body = NULL,
+		    fields = '{}'::jsonb, derived = '{}'::jsonb, media = '[]'::jsonb, tags = '{}',
+		    group_key = NULL, actor_label = NULL, slot_k1 = NULL, slot_k2 = NULL,
+		    slot_k3 = NULL, slot_k4 = NULL, slot_b1 = NULL, slot_b2 = NULL,
+		    slot_i1 = NULL, slot_i2 = NULL, updated_at = now()
+		WHERE id = $1`, col.RecordsTable()),
+		recID, epochSeq, newVer, writeSeq)
+	return err
+}
+
+func (s *Service) GetRecord(ctx context.Context, col *db.Collection, externalID string) (*RecordDetails, error) {
+	var d RecordDetails
+	var recID int64
+	var fieldsRaw []byte
+	err := s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT id, external_id, parent_external_id, epoch_seq, version, write_seq,
+		       content_hash, meta_hash, deleted, title, body, fields, tags, updated_at
+		FROM %s WHERE external_id = $1`, col.RecordsTable()), externalID,
+	).Scan(
+		&recID, &d.ExternalID, &d.ParentExternalID, &d.EpochSeq, &d.Version, &d.WriteSeq,
+		&d.ContentHash, &d.MetaHash, &d.Deleted, &d.Title, &d.Text, &fieldsRaw, &d.Tags, &d.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(fieldsRaw, &d.Fields)
+	if d.Fields == nil {
+		d.Fields = map[string]string{}
+	}
+	_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE record_id = $1`, col.PassagesTable()), recID).Scan(&d.ChunkCount)
+	_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE record_id = $1`, col.BitsTable()), recID).Scan(&d.EmbeddedCount)
+	return &d, nil
+}
+
+// --- Safe 3-Step Sorted-Range Reconciliation ---
+
+type ReconcileSessionState struct {
+	SessionID      uuid.UUID
+	Collection     string
+	EpochSeq       int64
+	StartWriteSeq  int64
+	Status         string
+	ReceivedCount  int64
+	PendingDeletes int64
+	ExpiresAt      time.Time
+}
+
+type ReconcileEntryInput struct {
+	ExternalID  string
+	Version     int64
+	ContentHash string
+	MetaHash    string
+}
+
+type ReconcilePageOutput struct {
+	PageSeq       int
+	ReceivedCount int64
+	MissingCount  int
+	StaleCount    int
+	OrphanDelta   int
+}
+
+func (s *Service) OpenReconcileSession(ctx context.Context, col *db.Collection, sourceEpoch string, maxDeletePct int) (*ReconcileSessionState, error) {
+	if sourceEpoch != col.SourceEpoch {
+		return nil, fmt.Errorf("%w: source_epoch mismatch", ErrConflict)
+	}
+	if maxDeletePct <= 0 {
+		maxDeletePct = 20
+	}
+	id := uuid.New()
+	expires := time.Now().UTC().Add(2 * time.Hour)
+
+	var epochSeq, startWriteSeq int64
+	if err := s.Store.Pool.QueryRow(ctx, `SELECT epoch_seq, write_seq FROM collections WHERE id = $1`, col.ID).Scan(&epochSeq, &startWriteSeq); err != nil {
+		return nil, err
+	}
+	if _, err := s.Store.Pool.Exec(ctx, `
+		INSERT INTO reconcile_sessions (id, collection_id, epoch_seq, start_write_seq, max_delete_pct, status, expires_at)
+		VALUES ($1, $2, $3, $4, $5, 'open', $6)`,
+		id, col.ID, epochSeq, startWriteSeq, maxDeletePct, expires,
+	); err != nil {
+		return nil, err
+	}
+	return &ReconcileSessionState{
+		SessionID:     id,
+		Collection:    col.Name,
+		EpochSeq:      epochSeq,
+		StartWriteSeq: startWriteSeq,
+		Status:        "open",
+		ExpiresAt:     expires,
+	}, nil
+}
+
+func (s *Service) UploadReconcilePage(ctx context.Context, col *db.Collection, sessionID uuid.UUID, pageSeq int, pageDigest string, entries []ReconcileEntryInput) (*ReconcilePageOutput, error) {
+	tx, err := s.Store.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var sessColID int
+	var epochSeq, startWriteSeq, receivedCount int64
+	var lastExt *string
+	var lastPageSeq int
+	var status string
+	var expiresAt time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT collection_id, epoch_seq, start_write_seq, last_external_id, last_page_seq, status, received_count, expires_at
+		FROM reconcile_sessions WHERE id = $1 FOR UPDATE`, sessionID,
+	).Scan(&sessColID, &epochSeq, &startWriteSeq, &lastExt, &lastPageSeq, &status, &receivedCount, &expiresAt)
+	if errors.Is(err, pgx.ErrNoRows) || sessColID != col.ID {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if status != "open" || time.Now().UTC().After(expiresAt) {
+		return nil, fmt.Errorf("%w: session is %s", ErrConflict, status)
+	}
+
+	// Idempotency check on retried pageSeq
+	var prevDigest string
+	var prevMissing, prevStale, prevOrphan int
+	err = tx.QueryRow(ctx, `SELECT page_digest, missing_count, stale_count, orphan_delta FROM reconcile_pages WHERE session_id = $1 AND page_seq = $2`, sessionID, pageSeq).
+		Scan(&prevDigest, &prevMissing, &prevStale, &prevOrphan)
+	if err == nil {
+		if prevDigest == pageDigest {
+			return &ReconcilePageOutput{
+				PageSeq:       pageSeq,
+				ReceivedCount: receivedCount,
+				MissingCount:  prevMissing,
+				StaleCount:    prevStale,
+				OrphanDelta:   prevOrphan,
+			}, nil
+		}
+		return nil, fmt.Errorf("%w: page_seq %d retried with different page_digest", ErrConflict, pageSeq)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	if pageSeq != lastPageSeq+1 {
+		return nil, fmt.Errorf("%w: expected page_seq %d, got %d", ErrBadRequest, lastPageSeq+1, pageSeq)
+	}
+
+	// Verify strict ascending COLLATE "C" order (Go string '<' matches PostgreSQL COLLATE "C" bytewise!)
+	entryMap := make(map[string]ReconcileEntryInput, len(entries))
+	for i, e := range entries {
+		if i > 0 && e.ExternalID <= entries[i-1].ExternalID {
+			return nil, fmt.Errorf("%w: entries must be strictly ascending COLLATE C", ErrBadRequest)
+		}
+		if i == 0 && lastExt != nil && e.ExternalID <= *lastExt {
+			return nil, fmt.Errorf("%w: page start %q <= previous page end %q", ErrBadRequest, e.ExternalID, *lastExt)
+		}
+		entryMap[e.ExternalID] = e
+	}
+
+	missing, stale, orphan := 0, 0, 0
+	var newLastExt *string = lastExt
+
+	if len(entries) > 0 {
+		upper := entries[len(entries)-1].ExternalID
+		newLastExt = &upper
+
+		// Fetch existing live rows in (lastExt, upper] with write_seq <= startWriteSeq
+		var q string
+		var args []any
+		if lastExt == nil {
+			q = fmt.Sprintf(`SELECT external_id, version, content_hash, meta_hash FROM %s WHERE NOT deleted AND write_seq <= $1 AND (external_id COLLATE "C") <= $2`, col.RecordsTable())
+			args = []any{startWriteSeq, upper}
+		} else {
+			q = fmt.Sprintf(`SELECT external_id, version, content_hash, meta_hash FROM %s WHERE NOT deleted AND write_seq <= $1 AND (external_id COLLATE "C") > $2 AND (external_id COLLATE "C") <= $3`, col.RecordsTable())
+			args = []any{startWriteSeq, *lastExt, upper}
+		}
+		rows, err := tx.Query(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		seenInDB := map[string]struct{}{}
+		for rows.Next() {
+			var ext, ch, mh string
+			var ver int64
+			if err := rows.Scan(&ext, &ver, &ch, &mh); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			seenInDB[ext] = struct{}{}
+			if ent, ok := entryMap[ext]; ok {
+				if ver < ent.Version || ch != ent.ContentHash || mh != ent.MetaHash {
+					stale++
+				}
+			} else {
+				orphan++
+				if _, err := tx.Exec(ctx, `INSERT INTO reconcile_pending_deletes (session_id, external_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, sessionID, ext); err != nil {
+					rows.Close()
+					return nil, err
+				}
+			}
+		}
+		rows.Close()
+		for ext := range entryMap {
+			if _, ok := seenInDB[ext]; !ok {
+				missing++
+			}
+		}
+	}
+
+	receivedCount += int64(len(entries))
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO reconcile_pages (session_id, page_seq, page_digest, entry_count, missing_count, stale_count, orphan_delta)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		sessionID, pageSeq, pageDigest, len(entries), missing, stale, orphan,
+	); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE reconcile_sessions
+		SET last_external_id = $2, last_page_seq = $3, received_count = $4, pending_deletes = pending_deletes + $5
+		WHERE id = $1`,
+		sessionID, newLastExt, pageSeq, receivedCount, orphan,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &ReconcilePageOutput{
+		PageSeq:       pageSeq,
+		ReceivedCount: receivedCount,
+		MissingCount:  missing,
+		StaleCount:    stale,
+		OrphanDelta:   orphan,
+	}, nil
+}
+
+func (s *Service) CommitReconcileSession(ctx context.Context, col *db.Collection, sessionID uuid.UUID, expectedCount int64, overrideMassDelete bool) (*ReconcileSessionState, error) {
+	tx, err := s.Store.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	// Lock collection row to serialize commit against epoch rotation & concurrent commits
+	var colEpochSeq, writeSeq int64
+	if err := tx.QueryRow(ctx, `UPDATE collections SET write_seq = write_seq + 1, last_reconciled_at = now(), updated_at = now() WHERE id = $1 RETURNING epoch_seq, write_seq`, col.ID).
+		Scan(&colEpochSeq, &writeSeq); err != nil {
+		return nil, err
+	}
+
+	var sessColID int
+	var epochSeq, startWriteSeq, receivedCount int64
+	var lastExt *string
+	var maxDelPct int
+	var status string
+	var expiresAt time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT collection_id, epoch_seq, start_write_seq, last_external_id, max_delete_pct, status, received_count, expires_at
+		FROM reconcile_sessions WHERE id = $1 FOR UPDATE`, sessionID,
+	).Scan(&sessColID, &epochSeq, &startWriteSeq, &lastExt, &maxDelPct, &status, &receivedCount, &expiresAt)
+	if errors.Is(err, pgx.ErrNoRows) || sessColID != col.ID {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if status != "open" || epochSeq != colEpochSeq {
+		return nil, fmt.Errorf("%w: session %s is %s or epoch rotated", ErrConflict, sessionID, status)
+	}
+	if receivedCount != expectedCount {
+		return nil, fmt.Errorf("%w: expected_count %d != received_count %d", ErrConflict, expectedCount, receivedCount)
+	}
+
+	// Capture remaining tail (lastExt, +inf) with write_seq <= startWriteSeq
+	var tailQ string
+	var tailArgs []any
+	if lastExt == nil {
+		tailQ = fmt.Sprintf(`SELECT external_id FROM %s WHERE NOT deleted AND write_seq <= $1`, col.RecordsTable())
+		tailArgs = []any{startWriteSeq}
+	} else {
+		tailQ = fmt.Sprintf(`SELECT external_id FROM %s WHERE NOT deleted AND write_seq <= $1 AND (external_id COLLATE "C") > $2`, col.RecordsTable())
+		tailArgs = []any{startWriteSeq, *lastExt}
+	}
+	tRows, err := tx.Query(ctx, tailQ, tailArgs...)
+	if err != nil {
+		return nil, err
+	}
+	var tailExts []string
+	for tRows.Next() {
+		var ext string
+		if err := tRows.Scan(&ext); err != nil {
+			tRows.Close()
+			return nil, err
+		}
+		tailExts = append(tailExts, ext)
+	}
+	tRows.Close()
+	for _, ext := range tailExts {
+		if _, err := tx.Exec(ctx, `INSERT INTO reconcile_pending_deletes (session_id, external_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, sessionID, ext); err != nil {
+			return nil, err
+		}
+	}
+
+	// Compute eligible deletions fenced by write_seq <= startWriteSeq (protects concurrent upserts!)
+	var totalLive, pendingCount int64
+	_ = tx.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE NOT deleted AND write_seq <= $1`, col.RecordsTable()), startWriteSeq).Scan(&totalLive)
+	_ = tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT count(*)
+		FROM reconcile_pending_deletes d
+		JOIN %s r ON r.external_id = d.external_id
+		WHERE d.session_id = $1 AND NOT r.deleted AND r.write_seq <= $2`, col.RecordsTable()),
+		sessionID, startWriteSeq,
+	).Scan(&pendingCount)
+
+	if !overrideMassDelete && totalLive > 0 && pendingCount*100 > totalLive*int64(maxDelPct) {
+		return nil, fmt.Errorf("%w: refusing to delete %d/%d records (exceeds max_delete_pct=%d%%)", ErrMassDeleteStop, pendingCount, totalLive, maxDelPct)
+	}
+
+	// Apply version-guarded tombstones strictly to rows with write_seq <= startWriteSeq
+	delRows, err := tx.Query(ctx, fmt.Sprintf(`
+		SELECT r.id, r.external_id, r.version
+		FROM reconcile_pending_deletes d
+		JOIN %s r ON r.external_id = d.external_id
+		WHERE d.session_id = $1 AND NOT r.deleted AND r.write_seq <= $2
+		FOR UPDATE OF r`, col.RecordsTable()), sessionID, startWriteSeq)
+	if err != nil {
+		return nil, err
+	}
+	type toDel struct {
+		id  int64
+		ext string
+		ver int64
+	}
+	var dels []toDel
+	for delRows.Next() {
+		var d toDel
+		if err := delRows.Scan(&d.id, &d.ext, &d.ver); err != nil {
+			delRows.Close()
+			return nil, err
+		}
+		dels = append(dels, d)
+	}
+	delRows.Close()
+
+	for _, d := range dels {
+		if err := s.tombstoneRecordTx(ctx, tx, col, d.id, d.ext, colEpochSeq, d.ver+1, writeSeq); err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE reconcile_sessions SET status = 'committed', pending_deletes = $2 WHERE id = $1`, sessionID, len(dels)); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM reconcile_pending_deletes WHERE session_id = $1`, sessionID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	return &ReconcileSessionState{
+		SessionID:      sessionID,
+		Collection:     col.Name,
+		EpochSeq:       epochSeq,
+		StartWriteSeq:  startWriteSeq,
+		Status:         "committed",
+		ReceivedCount:  receivedCount,
+		PendingDeletes: int64(len(dels)),
+		ExpiresAt:      expiresAt,
+	}, nil
+}
+
+// Helper to suppress unused import warning if strings used later
+var _ = strings.TrimSpace

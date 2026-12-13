@@ -1,0 +1,411 @@
+package e2e_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"hash/fnv"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	"gitlab.home.shdr.ch/so/delphi/internal/api"
+	"gitlab.home.shdr.ch/so/delphi/internal/auth"
+	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
+	"gitlab.home.shdr.ch/so/delphi/internal/judge"
+	delphimcp "gitlab.home.shdr.ch/so/delphi/internal/mcp"
+	"gitlab.home.shdr.ch/so/delphi/internal/search"
+	"gitlab.home.shdr.ch/so/delphi/internal/worker"
+)
+
+// deterministicEmbedder maps text tokens into stable 1024d unit vectors so hybrid/vector/similar_to tests are 100% reproducible.
+type deterministicEmbedder struct {
+	calls int
+}
+
+func (e *deterministicEmbedder) Embed(_ context.Context, _ string, inputs []string) ([][]float32, error) {
+	e.calls += len(inputs)
+	out := make([][]float32, len(inputs))
+	for i, txt := range inputs {
+		v := make([]float32, 1024)
+		for _, tok := range strings.Fields(strings.ToLower(txt)) {
+			h := fnv.New64a()
+			_, _ = h.Write([]byte(tok))
+			s := h.Sum64()
+			for k := range 8 {
+				idx := int((s + uint64(k)*131) % 1024)
+				sign := float32(1.0)
+				if ((s >> uint(k)) & 1) == 1 {
+					sign = -1.0
+				}
+				v[idx] += sign
+			}
+		}
+		var norm float64
+		for _, x := range v {
+			norm += float64(x * x)
+		}
+		if norm == 0 {
+			v[0] = 1
+			norm = 1
+		}
+		inv := float32(1.0 / math.Sqrt(norm))
+		for j := range v {
+			v[j] *= inv
+		}
+		out[i] = v
+	}
+	return out, nil
+}
+
+// mockJudge verifies Judge stage wiring, criteria propagation, and honest calibration_state.
+type mockJudge struct {
+	lastCriteria string
+}
+
+func (m *mockJudge) Name() string         { return "local_rerank" }
+func (m *mockJudge) RequiresEgress() bool { return false }
+func (m *mockJudge) Prewarm(context.Context) {}
+func (m *mockJudge) Score(_ context.Context, req judge.ScoreRequest) (*judge.ScoreResponse, error) {
+	m.lastCriteria = req.Criteria
+	scores := make(map[string]judge.ScoreItem, len(req.Candidates))
+	for _, c := range req.Candidates {
+		sc := 0.2
+		if strings.Contains(strings.ToLower(c.Text), "postmortem") {
+			sc = 0.99
+		}
+		scores[c.Key] = judge.ScoreItem{Key: c.Key, RawScore: sc, Prob: nil, DecisionType: "local_rerank"}
+	}
+	return &judge.ScoreResponse{
+		Provider:         m.Name(),
+		ModelRev:         "qwen3-reranker-4b-mock",
+		CalibrationState: "none",
+		JudgedCount:      len(scores),
+		BudgetedCount:    len(req.Candidates),
+		Scores:           scores,
+		LatencyMs:        4,
+	}, nil
+}
+
+func doJSON(t *testing.T, ts *httptest.Server, method, path, token string, body any) (*http.Response, map[string]any) {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req, err := http.NewRequest(method, ts.URL+path, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var parsed map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&parsed)
+	return resp, parsed
+}
+
+func TestDelphiFullM1Lifecycle(t *testing.T) {
+	dsn := os.Getenv("DELPHI_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set DELPHI_TEST_DSN to run live PG 18 integration tests")
+	}
+	ctx := context.Background()
+
+	// Clean slate for hermetic test run
+	store, err := db.Open(ctx, dsn, 6)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	_, err = store.Pool.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`)
+	if err != nil {
+		t.Fatalf("reset schema: %v", err)
+	}
+	store.Close()
+
+	store, err = db.Open(ctx, dsn, 6)
+	if err != nil {
+		t.Fatalf("re-open db: %v", err)
+	}
+	defer store.Close()
+
+	verifier, err := auth.NewMultiIssuerVerifier(ctx, nil, map[string]bool{
+		"https://auth.home.shdr.ch/realms/aether|admin-sub": true,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authz := &auth.Authorizer{Store: store, Verifier: verifier}
+	emb := &deterministicEmbedder{}
+	sched := worker.NewScheduler(emb)
+	ing := ingest.NewService(store)
+	mj := &mockJudge{}
+	eng := search.NewEngine(store, sched, mj)
+	w := worker.New(store, sched, 0, nil)
+
+	srv := &api.Server{
+		Store:       store,
+		Auth:        authz,
+		Ingest:      ing,
+		Search:      eng,
+		CORSOrigins: []string{"https://orion.home.shdr.ch"},
+		MCPHandler:  delphimcp.NewHandler(store, authz, ing, eng),
+	}
+	h, _ := srv.Handler()
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	adminTok := "dev:https://auth.home.shdr.ch/realms/aether|admin-sub|admin"
+	readerTok := "dev:https://auth.home.shdr.ch/realms/aether|reader-sub|orion-reader"
+	writerTok := "dev:https://auth.home.shdr.ch/realms/aether|writer-sub|orion-writer"
+
+	// 1. Unauthenticated request must return 401 RFC 9457 problem+json
+	resp, _ := doJSON(t, ts, http.MethodGet, "/v1/collections", "", nil)
+	if resp.StatusCode != 401 {
+		t.Fatalf("expected 401 unauth, got %d", resp.StatusCode)
+	}
+
+	// 2. Non-admin cannot create collection (403)
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/collections/orion.notes", writerTok, map[string]any{"description": "notes"})
+	if resp.StatusCode != 403 {
+		t.Fatalf("expected 403 for non-admin create collection, got %d", resp.StatusCode)
+	}
+
+	// 3. Admin creates collection with typed filter slots + named profiles (rag & inbox!)
+	resp, colBody := doJSON(t, ts, http.MethodPut, "/v1/collections/orion.notes", adminTok, map[string]any{
+		"trust_domain": "personal",
+		"description":  "Orion personal notes",
+		"source_epoch": "e1",
+		"field_schema": map[string]any{
+			"source_kind":     map[string]any{"type": "keyword", "slot": "slot_k1", "filterable": true, "facetable": true},
+			"is_bulk":         map[string]any{"type": "bool", "slot": "slot_b1", "filterable": true},
+			"conversation_id": map[string]any{"type": "keyword", "slot": "group_key", "filterable": true},
+			"occurred_at":     map[string]any{"type": "timestamptz", "slot": "occurred_at", "filterable": true, "sortable": true},
+		},
+		"profiles": map[string]any{
+			"default": map[string]any{"mode": "hybrid", "target": "passages", "judge_provider": "none"},
+			"rag":     map[string]any{"mode": "hybrid", "target": "passages", "judge_provider": "local_rerank", "judge_criteria": "prefer postmortems"},
+			"inbox":   map[string]any{"mode": "lexical", "target": "records", "judge_provider": "none"},
+		},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("create collection failed %d: %v", resp.StatusCode, colBody)
+	}
+
+	// 4. Grant role-based read & write permissions
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/grants", adminTok, map[string]any{
+		"issuer": "https://auth.home.shdr.ch/realms/aether", "principal_type": "role", "principal_value": "orion-reader", "permission": "read",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("grant read failed: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/grants", adminTok, map[string]any{
+		"issuer": "https://auth.home.shdr.ch/realms/aether", "principal_type": "role", "principal_value": "orion-writer", "permission": "write",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("grant write failed: %d", resp.StatusCode)
+	}
+
+	// Reader cannot write (403)
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/upsert", readerTok, map[string]any{
+		"external_id": "notes/a.md", "source_epoch": "e1", "version": "1", "content_hash": "c1", "meta_hash": "m1", "text": "hello",
+	})
+	if resp.StatusCode != 403 {
+		t.Fatalf("expected 403 reader write, got %d", resp.StatusCode)
+	}
+
+	// 5. Upsert 3 records (including Orion slash-paths + associative record_links!)
+	docs := []map[string]any{
+		{
+			"external_id": "notes/arch/meilisearch.md", "source_epoch": "e1", "version": "10",
+			"content_hash": "ch1", "meta_hash": "mh1",
+			"title": "Meilisearch Ceph Postmortem",
+			"text":  "Postmortem: Meilisearch LMDB mmap saturated Ceph OSD IOPS at 180ms p99. We replaced it with Postgres 18 pg_textsearch.",
+			"fields": map[string]string{"source_kind": "note", "is_bulk": "false", "conversation_id": "c1", "occurred_at": "2026-12-10T10:00:00Z"},
+			"tags":   []string{"postgres", "architecture"},
+			"links":  []map[string]any{{"target_collection": "orion.notes", "target_external_id": "notes/arch/ceph-tuning.md", "relation": "wikilink", "weight": 1.0}},
+		},
+		{
+			"external_id": "notes/arch/ceph-tuning.md", "source_epoch": "e1", "version": "10",
+			"content_hash": "ch2", "meta_hash": "mh2",
+			"title": "Ceph BlueStore Tuning",
+			"text":  "BlueStore NVMe WAL tuning checklist and OSD IOPS benchmarks for homelab storage nodes.",
+			"fields": map[string]string{"source_kind": "note", "is_bulk": "false", "conversation_id": "c2", "occurred_at": "2026-12-11T10:00:00Z"},
+			"tags":   []string{"storage"},
+		},
+		{
+			"external_id": "notes/promo/newsletter.md", "source_epoch": "e1", "version": "10",
+			"content_hash": "ch3", "meta_hash": "mh3",
+			"title": "Weekly AI Newsletter",
+			"text":  "Casual brainstorm newsletter mentioning Meilisearch and hype listicles.",
+			"fields": map[string]string{"source_kind": "email", "is_bulk": "true", "conversation_id": "c1", "occurred_at": "2026-12-12T10:00:00Z"},
+			"tags":   []string{"promo"},
+		},
+	}
+	for _, d := range docs {
+		resp, body := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/upsert", writerTok, d)
+		if resp.StatusCode != 200 {
+			t.Fatalf("upsert %v failed %d: %v", d["external_id"], resp.StatusCode, body)
+		}
+		if body["lexical_visible"] != true {
+			t.Fatalf("expected lexical_visible=true immediately on commit: %v", body)
+		}
+	}
+
+	// 6. Verify version fencing (stale -> ignored_stale, same ver diff hash -> 409, meta-only edit -> semantic_status=reused!)
+	resp, staleBody := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/upsert", writerTok, map[string]any{
+		"external_id": "notes/arch/meilisearch.md", "source_epoch": "e1", "version": "5", "content_hash": "old", "meta_hash": "old", "text": "old",
+	})
+	if resp.StatusCode != 200 || staleBody["status"] != "ignored_stale" {
+		t.Fatalf("expected ignored_stale, got %d %v", resp.StatusCode, staleBody)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/upsert", writerTok, map[string]any{
+		"external_id": "notes/arch/meilisearch.md", "source_epoch": "e1", "version": "10", "content_hash": "DIFFERENT", "meta_hash": "mh1", "text": "conflict",
+	})
+	if resp.StatusCode != 409 {
+		t.Fatalf("expected 409 conflict on same version diff hash, got %d", resp.StatusCode)
+	}
+
+	// Drain CAS-leased async embed worker
+	for {
+		worked, err := w.ProcessOne(ctx)
+		if err != nil {
+			t.Fatalf("worker ProcessOne: %v", err)
+		}
+		if !worked {
+			break
+		}
+	}
+	callsBeforeMeta := emb.calls
+
+	// Metadata-only update (version 11, same content_hash, new meta_hash) MUST reuse embeddings (zero GPU calls!)
+	resp, metaBody := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/upsert", writerTok, map[string]any{
+		"external_id": "notes/arch/meilisearch.md", "source_epoch": "e1", "version": "11",
+		"content_hash": "ch1", "meta_hash": "mh1-updated",
+		"title": "Meilisearch Ceph Postmortem",
+		"text":  "Postmortem: Meilisearch LMDB mmap saturated Ceph OSD IOPS at 180ms p99. We replaced it with Postgres 18 pg_textsearch.",
+		"fields": map[string]string{"source_kind": "note", "is_bulk": "false", "conversation_id": "c1", "occurred_at": "2026-12-10T10:00:00Z"},
+		"tags":   []string{"postgres", "architecture", "pinned"},
+		"links":  []map[string]any{{"target_collection": "orion.notes", "target_external_id": "notes/arch/ceph-tuning.md", "relation": "wikilink", "weight": 1.0}},
+	})
+	if resp.StatusCode != 200 || metaBody["semantic_status"] != "reused" {
+		t.Fatalf("expected metadata-only semantic_status=reused, got %d %v", resp.StatusCode, metaBody)
+	}
+	worked, _ := w.ProcessOne(ctx)
+	if worked || emb.calls != callsBeforeMeta {
+		t.Fatalf("metadata-only edit should not have queued an embed job!")
+	}
+
+	// 7. Hybrid Search + Judge + Disjunctive Facets + Associative 1-hop Graph Boost + Explain!
+	resp, sBody := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/search", readerTok, map[string]any{
+		"profile":     "rag",
+		"query":       "why did we remove meilisearch",
+		"filter":      "is_bulk = false",
+		"refinements": map[string][]string{"source_kind": {"note"}},
+		"facets":      []map[string]any{{"field": "source_kind", "limit": 10, "disjunctive": true}},
+		"graph":       map[string]any{"hops": 1, "ppr_alpha": 0.15, "boost": 0.25},
+		"explain":     true,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("hybrid search failed %d: %v", resp.StatusCode, sBody)
+	}
+	hits := sBody["hits"].([]any)
+	if len(hits) < 2 {
+		t.Fatalf("expected >=2 hits (seed + graph neighbor), got %d: %v", len(hits), sBody)
+	}
+	topHit := hits[0].(map[string]any)
+	if topHit["record_external_id"] != "notes/arch/meilisearch.md" {
+		t.Fatalf("expected postmortem ranked #1 via Judge, got %v", topHit["record_external_id"])
+	}
+	exec := sBody["execution"].(map[string]any)
+	if exec["vector_path"] != "split_bits_exact" || exec["calibration_state"] != "none" || exec["resolved_profile"] != "rag" {
+		t.Fatalf("unexpected execution metadata: %v", exec)
+	}
+	if mj.lastCriteria != "prefer postmortems" {
+		t.Fatalf("expected profile judge_criteria passed to Judge, got %q", mj.lastCriteria)
+	}
+
+	// 8. Sorted Inbox Pagination (Mnemo inbox mode)
+	resp, sortPage1 := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/search", readerTok, map[string]any{
+		"profile": "inbox",
+		"sort":    []map[string]any{{"field": "occurred_at", "dir": "desc"}},
+		"limit":   2,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("sorted search failed %d: %v", resp.StatusCode, sortPage1)
+	}
+	if sortPage1["next_cursor"] == nil {
+		t.Fatalf("expected next_cursor on page 1 of 3 records with limit 2")
+	}
+	resp, sortPage2 := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/search", readerTok, map[string]any{
+		"profile": "inbox",
+		"sort":    []map[string]any{{"field": "occurred_at", "dir": "desc"}},
+		"limit":   2,
+		"cursor":  sortPage1["next_cursor"],
+	})
+	if resp.StatusCode != 200 || len(sortPage2["hits"].([]any)) != 1 {
+		t.Fatalf("expected 1 hit on page 2, got %d %v", resp.StatusCode, sortPage2)
+	}
+
+	// 9. Safe Sorted-Range Reconciliation + Concurrent Write Protection!
+	// Open session BEFORE a concurrent write; upload snapshot missing both newsletter.md AND the new concurrent doc.
+	// Commit MUST delete newsletter.md (write_seq <= start_write_seq) while PROTECTING the concurrent doc (write_seq > start_write_seq)!
+	resp, sess := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/reconcile/sessions", writerTok, map[string]any{
+		"source_epoch": "e1", "max_delete_pct": 50,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("open reconcile failed %d: %v", resp.StatusCode, sess)
+	}
+	sid := sess["session_id"].(string)
+
+	// Concurrent upsert happens AFTER session opened!
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/upsert", writerTok, map[string]any{
+		"external_id": "notes/concurrent-new.md", "source_epoch": "e1", "version": "1",
+		"content_hash": "cc1", "meta_hash": "cm1", "text": "Created mid-reconcile!",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("concurrent upsert failed: %d", resp.StatusCode)
+	}
+
+	// Upload sorted page containing only the first 2 arch notes (omitting newsletter.md + concurrent-new.md)
+	resp, pResp := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/reconcile/sessions/"+sid+"/pages", writerTok, map[string]any{
+		"page_seq":    1,
+		"page_digest": "sha256:p1",
+		"entries": []map[string]any{
+			{"external_id": "notes/arch/ceph-tuning.md", "version": "10", "content_hash": "ch2", "meta_hash": "mh2"},
+			{"external_id": "notes/arch/meilisearch.md", "version": "11", "content_hash": "ch1", "meta_hash": "mh1-updated"},
+		},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("reconcile page failed %d: %v", resp.StatusCode, pResp)
+	}
+
+	resp, cResp := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/reconcile/sessions/"+sid+"/commit", writerTok, map[string]any{
+		"expected_count": "2",
+	})
+	if resp.StatusCode != 200 || cResp["status"] != "committed" || cResp["pending_deletes"] != "1" {
+		t.Fatalf("expected 1 safe deletion (newsletter.md only), got %d %v", resp.StatusCode, cResp)
+	}
+
+	// Verify newsletter.md is tombstoned AND concurrent-new.md survived intact!
+	resp, nlRec := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/lookup", readerTok, map[string]any{"external_id": "notes/promo/newsletter.md"})
+	if resp.StatusCode != 200 || nlRec["deleted"] != true {
+		t.Fatalf("expected newsletter.md tombstoned, got %d %v", resp.StatusCode, nlRec)
+	}
+	resp, concRec := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/lookup", readerTok, map[string]any{"external_id": "notes/concurrent-new.md"})
+	if resp.StatusCode != 200 || concRec["deleted"] != false {
+		t.Fatalf("concurrent write MUST NOT be deleted by reconcile! got %d %v", resp.StatusCode, concRec)
+	}
+}

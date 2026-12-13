@@ -2,10 +2,15 @@ version: "3"
 
 tasks:
   m0:openapi:
-    desc: Dump OpenAPI 3.0.3 and 3.1 specs from the Huma v2 contract server
+    desc: Dump OpenAPI 3.0.3 and 3.1 specs from the full delphi server
     cmds:
       - mkdir -p api
-      - go run ./cmd/delphi-stub --dump-openapi-30 api/openapi-3.0.json --dump-openapi-31 api/openapi-3.1.json
+      - go run ./cmd/delphi --dump-openapi-30 api/openapi-3.0.json --dump-openapi-31 api/openapi-3.1.json
+
+  test:
+    desc: Run Go unit and live PG 18 integration tests with race detector
+    cmds:
+      - go test -race -v ./internal/... ./cmd/...
 
   m0:codegen:
     desc: Run the 5-language OpenAPI 3.0.3 client codegen + compile + roundtrip gate

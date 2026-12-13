@@ -1,0 +1,1009 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humago"
+	"github.com/google/uuid"
+	"gitlab.home.shdr.ch/so/delphi/internal/auth"
+	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"gitlab.home.shdr.ch/so/delphi/internal/filter"
+	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
+	"gitlab.home.shdr.ch/so/delphi/internal/search"
+)
+
+// --- Collection, Grant, Epoch, Record Details & Stats DTOs (OpenAPI 3.0.3-safe) ---
+
+type CollectionSummary struct {
+	Name             string                     `json:"name"`
+	TrustDomain      string                     `json:"trust_domain"`
+	Description      string                     `json:"description"`
+	EgressAllowed    bool                       `json:"egress_allowed"`
+	ValidTimeDefault string                     `json:"valid_time_default"`
+	SourceEpoch      string                     `json:"source_epoch"`
+	EpochSeq         string                     `json:"epoch_seq"`
+	WriteSeq         string                     `json:"write_seq"`
+	ProfileVersion   int                        `json:"profile_version"`
+	ActiveGeneration string                     `json:"active_generation"`
+	FieldSchema      map[string]db.FieldDef     `json:"field_schema"`
+	Profiles         map[string]db.QueryProfile `json:"profiles"`
+}
+
+type ListCollectionsResult struct {
+	Collections []CollectionSummary `json:"collections" nullable:"false"`
+}
+
+type UpsertCollectionRequest struct {
+	TrustDomain      string                     `json:"trust_domain,omitempty" required:"false"`
+	Description      string                     `json:"description,omitempty" required:"false"`
+	EgressAllowed    *bool                      `json:"egress_allowed,omitempty"`
+	ValidTimeDefault string                     `json:"valid_time_default,omitempty" enum:"all,current" required:"false"`
+	SourceEpoch      string                     `json:"source_epoch,omitempty" required:"false"`
+	FieldSchema      map[string]db.FieldDef     `json:"field_schema,omitempty"`
+	Profiles         map[string]db.QueryProfile `json:"profiles,omitempty"`
+	TextConfig       string                     `json:"text_config,omitempty" required:"false"`
+}
+
+type GrantRequest struct {
+	Issuer         string `json:"issuer" minLength:"1"`
+	PrincipalType  string `json:"principal_type" enum:"subject,role"`
+	PrincipalValue string `json:"principal_value" minLength:"1"`
+	Permission     string `json:"permission" enum:"read,write,admin"`
+}
+
+type GrantResult struct {
+	Collection     string `json:"collection"`
+	Issuer         string `json:"issuer"`
+	PrincipalType  string `json:"principal_type"`
+	PrincipalValue string `json:"principal_value"`
+	Permission     string `json:"permission"`
+}
+
+type RotateEpochRequest struct {
+	SourceEpoch string `json:"source_epoch" minLength:"1"`
+}
+
+type RecordResult struct {
+	ExternalID       string            `json:"external_id"`
+	ParentExternalID *string           `json:"parent_external_id,omitempty"`
+	EpochSeq         string            `json:"epoch_seq"`
+	Version          string            `json:"version"`
+	WriteSeq         string            `json:"write_seq"`
+	ContentHash      string            `json:"content_hash"`
+	MetaHash         string            `json:"meta_hash"`
+	Deleted          bool              `json:"deleted"`
+	Title            *string           `json:"title,omitempty"`
+	Text             *string           `json:"text,omitempty"`
+	Fields           map[string]string `json:"fields,omitempty"`
+	Tags             []string          `json:"tags" nullable:"false"`
+	ChunkCount       int               `json:"chunk_count"`
+	EmbeddedCount    int               `json:"embedded_count"`
+	UpdatedAt        time.Time         `json:"updated_at"`
+}
+
+type StatsResult struct {
+	Collections  int `json:"collections"`
+	PendingJobs  int `json:"pending_jobs"`
+	FailedJobs   int `json:"failed_jobs"`
+	RunningJobs  int `json:"running_jobs"`
+}
+
+// Server wires Huma v2 HTTP routes + OIDC auth + CORS + optional MCP handler.
+type Server struct {
+	Store       *db.Store
+	Auth        *auth.Authorizer
+	Ingest      *ingest.Service
+	Search      *search.Engine
+	EmbedModel  string
+	LiteLLMMod  string
+	MaxBatchB   int64
+	batchSem    chan struct{}
+	CORSOrigins []string
+	MCPHandler  http.Handler
+}
+
+func (s *Server) Handler() (http.Handler, huma.API) {
+	if s.batchSem == nil {
+		s.batchSem = make(chan struct{}, 2)
+	}
+	if s.MaxBatchB <= 0 {
+		s.MaxBatchB = 8 * 1024 * 1024
+	}
+
+	mux := http.NewServeMux()
+	cfg := huma.DefaultConfig("Delphi Search & RAG API", "0.1.0")
+	delete(cfg.Formats, "application/cbor")
+	delete(cfg.Formats, "cbor")
+	cfg.OpenAPIPath = ""
+	cfg.DocsPath = "/docs"
+	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
+		"bearerAuth": {
+			Type:         "http",
+			Scheme:       "bearer",
+			BearerFormat: "JWT",
+			Description:  "Multi-issuer OIDC JWT (Keycloak aether, Keycloak seven30, Daimyo org issuers, or Meridian RFC 8693 exchanged token).",
+		},
+	}
+	cfg.Security = []map[string][]string{{"bearerAuth": {}}}
+	humaAPI := humago.New(mux, cfg)
+
+	s.registerRoutes(humaAPI)
+
+	// Health & readiness probes
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if s.Store != nil {
+			if err := s.Store.Pool.Ping(r.Context()); err != nil {
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"title":"Service Unavailable","status":503,"detail":"database unreachable"}`))
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ready"}`))
+	})
+
+	// OpenAPI 3.1 and progenitor-safe OpenAPI 3.0.3 endpoints
+	mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := humaAPI.OpenAPI().MarshalJSON()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	})
+	mux.HandleFunc("GET /openapi-3.0.json", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := humaAPI.OpenAPI().Downgrade()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		norm, err := NormalizeOpenAPI30(raw)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(norm)
+	})
+
+	if s.MCPHandler != nil {
+		mux.Handle("/mcp", s.MCPHandler)
+	}
+
+	var h http.Handler = mux
+	if s.Auth != nil {
+		h = s.Auth.Middleware(h)
+	}
+	if len(s.CORSOrigins) > 0 {
+		h = auth.CORSMiddleware(s.CORSOrigins)(h)
+	}
+	return h, humaAPI
+}
+
+// NormalizeOpenAPI30 converts Huma's default problem+json response into explicit 4XX/5XX
+// so all 5 generators (including Rust progenitor) compile from /openapi-3.0.json.
+func NormalizeOpenAPI30(raw []byte) ([]byte, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	if paths, ok := doc["paths"].(map[string]any); ok {
+		for _, pv := range paths {
+			pm, ok := pv.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, ov := range pm {
+				om, ok := ov.(map[string]any)
+				if !ok {
+					continue
+				}
+				resps, ok := om["responses"].(map[string]any)
+				if !ok {
+					continue
+				}
+				if def, hasDef := resps["default"].(map[string]any); hasDef {
+					delete(resps, "default")
+					if content, ok := def["content"].(map[string]any); ok {
+						if prob, ok := content["application/problem+json"]; ok {
+							delete(content, "application/problem+json")
+							content["application/json"] = prob
+						}
+					}
+					resps["4XX"] = def
+					resps["5XX"] = def
+				}
+			}
+		}
+	}
+	return json.MarshalIndent(doc, "", "  ")
+}
+
+func (s *Server) requireCollectionPerm(ctx context.Context, colName, perm string) (*db.Collection, error) {
+	col, err := s.Store.GetCollection(ctx, colName)
+	if errors.Is(err, db.ErrNotFound) {
+		return nil, huma.Error404NotFound("collection not found")
+	}
+	if err != nil {
+		return nil, huma.Error500InternalServerError(err.Error())
+	}
+	if s.Auth != nil {
+		if err := s.Auth.RequireCollection(ctx, col, perm); err != nil {
+			if errors.Is(err, auth.ErrUnauthenticated) {
+				return nil, huma.Error401Unauthorized(err.Error())
+			}
+			return nil, huma.Error403Forbidden(err.Error())
+		}
+	}
+	return col, nil
+}
+
+func (s *Server) registerRoutes(humaAPI huma.API) {
+	// 1. Collections & Grants
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "listCollections",
+		Method:      http.MethodGet,
+		Path:        "/v1/collections",
+		Summary:     "List collections the authenticated caller is authorized to read",
+	}, func(ctx context.Context, _ *struct{}) (*struct{ Body ListCollectionsResult }, error) {
+		all, err := s.Store.ListCollections(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		out := make([]CollectionSummary, 0, len(all))
+		for i := range all {
+			c := &all[i]
+			if s.Auth != nil {
+				if err := s.Auth.RequireCollection(ctx, c, "read"); err != nil {
+					continue
+				}
+			}
+			out = append(out, toCollectionSummary(c))
+		}
+		return &struct{ Body ListCollectionsResult }{Body: ListCollectionsResult{Collections: out}}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "upsertCollection",
+		Method:      http.MethodPut,
+		Path:        "/v1/collections/{col}",
+		Summary:     "Create or update a collection schema, profiles, and admin egress settings",
+	}, func(ctx context.Context, in *struct {
+		Col  string                  `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body UpsertCollectionRequest `json:"body"`
+	}) (*struct{ Body CollectionSummary }, error) {
+		p, hasP := auth.PrincipalFromContext(ctx)
+		existing, err := s.Store.GetCollection(ctx, in.Col)
+		if err != nil && !errors.Is(err, db.ErrNotFound) {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		// Creating a collection or mutating egress_allowed strictly requires global admin or collection admin!
+		if existing == nil {
+			if s.Auth != nil && (!hasP || !p.IsAdmin) {
+				return nil, huma.Error403Forbidden("creating a collection requires global admin privileges")
+			}
+		} else {
+			if s.Auth != nil {
+				if err := s.Auth.RequireCollection(ctx, existing, "admin"); err != nil {
+					return nil, huma.Error403Forbidden(err.Error())
+				}
+				if in.Body.EgressAllowed != nil && *in.Body.EgressAllowed != existing.EgressAllowed && (!hasP || !p.IsAdmin) {
+					return nil, huma.Error403Forbidden("changing egress_allowed requires global admin privileges")
+				}
+			}
+		}
+
+		c, err := s.Store.UpsertCollection(ctx, db.UpsertCollectionParams{
+			Name:             in.Col,
+			TrustDomain:      in.Body.TrustDomain,
+			Description:      in.Body.Description,
+			EgressAllowed:    in.Body.EgressAllowed,
+			ValidTimeDefault: in.Body.ValidTimeDefault,
+			SourceEpoch:      in.Body.SourceEpoch,
+			FieldSchema:      in.Body.FieldSchema,
+			Profiles:         in.Body.Profiles,
+			EmbedModel:       s.EmbedModel,
+			LiteLLMModel:     s.LiteLLMMod,
+			TextConfig:       in.Body.TextConfig,
+		})
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity(err.Error())
+		}
+		return &struct{ Body CollectionSummary }{Body: toCollectionSummary(c)}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "upsertCollectionGrant",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/grants",
+		Summary:     "Grant read, write, or admin permission on a collection to an OIDC subject or role",
+	}, func(ctx context.Context, in *struct {
+		Col  string       `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body GrantRequest `json:"body"`
+	}) (*struct{ Body GrantResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		if err != nil {
+			return nil, err
+		}
+		if err := s.Store.UpsertGrant(ctx, col.ID, db.Grant{
+			Issuer:         in.Body.Issuer,
+			PrincipalType:  in.Body.PrincipalType,
+			PrincipalValue: in.Body.PrincipalValue,
+			Permission:     in.Body.Permission,
+		}); err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body GrantResult }{
+			Body: GrantResult{
+				Collection:     col.Name,
+				Issuer:         in.Body.Issuer,
+				PrincipalType:  in.Body.PrincipalType,
+				PrincipalValue: in.Body.PrincipalValue,
+				Permission:     in.Body.Permission,
+			},
+		}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "rotateCollectionEpoch",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/epochs",
+		Summary:     "Explicitly rotate source_epoch after a source database restore",
+	}, func(ctx context.Context, in *struct {
+		Col  string             `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body RotateEpochRequest `json:"body"`
+	}) (*struct{ Body CollectionSummary }, error) {
+		if _, err := s.requireCollectionPerm(ctx, in.Col, "admin"); err != nil {
+			return nil, err
+		}
+		c, err := s.Store.RotateEpoch(ctx, in.Col, in.Body.SourceEpoch)
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity(err.Error())
+		}
+		return &struct{ Body CollectionSummary }{Body: toCollectionSummary(c)}, nil
+	})
+
+	// 2. Record Lifecycle (Body-keyed routes support arbitrary IDs including '/' paths for Orion)
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "upsertRecordByBody",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/records/upsert",
+		Summary:     "Idempotent versioned record upsert (supports arbitrary external_id including paths)",
+	}, func(ctx context.Context, in *struct {
+		Col  string        `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body RecordPayload `json:"body"`
+	}) (*struct{ Body UpsertResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		if err != nil {
+			return nil, err
+		}
+		res, err := s.handleUpsert(ctx, col, in.Body)
+		if err != nil {
+			return nil, err
+		}
+		return &struct{ Body UpsertResult }{Body: *res}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "upsertRecord",
+		Method:      http.MethodPut,
+		Path:        "/v1/collections/{col}/records/{external_id}",
+		Summary:     "Idempotent versioned record upsert by path external_id",
+	}, func(ctx context.Context, in *struct {
+		Col        string        `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		ExternalID string        `path:"external_id" pattern:"^[A-Za-z0-9._~-]{1,256}$"`
+		Body       RecordPayload `json:"body"`
+	}) (*struct{ Body UpsertResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		if err != nil {
+			return nil, err
+		}
+		payload := in.Body
+		payload.ExternalID = in.ExternalID
+		res, err := s.handleUpsert(ctx, col, payload)
+		if err != nil {
+			return nil, err
+		}
+		return &struct{ Body UpsertResult }{Body: *res}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "batchRecords",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/records/batch",
+		Summary:     "Bulk record upsert (typed JSON array, max 250 items, bounded concurrency)",
+	}, func(ctx context.Context, in *struct {
+		Col  string              `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body BatchRecordsRequest `json:"body"`
+	}) (*struct{ Body BatchRecordsResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case s.batchSem <- struct{}{}:
+			defer func() { <-s.batchSem }()
+		case <-ctx.Done():
+			return nil, huma.Error503ServiceUnavailable("batch concurrency saturated")
+		}
+		out := make([]BatchItemStatus, 0, len(in.Body.Items))
+		for _, item := range in.Body.Items {
+			res, err := s.handleUpsert(ctx, col, item)
+			if err != nil {
+				msg := err.Error()
+				code := http.StatusUnprocessableEntity
+				var se huma.StatusError
+				if errors.As(err, &se) {
+					code = se.GetStatus()
+				}
+				out = append(out, BatchItemStatus{
+					ExternalID: item.ExternalID,
+					HTTPStatus: code,
+					Status:     "error",
+					Error:      &msg,
+				})
+				continue
+			}
+			ws := res.WriteSeq
+			out = append(out, BatchItemStatus{
+				ExternalID: res.ExternalID,
+				HTTPStatus: http.StatusAccepted,
+				Status:     res.Status,
+				WriteSeq:   &ws,
+			})
+		}
+		return &struct{ Body BatchRecordsResult }{Body: BatchRecordsResult{Results: out}}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "lookupRecordByBody",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/records/lookup",
+		Summary:     "Fetch stored record details by body external_id (supports paths)",
+	}, func(ctx context.Context, in *struct {
+		Col  string           `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body RecordKeyRequest `json:"body"`
+	}) (*struct{ Body RecordResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		d, err := s.Ingest.GetRecord(ctx, col, in.Body.ExternalID)
+		if errors.Is(err, ingest.ErrNotFound) {
+			return nil, huma.Error404NotFound("record not found")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body RecordResult }{Body: toRecordResult(d)}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "getRecord",
+		Method:      http.MethodGet,
+		Path:        "/v1/collections/{col}/records/{external_id}",
+		Summary:     "Fetch stored record details by path external_id",
+	}, func(ctx context.Context, in *struct {
+		Col        string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		ExternalID string `path:"external_id" pattern:"^[A-Za-z0-9._~-]{1,256}$"`
+	}) (*struct{ Body RecordResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		d, err := s.Ingest.GetRecord(ctx, col, in.ExternalID)
+		if errors.Is(err, ingest.ErrNotFound) {
+			return nil, huma.Error404NotFound("record not found")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body RecordResult }{Body: toRecordResult(d)}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "deleteRecordByBody",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/records/delete",
+		Summary:     "Tombstone delete by body (supports arbitrary external_id including paths)",
+	}, func(ctx context.Context, in *struct {
+		Col  string           `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body RecordKeyRequest `json:"body"`
+	}) (*struct{ Body UpsertResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		if err != nil {
+			return nil, err
+		}
+		var ver *int64
+		if in.Body.Version != nil {
+			v, err := strconv.ParseInt(*in.Body.Version, 10, 64)
+			if err != nil {
+				return nil, huma.Error422UnprocessableEntity("invalid version")
+			}
+			ver = &v
+		}
+		res, err := s.Ingest.DeleteRecord(ctx, col, in.Body.ExternalID, in.Body.SourceEpoch, ver)
+		if err != nil {
+			return nil, mapIngestErr(err)
+		}
+		return &struct{ Body UpsertResult }{Body: toUpsertResult(res)}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "deleteRecord",
+		Method:      http.MethodDelete,
+		Path:        "/v1/collections/{col}/records/{external_id}",
+		Summary:     "Tombstone delete by path external_id",
+	}, func(ctx context.Context, in *struct {
+		Col        string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		ExternalID string `path:"external_id" pattern:"^[A-Za-z0-9._~-]{1,256}$"`
+	}) (*struct{ Body UpsertResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		if err != nil {
+			return nil, err
+		}
+		res, err := s.Ingest.DeleteRecord(ctx, col, in.ExternalID, nil, nil)
+		if err != nil {
+			return nil, mapIngestErr(err)
+		}
+		return &struct{ Body UpsertResult }{Body: toUpsertResult(res)}, nil
+	})
+
+	// 3. Safe 3-Step Sorted-Range Reconciliation
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "openReconcileSession",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/reconcile/sessions",
+		Summary:     "Open a write-seq fenced reconciliation session",
+	}, func(ctx context.Context, in *struct {
+		Col  string               `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body ReconcileOpenRequest `json:"body"`
+	}) (*struct{ Body ReconcileSession }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		if err != nil {
+			return nil, err
+		}
+		st, err := s.Ingest.OpenReconcileSession(ctx, col, in.Body.SourceEpoch, in.Body.MaxDeletePct)
+		if err != nil {
+			return nil, mapIngestErr(err)
+		}
+		return &struct{ Body ReconcileSession }{Body: toReconcileSession(st)}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "uploadReconcilePage",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/reconcile/sessions/{session_id}/pages",
+		Summary:     "Upload one sorted COLLATE C page for incremental range-diff",
+	}, func(ctx context.Context, in *struct {
+		Col       string               `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		SessionID string               `path:"session_id"`
+		Body      ReconcilePageRequest `json:"body"`
+	}) (*struct{ Body ReconcilePageResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		if err != nil {
+			return nil, err
+		}
+		sid, err := uuid.Parse(in.SessionID)
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity("invalid session_id UUID")
+		}
+		entries := make([]ingest.ReconcileEntryInput, 0, len(in.Body.Entries))
+		for _, e := range in.Body.Entries {
+			v, err := strconv.ParseInt(e.Version, 10, 64)
+			if err != nil {
+				return nil, huma.Error422UnprocessableEntity("invalid entry version")
+			}
+			entries = append(entries, ingest.ReconcileEntryInput{
+				ExternalID:  e.ExternalID,
+				Version:     v,
+				ContentHash: e.ContentHash,
+				MetaHash:    e.MetaHash,
+			})
+		}
+		out, err := s.Ingest.UploadReconcilePage(ctx, col, sid, in.Body.PageSeq, in.Body.PageDigest, entries)
+		if err != nil {
+			return nil, mapIngestErr(err)
+		}
+		return &struct{ Body ReconcilePageResult }{
+			Body: ReconcilePageResult{
+				PageSeq:       out.PageSeq,
+				ReceivedCount: strconv.FormatInt(out.ReceivedCount, 10),
+				MissingCount:  out.MissingCount,
+				StaleCount:    out.StaleCount,
+				OrphanDelta:   out.OrphanDelta,
+			},
+		}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "commitReconcileSession",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/reconcile/sessions/{session_id}/commit",
+		Summary:     "Commit reconciliation session with expected_count and mass-delete guard",
+	}, func(ctx context.Context, in *struct {
+		Col       string                 `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		SessionID string                 `path:"session_id"`
+		Body      ReconcileCommitRequest `json:"body"`
+	}) (*struct{ Body ReconcileSession }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		if err != nil {
+			return nil, err
+		}
+		sid, err := uuid.Parse(in.SessionID)
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity("invalid session_id UUID")
+		}
+		exp, err := strconv.ParseInt(in.Body.ExpectedCount, 10, 64)
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity("invalid expected_count")
+		}
+		st, err := s.Ingest.CommitReconcileSession(ctx, col, sid, exp, in.Body.OverrideMassDelete)
+		if err != nil {
+			return nil, mapIngestErr(err)
+		}
+		return &struct{ Body ReconcileSession }{Body: toReconcileSession(st)}, nil
+	})
+
+	// 4. Unified Search
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "searchCollection",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/search",
+		Summary:     "Single-collection hybrid, lexical, semantic, similar_to, or associative-graph search",
+	}, func(ctx context.Context, in *struct {
+		Col  string        `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body SearchRequest `json:"body"`
+	}) (*struct{ Body SearchResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		sreq, err := convertSearchRequest(in.Body)
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity(err.Error())
+		}
+		resp, err := s.Search.Search(ctx, col, sreq)
+		if err != nil {
+			if errors.Is(err, search.ErrBadRequest) || errors.Is(err, filter.ErrInvalidFilter) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body SearchResult }{Body: convertSearchResult(resp)}, nil
+	})
+
+	// 5. Stats
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "getStats",
+		Method:      http.MethodGet,
+		Path:        "/v1/stats",
+		Summary:     "Inspect collection count and async embed queue status",
+	}, func(ctx context.Context, _ *struct{}) (*struct{ Body StatsResult }, error) {
+		var st StatsResult
+		_ = s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM collections`).Scan(&st.Collections)
+		_ = s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE status = 'pending'`).Scan(&st.PendingJobs)
+		_ = s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE status = 'processing'`).Scan(&st.RunningJobs)
+		_ = s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE status = 'failed'`).Scan(&st.FailedJobs)
+		return &struct{ Body StatsResult }{Body: st}, nil
+	})
+}
+
+func (s *Server) handleUpsert(ctx context.Context, col *db.Collection, body RecordPayload) (*UpsertResult, error) {
+	ver, err := strconv.ParseInt(body.Version, 10, 64)
+	if err != nil {
+		return nil, huma.Error422UnprocessableEntity("invalid version")
+	}
+	chunks := make([]ingest.ExplicitChunkInput, 0, len(body.Chunks))
+	for _, c := range body.Chunks {
+		chunks = append(chunks, ingest.ExplicitChunkInput{ChunkID: c.ChunkID, Text: c.Text, Provenance: c.Provenance})
+	}
+	links := make([]ingest.LinkInput, 0, len(body.Links))
+	for _, l := range body.Links {
+		links = append(links, ingest.LinkInput{
+			TargetCollection: l.TargetCollection,
+			TargetExternalID: l.TargetExternalID,
+			Relation:         l.Relation,
+			Weight:           l.Weight,
+		})
+	}
+	media := make([]ingest.MediaInput, 0, len(body.Media))
+	for _, m := range body.Media {
+		media = append(media, ingest.MediaInput{URI: m.URI, MimeType: m.MimeType, Caption: m.Caption, Transcript: m.Transcript})
+	}
+
+	out, err := s.Ingest.UpsertRecord(ctx, col, ingest.UpsertInput{
+		ExternalID:       body.ExternalID,
+		ParentExternalID: body.ParentExternalID,
+		SourceEpoch:      body.SourceEpoch,
+		Version:          ver,
+		ContentHash:      body.ContentHash,
+		MetaHash:         body.MetaHash,
+		ValidFrom:        body.ValidFrom,
+		ValidUntil:       body.ValidUntil,
+		Title:            body.Title,
+		Text:             body.Text,
+		Fields:           body.Fields,
+		Tags:             body.Tags,
+		Chunks:           chunks,
+		Links:            links,
+		Media:            media,
+		Chunking:         body.Chunking,
+		SkipEmbedding:    body.SkipEmbedding,
+	})
+	if err != nil {
+		return nil, mapIngestErr(err)
+	}
+	res := toUpsertResult(out)
+	return &res, nil
+}
+
+func mapIngestErr(err error) error {
+	switch {
+	case errors.Is(err, ingest.ErrNotFound):
+		return huma.Error404NotFound(err.Error())
+	case errors.Is(err, ingest.ErrConflict), errors.Is(err, ingest.ErrMassDeleteStop):
+		return huma.Error409Conflict(err.Error())
+	case errors.Is(err, ingest.ErrBadRequest):
+		return huma.Error422UnprocessableEntity(err.Error())
+	default:
+		return huma.Error500InternalServerError(err.Error())
+	}
+}
+
+func toCollectionSummary(c *db.Collection) CollectionSummary {
+	return CollectionSummary{
+		Name:             c.Name,
+		TrustDomain:      c.TrustDomain,
+		Description:      c.Description,
+		EgressAllowed:    c.EgressAllowed,
+		ValidTimeDefault: c.ValidTimeDefault,
+		SourceEpoch:      c.SourceEpoch,
+		EpochSeq:         strconv.FormatInt(c.EpochSeq, 10),
+		WriteSeq:         strconv.FormatInt(c.WriteSeq, 10),
+		ProfileVersion:   c.ProfileVersion,
+		ActiveGeneration: strconv.FormatInt(c.ActiveGeneration, 10),
+		FieldSchema:      c.FieldSchema,
+		Profiles:         c.Profiles,
+	}
+}
+
+func toUpsertResult(o *ingest.UpsertOutput) UpsertResult {
+	return UpsertResult{
+		ExternalID:     o.ExternalID,
+		Status:         o.Status,
+		Version:        strconv.FormatInt(o.Version, 10),
+		WriteSeq:       strconv.FormatInt(o.WriteSeq, 10),
+		LexicalVisible: o.LexicalVisible,
+		SemanticStatus: o.SemanticStatus,
+		GenerationID:   strconv.FormatInt(o.GenerationID, 10),
+	}
+}
+
+func toRecordResult(d *ingest.RecordDetails) RecordResult {
+	tags := d.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	return RecordResult{
+		ExternalID:       d.ExternalID,
+		ParentExternalID: d.ParentExternalID,
+		EpochSeq:         strconv.FormatInt(d.EpochSeq, 10),
+		Version:          strconv.FormatInt(d.Version, 10),
+		WriteSeq:         strconv.FormatInt(d.WriteSeq, 10),
+		ContentHash:      d.ContentHash,
+		MetaHash:         d.MetaHash,
+		Deleted:          d.Deleted,
+		Title:            d.Title,
+		Text:             d.Text,
+		Fields:           d.Fields,
+		Tags:             tags,
+		ChunkCount:       d.ChunkCount,
+		EmbeddedCount:    d.EmbeddedCount,
+		UpdatedAt:        d.UpdatedAt,
+	}
+}
+
+func toReconcileSession(st *ingest.ReconcileSessionState) ReconcileSession {
+	return ReconcileSession{
+		SessionID:     st.SessionID.String(),
+		Collection:    st.Collection,
+		EpochSeq:      strconv.FormatInt(st.EpochSeq, 10),
+		StartWriteSeq: strconv.FormatInt(st.StartWriteSeq, 10),
+		Status:        st.Status,
+		ReceivedCount: strconv.FormatInt(st.ReceivedCount, 10),
+		PendingDelete: strconv.FormatInt(st.PendingDeletes, 10),
+		ExpiresAt:     st.ExpiresAt,
+	}
+}
+
+func convertFilterNode(in *FilterNode) (*filter.Node, error) {
+	if in == nil {
+		return nil, nil
+	}
+	out := &filter.Node{
+		Field:       in.Field,
+		Op:          string(in.Op),
+		StringValue: in.StringValue,
+		BoolValue:   in.BoolValue,
+		TimeValue:   in.TimeValue,
+		Strings:     in.Strings,
+	}
+	if in.IntValue != nil {
+		v, err := strconv.ParseInt(*in.IntValue, 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		out.IntValue = &v
+	}
+	for _, s := range in.Ints {
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		out.Ints = append(out.Ints, v)
+	}
+	for i := range in.And {
+		ch, err := convertFilterNode(&in.And[i])
+		if err != nil {
+			return nil, err
+		}
+		out.And = append(out.And, *ch)
+	}
+	for i := range in.Or {
+		ch, err := convertFilterNode(&in.Or[i])
+		if err != nil {
+			return nil, err
+		}
+		out.Or = append(out.Or, *ch)
+	}
+	if in.Not != nil {
+		ch, err := convertFilterNode(in.Not)
+		if err != nil {
+			return nil, err
+		}
+		out.Not = ch
+	}
+	return out, nil
+}
+
+func convertSearchRequest(b SearchRequest) (search.Request, error) {
+	wn, err := convertFilterNode(b.Where)
+	if err != nil {
+		return search.Request{}, err
+	}
+	req := search.Request{
+		Profile:     b.Profile,
+		Query:       b.Query,
+		Queries:     b.Queries,
+		Mode:        b.Mode,
+		Target:      b.Target,
+		Limit:       b.Limit,
+		Cursor:      b.Cursor,
+		View:        b.View,
+		FilterExpr:  b.Filter,
+		Where:       wn,
+		Refinements: b.Refinements,
+		AsOf:        b.AsOf,
+		Explain:     b.Explain,
+	}
+	if b.SimilarTo != nil {
+		req.SimilarTo = &search.SimilarToSpec{
+			RecordExternalID: b.SimilarTo.RecordExternalID,
+			ExcludeSelf:      b.SimilarTo.ExcludeSelf,
+		}
+	}
+	for _, s := range b.Sort {
+		req.Sort = append(req.Sort, search.SortSpec{Field: s.Field, Dir: s.Dir})
+	}
+	for _, f := range b.Facets {
+		req.Facets = append(req.Facets, search.FacetSpec{Field: f.Field, Limit: f.Limit, Disjunctive: f.Disjunctive})
+	}
+	if b.GroupBy != nil {
+		req.GroupBy = &search.GroupBySpec{Field: b.GroupBy.Field, MaxPerGroup: b.GroupBy.MaxPerGroup}
+	}
+	if b.Graph != nil {
+		req.Graph = &search.GraphSpec{Hops: b.Graph.Hops, PPRAlpha: b.Graph.PPRAlpha, Boost: b.Graph.Boost}
+	}
+	if b.Judge != nil {
+		req.Judge = &search.JudgeSpec{
+			Mode:           b.Judge.Mode,
+			Criteria:       b.Judge.Criteria,
+			MaxCandidates:  b.Judge.MaxCandidates,
+			MaxTokens:      b.Judge.MaxTokens,
+			DeadlineMs:     b.Judge.DeadlineMs,
+			MinProbability: b.Judge.MinProbability,
+			AbstainBelow:   b.Judge.AbstainBelow,
+		}
+	}
+	return req, nil
+}
+
+func convertSearchResult(resp *search.Response) SearchResult {
+	hits := make([]SearchHit, 0, len(resp.Hits))
+	for _, h := range resp.Hits {
+		sh := SearchHit{
+			RecordExternalID: h.RecordExternalID,
+			ChunkID:          h.ChunkID,
+			Version:          strconv.FormatInt(h.Version, 10),
+			Score:            h.Score,
+			JudgeProb:        h.JudgeProb,
+			Title:            h.Title,
+			Snippet:          h.Snippet,
+			Text:             h.Text,
+			Fields:           h.Fields,
+			Provenance:       h.Provenance,
+		}
+		if h.Explain != nil {
+			sh.Explain = &HitExplain{
+				LexicalRank:  h.Explain.LexicalRank,
+				LexicalBM25:  h.Explain.LexicalBM25,
+				VectorRank:   h.Explain.VectorRank,
+				FP16Cosine:   h.Explain.FP16Cosine,
+				RRFScore:     h.Explain.RRFScore,
+				GraphBoost:   h.Explain.GraphBoost,
+				JudgeRaw:     h.Explain.JudgeRaw,
+				JudgeProb:    h.Explain.JudgeProb,
+				DecisionType: h.Explain.DecisionType,
+			}
+		}
+		hits = append(hits, sh)
+	}
+	var facets map[string]FacetResult
+	if len(resp.Facets) > 0 {
+		facets = make(map[string]FacetResult, len(resp.Facets))
+		for k, f := range resp.Facets {
+			bks := make([]FacetBucket, 0, len(f.Buckets))
+			for _, b := range f.Buckets {
+				bks = append(bks, FacetBucket{Value: b.Value, Count: b.Count})
+			}
+			facets[k] = FacetResult{Domain: f.Domain, Exact: f.Exact, Truncated: f.Truncated, Buckets: bks}
+		}
+	}
+	return SearchResult{
+		Hits:          hits,
+		Facets:        facets,
+		NextCursor:    resp.NextCursor,
+		TotalEstimate: resp.TotalEstimate,
+		Execution: ExecutionInfo{
+			SearchID:         resp.Execution.SearchID,
+			Outcome:          resp.Execution.Outcome,
+			Mode:             resp.Execution.Mode,
+			Degraded:         resp.Execution.Degraded,
+			DegradedReason:   resp.Execution.DegradedReason,
+			VectorPath:       resp.Execution.VectorPath,
+			CalibrationState: resp.Execution.CalibrationState,
+			CalibrationRev:   resp.Execution.CalibrationRev,
+			JudgedCount:      resp.Execution.JudgedCount,
+			Underfilled:      resp.Execution.Underfilled,
+			ResolvedProfile:  resp.Execution.ResolvedProfile,
+			ProfileVersion:   resp.Execution.ProfileVersion,
+			GenerationID:     strconv.FormatInt(resp.Execution.GenerationID, 10),
+			Freshness: FreshnessInfo{
+				IndexedWriteSeq:    strconv.FormatInt(resp.Execution.Freshness.IndexedWriteSeq, 10),
+				PendingEmbedJobs:   resp.Execution.Freshness.PendingEmbedJobs,
+				GenerationCoverage: resp.Execution.Freshness.GenerationCoverage,
+			},
+			TimingMs: TimingMs{
+				Lexical:    resp.Execution.TimingLexicalMs,
+				QueryEmbed: resp.Execution.TimingEmbedMs,
+				Vector:     resp.Execution.TimingVectorMs,
+				Graph:      resp.Execution.TimingGraphMs,
+				Judge:      resp.Execution.TimingJudgeMs,
+				Total:      resp.Execution.TimingTotalMs,
+			},
+		},
+	}
+}
