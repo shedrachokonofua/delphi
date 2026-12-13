@@ -12,8 +12,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	pgvector "github.com/pgvector/pgvector-go"
-	"gitlab.home.shdr.ch/so/delphi/internal/db"
-	"gitlab.home.shdr.ch/so/delphi/internal/events"
+	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/events"
 )
 
 var (

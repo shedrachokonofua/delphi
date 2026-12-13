@@ -10,10 +10,10 @@ import (
 	"time"
 
 	pgvector "github.com/pgvector/pgvector-go"
-	"gitlab.home.shdr.ch/so/delphi/internal/db"
-	"gitlab.home.shdr.ch/so/delphi/internal/filter"
-	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
-	"gitlab.home.shdr.ch/so/delphi/internal/judge"
+	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/filter"
+	"github.com/shedrachokonofua/delphi/internal/ingest"
+	"github.com/shedrachokonofua/delphi/internal/judge"
 )
 
 var ErrBadRequest = errors.New("bad request")

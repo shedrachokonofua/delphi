@@ -9,12 +9,12 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
-	"gitlab.home.shdr.ch/so/delphi/internal/auth"
-	"gitlab.home.shdr.ch/so/delphi/internal/contextasm"
-	"gitlab.home.shdr.ch/so/delphi/internal/db"
-	"gitlab.home.shdr.ch/so/delphi/internal/eval"
-	"gitlab.home.shdr.ch/so/delphi/internal/recommend"
-	"gitlab.home.shdr.ch/so/delphi/internal/search"
+	"github.com/shedrachokonofua/delphi/internal/auth"
+	"github.com/shedrachokonofua/delphi/internal/contextasm"
+	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/eval"
+	"github.com/shedrachokonofua/delphi/internal/recommend"
+	"github.com/shedrachokonofua/delphi/internal/search"
 )
 
 // --- Context Assembly DTOs ---
@@ -199,7 +199,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "assembleContext",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/context",
-		Summary:     "Assemble tree-aware parent + neighbor chunk context fitted to max_tokens",
+		Summary:     "Assemble context",
+		Description: "Assemble tree-aware parent and neighbor chunk context fitted to max_tokens.",
+		Tags:        []string{"Search"},
 	}, func(ctx context.Context, in *struct {
 		Col  string         `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body ContextRequest `json:"body"`
@@ -230,7 +232,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "recordFeedback",
 		Method:      http.MethodPost,
 		Path:        "/v1/feedback",
-		Summary:     "Record deduplicated user/agent interaction feedback for evals and recommendations",
+		Summary:     "Record feedback",
+		Description: "Record deduplicated user or agent interaction feedback for evals and recommendations.",
+		Tags:        []string{"Eval & Feedback"},
 	}, func(ctx context.Context, in *struct {
 		Body FeedbackRequest `json:"body"`
 	}) (*struct{ Body FeedbackResult }, error) {
@@ -265,7 +269,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "upsertGoldenSet",
 		Method:      http.MethodPut,
 		Path:        "/v1/collections/{col}/eval/sets/{name}",
-		Summary:     "Create or update a server-side golden evaluation query set",
+		Summary:     "Upsert golden set",
+		Description: "Create or update a server-side golden evaluation query set.",
+		Tags:        []string{"Eval & Feedback"},
 	}, func(ctx context.Context, in *struct {
 		Col  string                 `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Name string                 `path:"name" pattern:"^[a-z0-9._-]{1,64}$"`
@@ -286,7 +292,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "startEvalRun",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/eval",
-		Summary:     "Run retrieval evaluation (Recall@10, Recall@120, nDCG@10, MRR, p95) against a golden set",
+		Summary:     "Run evaluation",
+		Description: "Run retrieval evaluation (Recall@10, Recall@120, nDCG@10, MRR, p95) against a golden set.",
+		Tags:        []string{"Eval & Feedback"},
 	}, func(ctx context.Context, in *struct {
 		Col  string           `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body StartEvalRequest `json:"body"`
@@ -316,7 +324,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "listEvalRuns",
 		Method:      http.MethodGet,
 		Path:        "/v1/collections/{col}/eval",
-		Summary:     "List recent evaluation runs for a collection",
+		Summary:     "List eval runs",
+		Description: "List recent evaluation runs for a collection.",
+		Tags:        []string{"Eval & Feedback"},
 	}, func(ctx context.Context, in *struct {
 		Col string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 	}) (*struct{ Body ListEvalRunsResult }, error) {
@@ -339,7 +349,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "getEvalRun",
 		Method:      http.MethodGet,
 		Path:        "/v1/collections/{col}/eval/{run_id}",
-		Summary:     "Fetch a specific evaluation run result",
+		Summary:     "Get eval run",
+		Description: "Fetch a specific evaluation run result.",
+		Tags:        []string{"Eval & Feedback"},
 	}, func(ctx context.Context, in *struct {
 		Col   string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		RunID string `path:"run_id"`
@@ -367,7 +379,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "listGenerations",
 		Method:      http.MethodGet,
 		Path:        "/v1/collections/{col}/generations",
-		Summary:     "List embedding generations and backfill progress for a collection",
+		Summary:     "List generations",
+		Description: "List embedding generations and backfill progress for a collection.",
+		Tags:        []string{"Generations"},
 	}, func(ctx context.Context, in *struct {
 		Col string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 	}) (*struct{ Body ListGenerationsResult }, error) {
@@ -390,7 +404,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "createGeneration",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/generations",
-		Summary:     "Create a blue/green embedding generation and enqueue P2 backfill",
+		Summary:     "Create generation",
+		Description: "Create a blue/green embedding generation and enqueue P2 backfill.",
+		Tags:        []string{"Generations"},
 	}, func(ctx context.Context, in *struct {
 		Col  string                  `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body CreateGenerationRequest `json:"body"`
@@ -410,7 +426,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "promoteGeneration",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/generations/{gen}/promote",
-		Summary:     "Atomically flip active_generation to a built generation (retains prior gen for rollback)",
+		Summary:     "Promote generation",
+		Description: "Atomically flip active_generation to a built generation (retains prior gen for rollback).",
+		Tags:        []string{"Generations"},
 	}, func(ctx context.Context, in *struct {
 		Col string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Gen string `path:"gen" pattern:"^[0-9]+$"`
@@ -437,7 +455,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "retireGeneration",
 		Method:      http.MethodDelete,
 		Path:        "/v1/collections/{col}/generations/{gen}",
-		Summary:     "Detach concurrently and drop an inactive generation's partitions",
+		Summary:     "Retire generation",
+		Description: "Detach concurrently and drop an inactive generation's partitions.",
+		Tags:        []string{"Generations"},
 	}, func(ctx context.Context, in *struct {
 		Col string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Gen string `path:"gen" pattern:"^[0-9]+$"`
@@ -464,7 +484,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "setAutoTaggers",
 		Method:      http.MethodPut,
 		Path:        "/v1/collections/{col}/taggers",
-		Summary:     "Configure declarative async derived.* auto-taggers for a collection (admin only)",
+		Summary:     "Configure taggers",
+		Description: "Configure declarative async derived.* auto-taggers for a collection (admin only).",
+		Tags:        []string{"Collections"},
 	}, func(ctx context.Context, in *struct {
 		Col  string                `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body SetAutoTaggersRequest `json:"body"`
@@ -488,7 +510,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "searchFederated",
 		Method:      http.MethodPost,
 		Path:        "/v1/search/federated",
-		Summary:     "Search across multiple authorized collections with reserves and egress intersection",
+		Summary:     "Federated search",
+		Description: "Search across multiple authorized collections with per-collection reserves and egress intersection.",
+		Tags:        []string{"Search"},
 	}, func(ctx context.Context, in *struct {
 		Body FederatedSearchRequest `json:"body"`
 	}) (*struct{ Body FederatedSearchResult }, error) {
@@ -572,7 +596,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "recommendCollection",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/recommend",
-		Summary:     "Personal recommendations using positive/negative seeds, feedback profile, MMR diversity, novelty, and optional taste rubric Judge",
+		Summary:     "Recommend",
+		Description: "Personal recommendations using positive/negative seeds, feedback profile, MMR diversity, novelty, and optional taste rubric Judge.",
+		Tags:        []string{"Search"},
 	}, func(ctx context.Context, in *struct {
 		Col  string           `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body RecommendRequest `json:"body"`

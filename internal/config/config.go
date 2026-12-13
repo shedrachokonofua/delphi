@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// OIDCProviderConfig defines one trusted OIDC issuer (Keycloak aether, seven30, Daimyo orgs).
+// OIDCProviderConfig defines one trusted OIDC issuer.
 type OIDCProviderConfig struct {
 	Issuer   string
 	Audience string
@@ -25,18 +25,18 @@ type Config struct {
 	RerankModel         string
 	VisionModel         string
 	ASRModel            string
-	// All model calls (local + external decision models) pass through Aether's single LiteLLM gateway
-	// using one scoped virtual key (DELPHI_LITELLM_API_KEY). Decision models use LiteLLM's native
-	// POST /v1/decisions endpoint and are gated behind admin egress_allowed = true.
+	// All model calls (local + external decision models) pass through one OpenAI/LiteLLM-compatible gateway
+	// using a single scoped key (DELPHI_LITELLM_API_KEY). Decision models use LiteLLM native POST /v1/decisions
+	// and are gated behind admin egress_allowed = true.
 	DecisionModel    string // default "gemini/gemini-decision-1"
 	TypeSafeJevModel string // optional alias, e.g. "typesafe/jev-latest"
-	NATSURL             string
-	NATSTLSCert         string
-	NATSTLSKey          string
-	NATSTLSCACert       string
-	OIDCIssuers         []OIDCProviderConfig
+	NATSURL          string
+	NATSTLSCert      string
+	NATSTLSKey       string
+	NATSTLSCACert    string
+	OIDCIssuers      []OIDCProviderConfig
 	AdminSubjects    map[string]bool // "iss|sub" or "role:<name>"
-	AllowedOrigins   []string        // CORS origins for direct browser OIDC search (pop, orion, mnemo)
+	AllowedOrigins   []string        // CORS origins for direct browser OIDC search
 	AllowInsecureDev bool            // explicit opt-in for local dev/tests without live OIDC JWKS
 	WorkerEnabled    bool
 	WorkerPollEvery  time.Duration
@@ -48,13 +48,13 @@ func LoadFromEnv() Config {
 		ListenAddr:       envOr("DELPHI_LISTEN_ADDR", ":8080"),
 		DatabaseURL:      envOr("DELPHI_DATABASE_URL", "postgres://delphi:delphi@127.0.0.1:5432/delphi?sslmode=disable"),
 		DBMaxConns:       int32(envInt("DELPHI_DB_MAX_CONNS", 8)),
-		LiteLLMBaseURL:   strings.TrimRight(envOr("DELPHI_LITELLM_BASE_URL", "http://litellm.litellm.svc.cluster.local:4000"), "/"),
+		LiteLLMBaseURL:   strings.TrimRight(envOr("DELPHI_LITELLM_BASE_URL", "http://localhost:4000"), "/"),
 		LiteLLMAPIKey:    os.Getenv("DELPHI_LITELLM_API_KEY"),
-		EmbedModel:       envOr("DELPHI_EMBED_MODEL", "aether/qwen3-embedding:0.6b"),
+		EmbedModel:       envOr("DELPHI_EMBED_MODEL", "qwen3-embedding:0.6b"),
 		EmbedModelID:     envOr("DELPHI_EMBED_MODEL_ID", "qwen3-0.6b-q8-1024d-v1"),
-		RerankModel:      envOr("DELPHI_RERANK_MODEL", "aether/qwen3-reranker-4b"),
-		VisionModel:      envOr("DELPHI_VISION_MODEL", "aether/qwen3.8-flash-next"),
-		ASRModel:         envOr("DELPHI_ASR_MODEL", "aether/qwen3-asr-0.6b"),
+		RerankModel:      envOr("DELPHI_RERANK_MODEL", "qwen3-reranker-4b"),
+		VisionModel:      envOr("DELPHI_VISION_MODEL", "qwen3.8-flash-next"),
+		ASRModel:         envOr("DELPHI_ASR_MODEL", "qwen3-asr-0.6b"),
 		DecisionModel:    envOr("DELPHI_DECISION_MODEL", "gemini/gemini-decision-1"),
 		TypeSafeJevModel: envOr("DELPHI_TYPESAFE_JEV_MODEL", "typesafe/jev-latest"),
 		NATSURL:             strings.TrimSpace(os.Getenv("DELPHI_NATS_URL")),
@@ -68,7 +68,7 @@ func LoadFromEnv() Config {
 		MaxBatchBytes:    int64(envInt("DELPHI_MAX_BATCH_BYTES", 8*1024*1024)),
 	}
 
-	// Parse comma-separated DELPHI_OIDC_ISSUERS="https://auth.home.shdr.ch/realms/aether|delphi,..."
+	// Parse comma-separated DELPHI_OIDC_ISSUERS="https://auth.example.com/realms/main|delphi,..."
 	if raw := strings.TrimSpace(os.Getenv("DELPHI_OIDC_ISSUERS")); raw != "" {
 		for _, part := range strings.Split(raw, ",") {
 			part = strings.TrimSpace(part)

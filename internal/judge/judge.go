@@ -69,7 +69,7 @@ type LocalRerankJudge struct {
 
 func NewLocalRerankJudge(baseURL, apiKey, model string) *LocalRerankJudge {
 	if model == "" {
-		model = "aether/qwen3-reranker-4b"
+		model = "qwen3-reranker-4b"
 	}
 	return &LocalRerankJudge{
 		BaseURL: strings.TrimRight(baseURL, "/"),

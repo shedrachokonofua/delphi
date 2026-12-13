@@ -1,6 +1,7 @@
 # Delphi CI pipeline (uses shared so/ci-templates@1 components).
 stages:
   - check
+  - test
   - build
   - publish
 
@@ -25,7 +26,23 @@ include:
       charts: chart
       check_stage: check
       publish_stage: publish
-      publish_needs: [check:go-and-openapi, chart:check, build:delphi]
+      publish_needs: [check:go-and-openapi, test:e2e, chart:check, build:delphi]
+  - component: $CI_SERVER_FQDN/so/ci-templates/image@1
+    inputs:
+      job_name: build:postgres-test
+      stage: check
+      image_ref: "$CI_REGISTRY_IMAGE/postgres-test"
+      context: ops/postgres
+      dockerfile: ops/postgres/Dockerfile.test
+      platforms: "linux/amd64"
+      branch_tag: "18-pgts1.6.1"
+      digest_var: DELPHI_POSTGRES_TEST_IMAGE
+      rules:
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: [ops/postgres/**/*, .gitlab-ci.yml]
+        - if: $CI_COMMIT_TAG
+        - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+          changes: [ops/postgres/**/*]
   - component: $CI_SERVER_FQDN/so/ci-templates/image@1
     inputs:
       job_name: build:delphi
@@ -35,7 +52,7 @@ include:
       platforms: "linux/amd64,linux/arm64"
       branch_tag: latest
       digest_var: DELPHI_IMAGE
-      needs: [check:go-and-openapi]
+      needs: [check:go-and-openapi, test:e2e]
   - component: $CI_SERVER_FQDN/so/ci-templates/image@1
     inputs:
       job_name: build:postgres
@@ -46,7 +63,7 @@ include:
       platforms: "linux/amd64"
       branch_tag: "18.6-pgts1.6.1"
       digest_var: DELPHI_POSTGRES_IMAGE
-      needs: [check:go-and-openapi]
+      needs: [check:go-and-openapi, test:e2e]
       rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: [ops/postgres/**/*, .gitlab-ci.yml]
@@ -54,10 +71,28 @@ include:
         - if: $CI_PIPELINE_SOURCE == "merge_request_event"
           changes: [ops/postgres/**/*]
 
+test:e2e:
+  stage: test
+  image: docker.io/library/golang:1.26-bookworm
+  needs:
+    - job: check:go-and-openapi
+    - job: build:postgres-test
+      optional: true
+  services:
+    - name: "$CI_REGISTRY_IMAGE/postgres-test:18-pgts1.6.1"
+      alias: postgres
+  variables:
+    POSTGRES_USER: delphi
+    POSTGRES_PASSWORD: delphi
+    POSTGRES_DB: delphi
+    DELPHI_TEST_DSN: "postgres://delphi:delphi@postgres:5432/delphi?sslmode=disable"
+  script:
+    - go test -v -race ./internal/e2e
+
 publish:clients:
   stage: publish
   image: docker.io/nixos/nix:2.36.0@sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5d649bf86411278bcd5470
-  needs: [check:go-and-openapi, build:delphi]
+  needs: [check:go-and-openapi, test:e2e, build:delphi]
   interruptible: false
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/'

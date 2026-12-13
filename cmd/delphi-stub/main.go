@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"os"
 
-	"gitlab.home.shdr.ch/so/delphi/internal/api"
+	"github.com/shedrachokonofua/delphi/internal/api"
 )
 
 // makeProgenitorSafe30 rewrites Huma's ambiguous "default" application/problem+json response

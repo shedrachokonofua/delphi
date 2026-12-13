@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/db"
 )
 
 const (

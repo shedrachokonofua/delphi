@@ -8,7 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgxvec "github.com/pgvector/pgvector-go/pgx"
-	sqlschema "gitlab.home.shdr.ch/so/delphi/sql"
+	sqlschema "github.com/shedrachokonofua/delphi/sql"
 )
 
 // Store wraps pgxpool and serializes partition DDL lifecycle operations cleanly.

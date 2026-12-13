@@ -11,15 +11,15 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
 	"github.com/google/uuid"
-	"gitlab.home.shdr.ch/so/delphi/internal/auth"
-	"gitlab.home.shdr.ch/so/delphi/internal/contextasm"
-	"gitlab.home.shdr.ch/so/delphi/internal/db"
-	"gitlab.home.shdr.ch/so/delphi/internal/eval"
-	"gitlab.home.shdr.ch/so/delphi/internal/filter"
-	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
-	"gitlab.home.shdr.ch/so/delphi/internal/recommend"
-	"gitlab.home.shdr.ch/so/delphi/internal/search"
-	"gitlab.home.shdr.ch/so/delphi/internal/ui"
+	"github.com/shedrachokonofua/delphi/internal/auth"
+	"github.com/shedrachokonofua/delphi/internal/contextasm"
+	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/eval"
+	"github.com/shedrachokonofua/delphi/internal/filter"
+	"github.com/shedrachokonofua/delphi/internal/ingest"
+	"github.com/shedrachokonofua/delphi/internal/recommend"
+	"github.com/shedrachokonofua/delphi/internal/search"
+	"github.com/shedrachokonofua/delphi/internal/ui"
 )
 
 // --- Collection, Grant, Epoch, Record Details & Stats DTOs (OpenAPI 3.0.3-safe) ---
@@ -134,7 +134,7 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 			Type:         "http",
 			Scheme:       "bearer",
 			BearerFormat: "JWT",
-			Description:  "Multi-issuer OIDC JWT (Keycloak aether, Keycloak seven30, Daimyo org issuers, or Meridian RFC 8693 exchanged token).",
+			Description:  "Multi-issuer OIDC JWT (standard Bearer JWT or RFC 8693 exchanged token).",
 		},
 	}
 	cfg.Security = []map[string][]string{{"bearerAuth": {}}}
@@ -298,7 +298,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "listCollections",
 		Method:      http.MethodGet,
 		Path:        "/v1/collections",
-		Summary:     "List collections the authenticated caller is authorized to read",
+		Summary:     "List collections",
+		Description: "List collections the authenticated caller is authorized to read.",
+		Tags:        []string{"Collections"},
 	}, func(ctx context.Context, _ *struct{}) (*struct{ Body ListCollectionsResult }, error) {
 		all, err := s.Store.ListCollections(ctx)
 		if err != nil {
@@ -321,7 +323,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "upsertCollection",
 		Method:      http.MethodPut,
 		Path:        "/v1/collections/{col}",
-		Summary:     "Create or update a collection schema, profiles, and admin egress settings",
+		Summary:     "Upsert collection",
+		Description: "Create or update a collection schema, query profiles, and admin egress settings.",
+		Tags:        []string{"Collections"},
 	}, func(ctx context.Context, in *struct {
 		Col  string                  `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body UpsertCollectionRequest `json:"body"`
@@ -370,7 +374,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "upsertCollectionGrant",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/grants",
-		Summary:     "Grant read, write, or admin permission on a collection to an OIDC subject or role",
+		Summary:     "Grant access",
+		Description: "Grant read, write, or admin permission on a collection to an OIDC subject or role.",
+		Tags:        []string{"Collections"},
 	}, func(ctx context.Context, in *struct {
 		Col  string       `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body GrantRequest `json:"body"`
@@ -402,7 +408,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "rotateCollectionEpoch",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/epochs",
-		Summary:     "Explicitly rotate source_epoch after a source database restore",
+		Summary:     "Rotate epoch",
+		Description: "Explicitly rotate source_epoch after a source database restore.",
+		Tags:        []string{"Collections"},
 	}, func(ctx context.Context, in *struct {
 		Col  string             `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body RotateEpochRequest `json:"body"`
@@ -422,7 +430,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "upsertRecordByBody",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/records/upsert",
-		Summary:     "Idempotent versioned record upsert (supports arbitrary external_id including paths)",
+		Summary:     "Upsert record",
+		Description: "Idempotent versioned record upsert (body external_id; supports arbitrary paths).",
+		Tags:        []string{"Records"},
 	}, func(ctx context.Context, in *struct {
 		Col  string        `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body RecordPayload `json:"body"`
@@ -442,7 +452,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "upsertRecord",
 		Method:      http.MethodPut,
 		Path:        "/v1/collections/{col}/records/{external_id}",
-		Summary:     "Idempotent versioned record upsert by path external_id",
+		Summary:     "Upsert record by ID",
+		Description: "Idempotent versioned record upsert addressed by path external_id.",
+		Tags:        []string{"Records"},
 	}, func(ctx context.Context, in *struct {
 		Col        string        `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		ExternalID string        `path:"external_id" pattern:"^[A-Za-z0-9._~-]{1,256}$"`
@@ -465,7 +477,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "batchRecords",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/records/batch",
-		Summary:     "Bulk record upsert (typed JSON array, max 250 items, bounded concurrency)",
+		Summary:     "Batch upsert",
+		Description: "Bulk record upsert (typed JSON array, max 250 items, bounded concurrency).",
+		Tags:        []string{"Records"},
 	}, func(ctx context.Context, in *struct {
 		Col  string              `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body BatchRecordsRequest `json:"body"`
@@ -513,7 +527,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "lookupRecordByBody",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/records/lookup",
-		Summary:     "Fetch stored record details by body external_id (supports paths)",
+		Summary:     "Lookup record",
+		Description: "Fetch stored record details by body external_id (supports arbitrary paths).",
+		Tags:        []string{"Records"},
 	}, func(ctx context.Context, in *struct {
 		Col  string           `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body RecordKeyRequest `json:"body"`
@@ -536,7 +552,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "getRecord",
 		Method:      http.MethodGet,
 		Path:        "/v1/collections/{col}/records/{external_id}",
-		Summary:     "Fetch stored record details by path external_id",
+		Summary:     "Get record",
+		Description: "Fetch stored record details by path external_id.",
+		Tags:        []string{"Records"},
 	}, func(ctx context.Context, in *struct {
 		Col        string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		ExternalID string `path:"external_id" pattern:"^[A-Za-z0-9._~-]{1,256}$"`
@@ -559,7 +577,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "deleteRecordByBody",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/records/delete",
-		Summary:     "Tombstone delete by body (supports arbitrary external_id including paths)",
+		Summary:     "Delete record",
+		Description: "Tombstone delete by body external_id (supports arbitrary paths).",
+		Tags:        []string{"Records"},
 	}, func(ctx context.Context, in *struct {
 		Col  string           `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body RecordKeyRequest `json:"body"`
@@ -587,7 +607,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "deleteRecord",
 		Method:      http.MethodDelete,
 		Path:        "/v1/collections/{col}/records/{external_id}",
-		Summary:     "Tombstone delete by path external_id",
+		Summary:     "Delete record by ID",
+		Description: "Tombstone delete addressed by path external_id.",
+		Tags:        []string{"Records"},
 	}, func(ctx context.Context, in *struct {
 		Col        string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		ExternalID string `path:"external_id" pattern:"^[A-Za-z0-9._~-]{1,256}$"`
@@ -608,7 +630,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "openReconcileSession",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/reconcile/sessions",
-		Summary:     "Open a write-seq fenced reconciliation session",
+		Summary:     "Start reconcile",
+		Description: "Open a write-seq fenced reconciliation session.",
+		Tags:        []string{"Reconcile"},
 	}, func(ctx context.Context, in *struct {
 		Col  string               `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body ReconcileOpenRequest `json:"body"`
@@ -628,7 +652,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "uploadReconcilePage",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/reconcile/sessions/{session_id}/pages",
-		Summary:     "Upload one sorted COLLATE C page for incremental range-diff",
+		Summary:     "Upload reconcile page",
+		Description: "Upload one sorted COLLATE C page for incremental range-diff.",
+		Tags:        []string{"Reconcile"},
 	}, func(ctx context.Context, in *struct {
 		Col       string               `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		SessionID string               `path:"session_id"`
@@ -674,7 +700,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "commitReconcileSession",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/reconcile/sessions/{session_id}/commit",
-		Summary:     "Commit reconciliation session with expected_count and mass-delete guard",
+		Summary:     "Commit reconcile",
+		Description: "Commit reconciliation session with expected_count and mass-delete guard.",
+		Tags:        []string{"Reconcile"},
 	}, func(ctx context.Context, in *struct {
 		Col       string                 `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		SessionID string                 `path:"session_id"`
@@ -704,7 +732,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "searchCollection",
 		Method:      http.MethodPost,
 		Path:        "/v1/collections/{col}/search",
-		Summary:     "Single-collection hybrid, lexical, semantic, similar_to, or associative-graph search",
+		Summary:     "Search collection",
+		Description: "Single-collection hybrid, lexical, semantic, similar_to, or associative-graph search with facets, group_by, and pluggable Judge.",
+		Tags:        []string{"Search"},
 	}, func(ctx context.Context, in *struct {
 		Col  string        `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body SearchRequest `json:"body"`
@@ -732,7 +762,9 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		OperationID: "getStats",
 		Method:      http.MethodGet,
 		Path:        "/v1/stats",
-		Summary:     "Inspect collection count and async embed queue status",
+		Summary:     "Get stats",
+		Description: "Inspect collection counts and async embedding queue status.",
+		Tags:        []string{"Admin"},
 	}, func(ctx context.Context, _ *struct{}) (*struct{ Body StatsResult }, error) {
 		var st StatsResult
 		_ = s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM collections`).Scan(&st.Collections)

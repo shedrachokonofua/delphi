@@ -7,11 +7,11 @@ import (
 	"net/http"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"gitlab.home.shdr.ch/so/delphi/internal/auth"
-	"gitlab.home.shdr.ch/so/delphi/internal/contextasm"
-	"gitlab.home.shdr.ch/so/delphi/internal/db"
-	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
-	"gitlab.home.shdr.ch/so/delphi/internal/search"
+	"github.com/shedrachokonofua/delphi/internal/auth"
+	"github.com/shedrachokonofua/delphi/internal/contextasm"
+	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/ingest"
+	"github.com/shedrachokonofua/delphi/internal/search"
 )
 
 // NewHandler creates the read-only Streamable HTTP MCP handler registered at /mcp.
@@ -60,7 +60,7 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 
 	type searchInput struct {
 		Collection  string   `json:"collection,omitempty" jsonschema:"Single target collection name (e.g. orion.notes)."`
-		Collections []string `json:"collections,omitempty" jsonschema:"Multiple collections for federated search (e.g. [orion.notes, pharos.library])."`
+		Collections []string `json:"collections,omitempty" jsonschema:"Multiple collections for federated search (e.g. [notes, docs])."`
 		Query       string   `json:"query" jsonschema:"Search query text."`
 		Profile     string   `json:"profile,omitempty" jsonschema:"Named query profile (defaults to default)."`
 		Filter      string   `json:"filter,omitempty" jsonschema:"Optional filter expression string."`

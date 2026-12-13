@@ -76,7 +76,7 @@ func makeMnemoDocs(n int) []string {
 func main() {
 	baseURL := os.Getenv("LITELLM_BASE_URL")
 	if baseURL == "" {
-		baseURL = "https://litellm.home.shdr.ch"
+		baseURL = "http://localhost:4000"
 	}
 	apiKey := os.Getenv("LITELLM_API_KEY")
 	if apiKey == "" {

@@ -7,7 +7,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
-	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/db"
 )
 
 var ErrNotFound = errors.New("record not found")

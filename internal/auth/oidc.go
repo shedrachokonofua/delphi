@@ -11,8 +11,8 @@ import (
 	"strings"
 
 	"github.com/coreos/go-oidc/v3/oidc"
-	"gitlab.home.shdr.ch/so/delphi/internal/config"
-	"gitlab.home.shdr.ch/so/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/config"
+	"github.com/shedrachokonofua/delphi/internal/db"
 )
 
 var (

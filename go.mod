@@ -1,4 +1,4 @@
-module gitlab.home.shdr.ch/so/delphi
+module github.com/shedrachokonofua/delphi
 
 go 1.26.10
 

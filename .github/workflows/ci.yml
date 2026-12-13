@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  unit-and-openapi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet & unit tests
+        run: |
+          go vet ./...
+          go test -race $(go list ./... | grep -v /internal/e2e)
+      - name: Verify OpenAPI 3.0.3 spec is up to date
+        run: |
+          go run ./cmd/delphi --dump-openapi-30 /tmp/openapi-3.0.json
+          diff -u api/openapi-3.0.json /tmp/openapi-3.0.json
+
+  integration-pg18:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build PG 18 + pgvector + pg_textsearch 1.6.1 test image
+        run: docker build -f ops/postgres/Dockerfile.test -t delphi-test-pg18:ci ops/postgres
+      - name: Run 17-stage live PG 18 integration test suite
+        run: |
+          CID=$(docker run -d --rm -p 127.0.0.1:15439:5432 \
+            -e POSTGRES_USER=delphi -e POSTGRES_PASSWORD=delphi -e POSTGRES_DB=delphi \
+            delphi-test-pg18:ci)
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 30); do
+            if docker exec "$CID" pg_isready -U delphi -d delphi >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          DELPHI_TEST_DSN="postgres://delphi:delphi@127.0.0.1:15439/delphi?sslmode=disable" \
+            go test -v -race ./internal/e2e

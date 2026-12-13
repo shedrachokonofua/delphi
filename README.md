@@ -1,40 +1,290 @@
-# delphi
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/logo-light.svg">
+    <img alt="Delphi" src="docs/logo-light.svg" width="360">
+  </picture>
+</p>
 
-**Unified Search, Agent RAG, Associative Graph, and Personal Recommendations — in one Go binary and one 2 GiB PostgreSQL 18 cluster.**
+<h3 align="center">
+  Self-hosted hybrid search, agent retrieval, and recommendations — in one Go binary and PostgreSQL 18.
+</h3>
 
-`delphi` is a self-hosted search and retrieval platform designed for applications that want **Algolia-grade instant search** (facets, snippets, sort, cursor pagination, direct browser OIDC access) **and** **2026/2027-class RAG** (hybrid BM25 + dense semantic retrieval, pluggable Decision-Model judging, associative graph traversal, and personal recommendations) — without paying a 12 GiB JVM tax or rewriting RAG pipelines across five languages.
+<p align="center">
+  BM25 + split binary vectors · Associative graphs · Decision models · Recommendations · MCP
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <a href="https://go.dev"><img alt="Go 1.26+" src="https://img.shields.io/badge/go-1.26%2B-00ADD8"></a>
+  <a href="api/openapi-3.0.json"><img alt="OpenAPI 3.0.3 & 3.1" src="https://img.shields.io/badge/openapi-3.0.3%20%26%203.1-6BA539"></a>
+</p>
+
+<p align="center">
+  <strong>322.6 MiB</strong> PG steady state (259k passages) &nbsp;·&nbsp;
+  <strong>37.8 ms</strong> vector p95 &nbsp;·&nbsp;
+  <strong>99.6%</strong> Recall@10 (25k real vectors)
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#why-delphi">Why Delphi</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#api">API</a> ·
+  <a href="#clients">Clients</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#development--testing">Testing</a>
+</p>
 
 ---
 
-## Why `delphi`?
+**Self-hosted hybrid search and agent retrieval in one Go binary, backed by PostgreSQL 18. Search immediately with BM25 while embeddings build asynchronously.**
 
-| Problem in typical stacks | How `delphi` solves it |
-|---|---|
-| Re-implementing chunking, embeddings, BM25, and reranking in every app | **One OpenAPI 3.0.3 / 3.1 contract** with auto-generated typed clients for **Go, TypeScript, Python, Rust, and Elixir** — plus read-only **MCP**. |
-| OpenSearch / Elasticsearch eating 10–12 GiB of JVM heap | **~323 MiB steady Postgres RAM** (`1.125 GiB req / 2.25 GiB lim` total envelope across Go + CNPG PG 18) with Barman S3 PITR. |
-| HNSW graph indexes starving under filters and eating hundreds of MBs of RAM | **Physically split `passage_bits` (1-bit fingerprints, ~68 MB) + `passage_vectors` (FP16 rescore)** — **zero HNSW indexes in v1**, faster than HNSW on both unfiltered and filtered queries, with **99.6% exact Recall@10**. |
-| Keyword search blocking on slow GPU embedding queues | **Single ACID write transaction:** `records` + `passage_sets` + `passages` + `jobs` commit together. BM25 keyword search is **live immediately on commit**; embeddings run asynchronously under strict P0/P1/P2 GPU backpressure. |
-| Silent degradation and opaque relevance floats | Every response carries explicit **`execution` metadata** (`outcome`, `vector_path`, `calibration_state`, `degraded_reason`, `freshness`, per-stage timings) plus optional per-hit **`explain`**. |
-| Uncalibrated cross-encoder cutoffs & agent hallucinations | Pluggable **`Judge` stage** supporting local `qwen3-reranker-4b` (default, zero egress, query-embedded `Instruct:` steering) and opt-in Decision Models (**`gemini-decision-1`**, **`typesafe_jev`**) gated behind admin-only `egress_allowed`. |
-| Static API keys leaking in frontend instant-search UIs | **Multi-issuer OIDC JWT** (`go-oidc/v3`) with declarative `collection_grants` (`subject`/`role` × `read`/`write`/`admin`) + CORS for direct browser search. |
+Delphi combines `pg_textsearch` BM25, physically split binary-quantized `pgvector` retrieval, associative graph traversal, pluggable local reranking or Decision-Model judging, personalized recommendations, and Streamable HTTP MCP behind one typed HTTP API.
 
 ---
 
-## Measured M0 Benchmarks (Real Hardware & Data)
+## Quickstart
 
-Before writing v1 application code, every architectural bet was benchmarked on a **hard-capped `2 GiB RAM / 2 vCPU` PostgreSQL 18** instance (`pg_textsearch 1.6.1`, `pgvector 1.0.0`, `shared_buffers=256MB`, `max_parallel_workers_per_gather=0`, 10 populated partitions / 20 BM25 indexes, **259,000 passages**) and against **25,000 real deduplicated `qwen3-embedding:0.6b` vectors** ([full M0 report](docs/m0-benchmark-report.md)):
+Start Delphi and PostgreSQL 18 (`pgvector` + `pg_textsearch 1.6.1`) with the **development-only** Docker Compose stack (`DELPHI_INSECURE_DEV_AUTH=true` — never enable dev auth in production). Lexical BM25 search works immediately with zero external model dependencies.
 
-| Workload | Co-Located Control | **Delphi Split Exact (Zero HNSW)** | Split + Binary HNSW |
+```bash
+git clone https://github.com/shedrachokonofua/delphi.git
+cd delphi
+docker compose up -d --build
+
+export DELPHI_URL="http://localhost:8080"
+export DELPHI_TOKEN="dev:https://auth.example.com|admin|admin"
+
+until curl -fsS "$DELPHI_URL/readyz" >/dev/null; do sleep 1; done
+```
+
+### 1. Create a collection
+
+```bash
+curl --fail-with-body -sS -X PUT "$DELPHI_URL/v1/collections/notes" \
+  -H "Authorization: Bearer $DELPHI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "description": "Engineering notes and runbooks",
+    "field_schema": {
+      "category": {"type": "keyword", "facetable": true},
+      "archived": {"type": "bool"}
+    }
+  }'
+```
+
+### 2. Index a document
+
+Record fields are typed strings (`map[string]string`), and `skip_embedding: true` keeps this quickstart model-free:
+
+```bash
+curl --fail-with-body -sS -X POST "$DELPHI_URL/v1/collections/notes/records/upsert" \
+  -H "Authorization: Bearer $DELPHI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "external_id": "notes/postgres-split-bits.md",
+    "source_epoch": "epoch-1",
+    "version": "1",
+    "content_hash": "sha256:demo-v1",
+    "meta_hash": "sha256:meta-v1",
+    "title": "Splitting Binary Vectors in PostgreSQL 18",
+    "text": "Moving 1024-d binary quantized fingerprints into a dedicated 68 MB heap beats binary HNSW by 11.6x at 5% filter selectivity.",
+    "fields": {"category": "databases", "archived": "false"},
+    "skip_embedding": true
+  }'
+```
+
+### 3. Search it immediately
+
+```bash
+curl --fail-with-body -sS -X POST "$DELPHI_URL/v1/collections/notes/search" \
+  -H "Authorization: Bearer $DELPHI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "binary vectors postgres selectivity",
+    "mode": "lexical",
+    "facets": [{"field": "category"}],
+    "explain": true
+  }'
+```
+
+Open **`http://localhost:8080/`** for the embedded Search / Recommend / Eval Playground, or **`http://localhost:8080/docs`** for the interactive OpenAPI reference.
+
+> **Enable semantic search, reranking, and Decision Models:** set `DELPHI_LITELLM_BASE_URL` and `DELPHI_LITELLM_API_KEY` to any OpenAI/LiteLLM-compatible gateway serving a **1024-dimensional** embedding model (e.g. `qwen3-embedding:0.6b`), an optional reranker (`qwen3-reranker-4b`), and optional Decision Models (`POST /v1/decisions`).
+
+---
+
+## Why Delphi?
+
+Most teams end up gluing together a separate search cluster, a vector database, a hand-rolled RAG chunker, a recommendation script, and an MCP wrapper — each with its own sync bugs and memory budget. Delphi unifies them around six principles:
+
+- **Instant lexical writes, async semantic indexing.** Every upsert commits the record, its passages, its associative links, and its `pg_textsearch` BM25 tokens in **one PostgreSQL ACID transaction**. Embeddings run asynchronously on a CAS-leased priority queue (`P0` query, `P1` live ingest, `P2` backfill/eval) so slow model servers never block writes. Metadata-only updates reuse existing embeddings with zero re-embed work.
+- **Physically split binary quantization (zero HNSW in v1).** Instead of maintaining HNSW graphs that starve under metadata filters, Delphi splits 1024-d binary fingerprints (`bit(1024)`) into a narrow `passage_bits` table (`68 MB` heap / `189 MB` including indexes at 259k rows) and rescores the top 480 candidates from a separate FP16 `passage_vectors` table.
+- **Observable retrieval via `execution`.** Every search response reports which vector path ran, whether fallback/degradation occurred, freshness (`indexed_write_seq`), calibration state, and judge counts. No silent degradation.
+- **Associative graph retrieval.** Records declare typed directed edges (`links: [{target_collection, target_external_id, relation}]`). Queries can opt into 2-hop Personalized PageRank (`graph: {hops: 2, ppr_alpha: 0.15}`) fused with BM25 and dense vectors.
+- **Pluggable Judge stage (local reranker + Decision Models).** Rerank locally with zero egress (`local_rerank` using query-embedded `Instruct:` steering), or opt specific collections into calibrated single-pass Decision Models via LiteLLM's native `POST /v1/decisions` (`gemini/gemini-decision-1`, TypeSafe Jev, or any `/v1/decisions` model) strictly gated behind admin-only `egress_allowed = true`.
+- **Multi-issuer OIDC + Streamable HTTP MCP.** Verifies JWTs across multiple OIDC issuers with per-collection `read`/`write`/`admin` grants, CORS for direct browser instant-search without static API keys, and a read-only `/mcp` endpoint (`list_collections`, `search`, `get_record`, `get_context`) that accepts standard OIDC Bearer tokens (including externally exchanged RFC 8693 tokens).
+
+---
+
+## Benchmarks
+
+### Storage & memory measurements
+
+| Measurement | Result | Scope & caveats |
+|---|---:|---|
+| Benchmark PostgreSQL steady state | **322.6 MiB** | 259,000 synthetic passages + 10 populated BM25 partitions inside a 2 GiB cgroup cap |
+| Split binary table (`passage_bits`) | **68 MB heap** *(189 MB w/ indexes)* | `56 kB` TOAST; fits comfortably inside `shared_buffers = 256MB` |
+| Separate FP16 vector heap (`passage_vectors`) | **675 MB** | Touched only for top-480 exact cosine rescoring |
+| Binary HNSW index storage avoided | **107 MB** | Eliminated along with HNSW build time and filter starvation |
+| Idle Kubernetes pod baseline | **8 MiB Go + 98 MiB PG 18** | Observed via `kubectl top` on an empty cluster before corpus load; external inference excluded |
+
+### PostgreSQL 18 vector showdown (259,000 synthetic passages · 2 vCPU · 2 GiB RAM)
+
+```text
+  Query embedding ──▶ Binary quantization ──▶ passage_bits (68 MB heap, Hamming + SQL filters)
+                                                        │ top 480 candidates
+                                                        ▼
+                                              passage_vectors (FP16 exact cosine rescore) ──▶ Ranked hits
+```
+
+Measured with `cmd/m0-bench` (12 queries per selectivity bucket) on a hard-capped 2 vCPU / 2 GiB PostgreSQL 18 container across 10 partitioned collections ([full benchmark report](docs/m0-benchmark-report.md)):
+
+| Vector stage latency (p95) | Co-located table | Split + Binary HNSW | **Delphi Split Exact (zero HNSW)** |
 |---|---:|---:|---:|
-| Vector heap / TOAST (259k rows) | 674 MB / 55 MB TOAST | **68 MB / 56 kB TOAST** | +107 MB index (7m 45s build) |
-| 100% unfiltered vector leg (p95) | 562.6ms | **37.8ms** (38.7ms post-restart) | 54.5ms |
-| 5% filtered vector leg (p95) | 496.3ms | **21.8ms** (**11× faster**) | 252.5ms |
-| 1% / 0.1% filtered vector leg (p95) | 703ms / 849ms | **13.7ms / 3.3ms** | 18.7ms / 3.2ms |
-| 4 concurrent queries (2 vCPU) | — | **p50 77.0ms / p95 94.5ms** | p50 32.0ms / p95 101.5ms |
-| Real `qwen3-embedding:0.6b` Recall (`depth=480`) | — | **99.60% R@10 / 96.10% R@120** | — |
-| `pg_textsearch 1.6.1` BM25 (10 partitions) | — | **p50 2.7ms / p95 3.5ms** | — |
-| PG 18 container memory (steady) | — | **322.6 MiB / 2 GiB (15.8%)** | 551.9 MiB build peak |
-| 5-language OpenAPI 3.0.3 codegen + roundtrip | — | **5/5 PASS** (Go, TS, Py, Rust, Elixir) | — |
+| Unfiltered (100% eligible) | 562.6 ms | 54.5 ms | **37.8 ms** *(38.7 ms cold restart)* |
+| 5% filter selectivity | 496.3 ms | 252.5 ms | **21.8 ms** *(11.6× faster than HNSW)* |
+| 1% filter selectivity | 703.1 ms | 18.7 ms | **13.7 ms** |
+| 0.1% filter selectivity | 849.2 ms | **3.2 ms** | 3.3 ms |
+| 0.01% filter selectivity | — | **3.0 ms** | 28.9 ms |
+| 4 concurrent queries (p50 / p95) | — | **32.0 ms** / 101.5 ms | 77.0 ms / **94.5 ms** |
+
+Additional measured results:
+- **Real-vector recall (separate dataset):** **99.60% Recall@10** and **96.10% Recall@120** at `depth=480` (**100.00% / 98.68%** at `depth=960`), measured on 25,000 deduplicated real 1024-d `qwen3-embedding:0.6b` vectors.
+- **BM25 (`pg_textsearch 1.6.1`):** **2.7 ms p50 / 3.5 ms p95** across 10 populated partitions (`pg_textsearch.memory_limit=64MB`, `plan_cache_mode=force_custom_plan`).
+- **Facets & partition lifecycle:** **36 ms** faceted count aggregation; **112 ms** blue/green partition drop (`DETACH CONCURRENTLY + DROP TABLE`).
+
+> *Methodology note:* Vector latencies measure the PostgreSQL retrieval stage only; embedding inference, cross-encoder/decision judging, and network hops add their own latency depending on model hardware.
+
+---
+
+## API
+
+### Search with observable `execution`
+
+```bash
+curl --fail-with-body -sS -X POST "$DELPHI_URL/v1/collections/notes/search" \
+  -H "Authorization: Bearer $OIDC_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "binary quantization recall",
+    "mode": "hybrid",
+    "target": "passages",
+    "limit": 10,
+    "where": {"field": "archived", "op": "eq", "bool_value": false},
+    "facets": [{"field": "category"}],
+    "explain": true
+  }'
+```
+
+*Abbreviated response excerpt (unjudged hybrid search; full schema in [`api/openapi-3.0.json`](api/openapi-3.0.json)):*
+
+```json
+{
+  "hits": [
+    {
+      "record_external_id": "notes/postgres-split-bits.md",
+      "title": "Splitting Binary Vectors in PostgreSQL 18",
+      "snippet": "Moving 1024-d binary quantized fingerprints...",
+      "score": 0.894
+    }
+  ],
+  "execution": {
+    "outcome": "unjudged",
+    "mode": "hybrid",
+    "vector_path": "split_bits_exact",
+    "degraded": false,
+    "calibration_state": "none",
+    "judged_count": 0,
+    "freshness": {
+      "indexed_write_seq": "1"
+    }
+  }
+}
+```
+
+<details>
+<summary><strong>Advanced search: typed filter AST, 2-hop associative graph, grouping, and profile-pinned Judge</strong></summary>
+
+Configure `judge_provider` (`"local_rerank"`, `"decision"`, `"gemini_decision"`, or `"typesafe_jev"`) on a collection profile (`PUT /v1/collections/{col}`), then invoke that profile with per-query judge parameters:
+
+```json
+{
+  "query": "snapshot isolation anomalies",
+  "profile": "default",
+  "mode": "hybrid",
+  "target": "passages",
+  "limit": 10,
+  "where": {
+    "and": [
+      {"field": "archived", "op": "eq", "bool_value": false},
+      {"field": "category", "op": "in", "strings": ["databases", "architecture"]}
+    ]
+  },
+  "facets": [{"field": "category"}],
+  "group_by": {"field": "record_external_id", "max_per_group": 2},
+  "graph": {"hops": 2, "ppr_alpha": 0.15},
+  "judge": {
+    "mode": "answerability",
+    "criteria": "Prefer passages citing concrete isolation levels or benchmarks",
+    "max_candidates": 40,
+    "deadline_ms": 4000
+  }
+}
+```
+
+</details>
+
+### Decision Models via LiteLLM (`POST /v1/decisions`)
+
+Delphi integrates with any LiteLLM-hosted Decision Model (`gemini/gemini-decision-1`, `typesafe/jev-latest`, OpenAI `luna`, etc.) through one unified provider-agnostic client ([`internal/judge/litellm_decision.go`](internal/judge/litellm_decision.go)):
+
+- **Calibrated retrieval judging:** evaluates up to 128 candidate passages in a single forward pass with **zero generated output tokens**, returning calibrated `predicate` probabilities (`0..1`) or rubric `score` ratings.
+- **Declarative async `derived.*` auto-taggers:** `PUT /v1/collections/{col}/taggers` classifies newly indexed records in the background (`choice` or `predicate` questions), writing strictly into `records.derived` with rubric/model provenance without ever mutating source fields.
+- **Strict egress boundary:** collections default to `egress_allowed = false`. External judges on non-egress collections — and federated searches requesting an external `global_judge` when any contributing collection has `egress_allowed = false` — are rejected with `422`.
+
+### Agent RAG, Recommendations, Evals, and Generations
+
+| Surface | Endpoint | What it does |
+|---|---|---|
+| **Federated Search** | `POST /v1/search/federated` | Cross-collection weighted RRF with per-collection reserves, `max_per_collection` diversity, and `egress_allowed` intersection on external `global_judge`. |
+| **Tree-Aware Context** | `POST /v1/collections/{col}/context` | Expands hit chunks with neighboring chunks and parent records (`parent_external_id`, cycle-safe up to depth 4), fitted to `max_tokens`. |
+| **Recommendations** | `POST /v1/collections/{col}/recommend` | Stateless seeds (`positive_external_ids`/`negative_external_ids`) or durable `feedback_events` Rocchio profiles + MMR diversity + novelty + optional `taste_rubric` Judge. |
+| **Feedback & Evals** | `POST /v1/feedback`, `POST /v1/collections/{col}/eval` | Deduplicated interaction signals and server-side golden-set evaluation (`Recall@10`, `Recall@120`, `nDCG@10`, `MRR`, `zero_hit_rate`, `p50`/`p95`). |
+| **Blue/Green Generations** | `POST /v1/collections/{col}/generations` | Dual-writes new embedding models into separate partitions, backfills at `P2`, atomically flips `/promote` (retaining the prior generation for rollback until `DELETE`), and retires old partitions via `DETACH CONCURRENTLY`. |
+| **Sync Reconcile** | `POST /v1/collections/{col}/reconcile/sessions` | Write-sequence fenced, `COLLATE C` paged range-diff with `expected_count` and mass-delete guard. |
+| **Streamable HTTP MCP** | `POST /mcp` | Read-only `list_collections`, `search`, `get_record`, and `get_context` for MCP-compatible AI agents. |
+
+---
+
+## Clients
+
+### One API. Five languages. Zero hand-maintained SDKs.
+
+Delphi commits both its [OpenAPI 3.0.3 client-generation spec](api/openapi-3.0.json) (normalized: zero `oneOf`/`prefixItems`, decimal-string 64-bit fences for JavaScript safety, explicit error schemas) and its [OpenAPI 3.1 native spec](api/openapi-3.1.json), also served live at `/openapi-3.0.json`, `/openapi.json`, `/openapi.yaml`, and `/docs`.
+
+| Language | Generator | Contract gate verification (`task m0:codegen`) |
+|---|---|---|
+| **Go** | `oapi-codegen` | Codegen + compile + live HTTP roundtrip |
+| **TypeScript** | `openapi-typescript` + `openapi-fetch` | Codegen + strict `tsc --noEmit` + live HTTP roundtrip |
+| **Python** | `openapi-python-client` | Codegen + wheel build + live HTTP roundtrip |
+| **Rust** | `progenitor` | Codegen + `cargo` compile + live HTTP roundtrip |
+| **Elixir** | `oapi_generator` | Codegen + strict compile + struct/module checks |
+
+```bash
+nix develop --command task m0:codegen
+```
 
 ---
 
@@ -42,156 +292,76 @@ Before writing v1 application code, every architectural bet was benchmarked on a
 
 ```mermaid
 flowchart LR
-  subgraph callers["Callers"]
-    apps["Backend SDKs<br/>(Go · TS · Python · Rust · Elixir)"]
-    web["Browser Instant Search<br/>(OIDC JWT + CORS, Algolia-style)"]
-    mcp["AI Agents<br/>(Read-Only /mcp via Meridian)"]
+  Clients["Apps · Browsers (OIDC+CORS) · MCP Agents"] --> Server
+
+  subgraph Server["Delphi — Single Go Binary"]
+    API["Huma HTTP/OpenAPI + Embedded UI (/)"]
+    MCP["Streamable HTTP /mcp"]
+    Auth["Multi-Issuer OIDC + Collection Grants"]
+    Search["Hybrid BM25 + Split-Bits + 2-Hop PPR + Recommend"]
+    Judge["Pluggable Judge (local_rerank | LiteLLM /v1/decisions)"]
+    Worker["CAS-Leased Worker (P0/P1/P2 Embed · Taggers · Eval)"]
   end
 
-  subgraph delphi["delphi (Go, Huma v2, 128Mi/256Mi)"]
-    auth["Multi-Issuer OIDC + Collection Grants"]
-    api["OpenAPI 3.0.3 / 3.1 HTTP + /mcp"]
-    engine["Hybrid Engine<br/>BM25 · Split Bits · FP16 · RRF · PPR Graph"]
-    judge["Pluggable Judge Stage<br/>(local_rerank | gemini_decision | typesafe_jev)"]
-    worker["CAS-Leased Async Worker (P0/P1/P2)"]
-  end
-
-  subgraph pg["CNPG PostgreSQL 18 (1Gi/2Gi, ceph-rbd, Barman S3 PITR)"]
-    parts["LIST Partitions (records · passage_sets · passages)<br/>Split passage_bits (68MB) + passage_vectors (675MB)<br/>record_links (Associative Graph)"]
-  end
-
-  subgraph models["Models & Events"]
-    local["Local GPU (LiteLLM / llama-swap)<br/>qwen3-embedding:0.6b · qwen3-reranker-4b<br/>qwen3.8-flash-next (vision) · qwen3-asr-0.6b"]
-    cloud["Opt-in Decision Models<br/>gemini-decision-1 · typesafe_jev<br/>(admin egress_allowed=true only)"]
-    nats["NATS JetStream<br/>delphi.record.indexed"]
-  end
-
-  apps & web & mcp --> auth --> api
-  api --> engine --> pg
-  api --> judge
-  judge -->|"default (zero egress)"| local
-  judge -->|"opt-in"| cloud
-  worker --> pg
-  worker --> local
-  worker -.->|"M1.5"| nats
+  Server --> PG["PostgreSQL 18\npg_textsearch BM25 · passage_bits (68 MB heap) · passage_vectors (FP16)\nLIST Partitions · Blue/Green Generations"]
+  Server -. "optional mTLS" .-> NATS["NATS\ndelphi.record.indexed.<collection>"]
+  Server -. "single API key" .-> GW["LiteLLM / OpenAI Gateway\n1024-d Embeddings · Reranker · /v1/decisions"]
 ```
+
+- **Database isolation & zero-downtime swaps:** Collections and embedding generations use PostgreSQL `LIST` partitioning with leaf-level foreign keys so dropping a collection or retiring an old embedding generation is a fast `DETACH PARTITION CONCURRENTLY` + `DROP TABLE`.
+- **Event-driven workflows stay decoupled:** When `DELPHI_NATS_URL` is set, Delphi publishes `delphi.record.indexed.<collection>` messages to NATS (with optional mTLS) so downstream apps can build alerting, notifications, or percolator pipelines in the application layer.
 
 ---
 
-## Core API Walkthrough
+## Deployment
 
-Every route authenticates via `Authorization: Bearer <OIDC-JWT>` and returns RFC 9457 `application/problem+json` errors.
+- **Docker Compose (local dev):** [`docker-compose.yml`](docker-compose.yml) builds both Delphi and PostgreSQL 18 (`pgvector` + `pg_textsearch 1.6.1`).
+- **Kubernetes + CloudNativePG:** [`chart/`](chart/) ships a hardened non-root (`UID 65532`, read-only rootfs, dropped capabilities) Helm chart, and [`ops/postgres/Dockerfile`](ops/postgres/Dockerfile) builds a checksum-pinned CloudNativePG PostgreSQL 18 image with `pgvector` and `pg_textsearch 1.6.1`.
 
-### 1. Index a Record (Keyword-Live Immediately, Async Embeddings)
-Supports both path-keyed (`/records/{id}`) and body-keyed (`/records/upsert`, ideal for file paths like `notes/health/dentist.md`):
+<details>
+<summary><strong>Environment variables (binary defaults vs Docker Compose overrides)</strong></summary>
+
+| Variable | Binary default | Purpose |
+|---|---|---|
+| `DELPHI_LISTEN_ADDR` | `:8080` | HTTP listen address |
+| `DELPHI_DATABASE_URL` | `postgres://delphi:delphi@127.0.0.1:5432/delphi?sslmode=disable` | PostgreSQL 18 DSN |
+| `DELPHI_LITELLM_BASE_URL` | `http://localhost:4000` | OpenAI/LiteLLM-compatible gateway URL (`docker-compose.yml` defaults to `http://host.docker.internal:4000`) |
+| `DELPHI_LITELLM_API_KEY` | *(empty)* | Scoped gateway key for embeddings, reranking, and `/v1/decisions` |
+| `DELPHI_EMBED_MODEL` | `qwen3-embedding:0.6b` | 1024-d embedding model name on gateway |
+| `DELPHI_RERANK_MODEL` | `qwen3-reranker-4b` | Local reranker model name on gateway |
+| `DELPHI_DECISION_MODEL` | `gemini/gemini-decision-1` | Default Decision Model name for `POST /v1/decisions` |
+| `DELPHI_OIDC_ISSUERS` | *(empty)* | Comma-separated `issuer\|audience` pairs for JWT verification |
+| `DELPHI_ADMIN_PRINCIPALS` | *(empty)* | Comma-separated `issuer\|sub` or `role:<name>` admin principals |
+| `DELPHI_CORS_ORIGINS` | *(empty)* | Comma-separated browser origins allowed for direct OIDC search |
+| `DELPHI_NATS_URL` | *(empty)* | Optional NATS URL (`tls://...`) + `DELPHI_NATS_TLS_{CERT,KEY,CA}` |
+| `DELPHI_INSECURE_DEV_AUTH` | `false` | Local dev only (`true` in `docker-compose.yml`); accepts `dev:<iss>\|<sub>\|<roles>` tokens |
+
+</details>
+
+---
+
+## Development & Testing
+
+All build, lint, benchmark, and codegen tools are pinned in [`flake.nix`](flake.nix) and exposed via [`Taskfile.yml`](Taskfile.yml):
 
 ```bash
-curl -X POST https://delphi.home.shdr.ch/v1/collections/orion.notes/records/upsert \
-  -H "Authorization: Bearer $OIDC_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "external_id": "notes/arch/search-postmortem.md",
-    "source_epoch": "epoch-1",
-    "version": "42",
-    "content_hash": "sha256:9f86d08...",
-    "meta_hash": "sha256:4b22777...",
-    "title": "Why we moved off Meilisearch",
-    "text": "LMDB mmap saturated Ceph OSD IOPS at 180ms p99...",
-    "fields": { "source_kind": "note", "is_bulk": "false" },
-    "tags": ["architecture", "postgres"],
-    "links": [
-      { "target_collection": "mnemo.messages", "target_external_id": "msg_991", "relation": "cites" }
-    ]
-  }'
-```
+# Run unit tests with race detector
+nix develop --command task test
 
-- **Version fencing:** `version < stored` → `ignored_stale`; `version == stored` with matching hashes → `unchanged`; `version == stored` with differing `content_hash` → `409 Conflict`.
-- **Zero wasted re-embeds:** Changing only `meta_hash` (e.g. toggling a tag or flag) updates `records` and `passage_bits` filter slots **without re-embedding**. Partial text edits reuse embeddings for unchanged chunks via `chunk_input_hash`.
+# Run the full 17-stage live PostgreSQL 18 integration test suite (Docker)
+nix develop --command task test:e2e
 
-### 2. Search (Zero-Boilerplate Default or Full Surgical Control)
-Minimal call — inherits the collection's named profile defaults:
-```json
-POST /v1/collections/orion.notes/search
-{ "query": "why did we remove meilisearch" }
-```
-
-Full power call — hybrid + typed `where` AST + disjunctive `refinements` facets + `sort` + `group_by` + 2-hop associative graph + steerable `judge` + `explain`:
-```json
-POST /v1/collections/mnemo.messages/search
-{
-  "profile": "rag",
-  "query": "why did we remove meilisearch",
-  "where": {
-    "and": [
-      { "field": "is_bulk", "op": "eq", "bool_value": false },
-      { "field": "source_kind", "op": "in", "strings": ["email", "matrix"] }
-    ]
-  },
-  "refinements": { "source_kind": ["email"] },
-  "facets": [{ "field": "source_kind", "limit": 10, "disjunctive": true }],
-  "group_by": { "field": "conversation_id", "max_per_group": 1 },
-  "graph": { "hops": 2, "ppr_alpha": 0.15, "boost": 0.25 },
-  "judge": {
-    "mode": "answerability",
-    "criteria": "Prefer engineering postmortems and measured benchmarks over passing mentions.",
-    "max_candidates": 40,
-    "max_tokens": 16000,
-    "deadline_ms": 4000
-  },
-  "explain": true
-}
-```
-
-### 3. Safe Sorted-Range Reconciliation (Zero Crash-Orphan Risk)
-1. `POST /v1/collections/{col}/reconcile/sessions` — captures server `start_write_seq` fence.
-2. `POST .../sessions/{id}/pages` — stream pages sorted by `external_id COLLATE "C"` (server diffs contiguous key ranges incrementally; idempotent via `page_digest`).
-3. `POST .../sessions/{id}/commit` — validates `expected_count`, enforces `max_delete_pct` mass-delete guard, and tombstones **only** rows with `write_seq <= start_write_seq` (concurrent writes are never deleted).
-
-### 4. Read-Only MCP (`/mcp`, Streamable HTTP)
-Exposes `list_collections`, `search` (single-collection or federated, default `view: "compact"`), `get_record`, and `get_context` over Streamable HTTP with per-caller OIDC / RFC 8693 token exchange.
-
----
-
-## Auto-Generated Clients & Package Registry (Zero Hand-Maintained SDKs)
-
-`delphi` serves both `/openapi.json` (3.1) and `/openapi-3.0.json` (3.0.3-safe subset with zero `oneOf`/`prefixItems` and decimal-string 64-bit fences), and publishes versioned client artifacts to the GitLab Package Registry on every `vX.Y.Z` tag:
-
-- **OpenAPI Spec:** GitLab Generic Package Registry (`delphi-openapi/<ver>/openapi-3.0.json`)
-- **TypeScript (Node & Browser):** `@so/delphi-client` on GitLab npm Registry (`openapi-typescript` + `openapi-fetch`)
-- **Python:** `delphi-client` on GitLab PyPI Registry (`openapi-python-client`)
-- **Go:** Native Go module + `oapi-codegen`
-- **Rust (`progenitor`) & Elixir (`oapi_generator`):** Generate directly from the versioned OpenAPI 3.0.3 spec
-
-Run `nix develop --command task m0:codegen` to regenerate, strictly compile/typecheck, and live-roundtrip all five clients in one command.
-
----
-
-## Platform Status
-
-All core capabilities are implemented and verified end-to-end against live PG 18 (`go test -race ./internal/e2e` — 15 stages, `1.4s`) and the 5-language OpenAPI contract gate:
-
-- **M0 Benchmarks & Contract (Done):** 5-language OpenAPI 3.0.3 codegen gate (`Go`, `TypeScript`, `Python`, `Rust`, `Elixir`), live LiteLLM/`llama-swap` reranker + steering probes, 259k-row PG 18 3-way showdown (`37.8ms` split exact, `99.6%` real `qwen3-embedding:0.6b` Recall@10, `3.5ms` BM25, `322 MiB` RAM).
-- **Core Search, Ingest & Authz (Done):** Multi-issuer OIDC + `collection_grants` + CORS, LIST partition & leaf-FK controller, versioned ingest/batch/reconcile + metadata-only zero-embed reuse + chunker + CAS-leased P0/P1/P2 worker, hybrid search + filter compiler + facets + `group_by` + 2-hop PPR graph + `local_rerank` `Judge`, read-only `/mcp`, Helm chart.
-- **Decision Models, Eval, Context, Events & UI (Done):** Single-gateway LiteLLM passthrough for opt-in Decision-Model `Judge` & `Classifier` plugins (`gemini-decision-1` + `typesafe_jev`, strictly gated by admin `egress_allowed`), `delphi.record.indexed.<collection>` `aether-nats` JetStream events (`step-ca` mTLS), durable `/feedback` + async `/eval`, tree-aware `/context`, and embedded Search Playground / Recommend / Eval UI at `/`.
-- **Generations, Federated Search, Auto-Taggers & Recommend (Done):** Blue/green `/generations` lifecycle (`create` + P2 backfill + atomic `/promote` + instant `DETACH PARTITION CONCURRENTLY`), `/v1/search/federated` with `egress_allowed` intersection, `derived.*` auto-taggers, and unified `/recommend` (Rocchio + MMR + novelty + optional taste rubric).
-- **Next:** Aether OpenTofu provisioning (`tofu/identity` + `tofu/k8s-apps/delphi.tf` + LiteLLM passthrough & virtual key) and workload migrations (`x-bridge` → `orion` Notes → `pharos` → `mnemo`).
-
----
-
-## Local Development
-
-All tooling is provided by `flake.nix` (Nix + `go-task`):
-
-```bash
-# Dump OpenAPI 3.0.3 and 3.1 specs
-nix develop --command task m0:openapi
-
-# Run the 5-language codegen + compile + live roundtrip gate
+# Regenerate OpenAPI 3.0.3 & 3.1 specs and run the 5-language codegen gate
 nix develop --command task m0:codegen
 
-# Build the local PG 18 + pgvector 1.0.0 + pg_textsearch 1.6.1 test image
-nix develop --command task m0:pg-build
-
-# Run the 259k-row PG 18 3-way showdown benchmark
+# Reproduce the 259k-passage PG 18 benchmark in a disposable 2 vCPU / 2 GiB container
 nix develop --command task m0:bench
 ```
+
+The live PostgreSQL 18 integration suite ([`internal/e2e/delphi_test.go`](internal/e2e/delphi_test.go)) runs in CI (GitHub Actions + GitLab CI) and verifies OIDC authz (`401`/`403`), collection grants, partitions, slash-path IDs, version fencing, metadata-only zero-embed reuse, hybrid + 2-hop PPR graph + facets + Judge, keyset pagination, concurrent-write-safe reconcile, embedded UI, `/context`, `/feedback` + `/eval`, blue/green `/generations`, LiteLLM `/v1/decisions` + `derived.*` taggers, `/search/federated` + `egress_allowed` intersection (`422`), `/recommend`, `/docs` + OpenAPI endpoints, and Streamable HTTP `/mcp`.
+
+---
+
+## License
+
+[Apache-2.0](LICENSE)

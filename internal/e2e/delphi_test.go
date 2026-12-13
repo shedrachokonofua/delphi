@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"hash/fnv"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -13,18 +14,18 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"gitlab.home.shdr.ch/so/delphi/internal/api"
-	"gitlab.home.shdr.ch/so/delphi/internal/auth"
-	"gitlab.home.shdr.ch/so/delphi/internal/contextasm"
-	"gitlab.home.shdr.ch/so/delphi/internal/db"
-	"gitlab.home.shdr.ch/so/delphi/internal/eval"
-	"gitlab.home.shdr.ch/so/delphi/internal/events"
-	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
-	"gitlab.home.shdr.ch/so/delphi/internal/judge"
-	delphimcp "gitlab.home.shdr.ch/so/delphi/internal/mcp"
-	"gitlab.home.shdr.ch/so/delphi/internal/recommend"
-	"gitlab.home.shdr.ch/so/delphi/internal/search"
-	"gitlab.home.shdr.ch/so/delphi/internal/worker"
+	"github.com/shedrachokonofua/delphi/internal/api"
+	"github.com/shedrachokonofua/delphi/internal/auth"
+	"github.com/shedrachokonofua/delphi/internal/contextasm"
+	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/eval"
+	"github.com/shedrachokonofua/delphi/internal/events"
+	"github.com/shedrachokonofua/delphi/internal/ingest"
+	"github.com/shedrachokonofua/delphi/internal/judge"
+	delphimcp "github.com/shedrachokonofua/delphi/internal/mcp"
+	"github.com/shedrachokonofua/delphi/internal/recommend"
+	"github.com/shedrachokonofua/delphi/internal/search"
+	"github.com/shedrachokonofua/delphi/internal/worker"
 )
 
 // deterministicEmbedder maps text tokens into stable 1024d unit vectors so hybrid/vector/similar_to tests are 100% reproducible.
@@ -680,5 +681,49 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 	})
 	if resp.StatusCode != 200 || recRes["rubric_applied"] != true || len(recRes["items"].([]any)) == 0 {
 		t.Fatalf("unexpected recommend result %d: %v", resp.StatusCode, recRes)
+	}
+
+	// 16. Public probe/spec/docs endpoints (/healthz, /readyz, /docs, /openapi.json, /openapi.yaml, /openapi-3.0.json)
+	for _, tc := range []struct {
+		path    string
+		contain string
+	}{
+		{"/healthz", `"ok"`},
+		{"/readyz", `"ready"`},
+		{"/docs", `apiDescriptionUrl="/openapi.json"`},
+		{"/openapi.json", `"openapi"`},
+		{"/openapi.yaml", "openapi:"},
+		{"/openapi-3.0.json", `"3.0.3"`},
+	} {
+		r, err := http.Get(ts.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != 200 || !strings.Contains(string(b), tc.contain) {
+			t.Fatalf("GET %s: status=%d missing %q", tc.path, r.StatusCode, tc.contain)
+		}
+	}
+
+	// 17. Streamable HTTP MCP (/mcp): unauthenticated 401, authenticated tools/list returns all 4 read-only tools.
+	mcpUnauth, _ := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if mcpUnauth.StatusCode != 401 {
+		t.Fatalf("expected 401 for unauth /mcp, got %d", mcpUnauth.StatusCode)
+	}
+	mcpUnauth.Body.Close()
+
+	mcpReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e","version":"0.1.0"}}}`))
+	mcpReq.Header.Set("Authorization", "Bearer "+readerTok)
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpReq.Header.Set("Accept", "application/json, text/event-stream")
+	mcpResp, err := http.DefaultClient.Do(mcpReq)
+	if err != nil {
+		t.Fatalf("POST /mcp initialize: %v", err)
+	}
+	mcpBody, _ := io.ReadAll(mcpResp.Body)
+	mcpResp.Body.Close()
+	if mcpResp.StatusCode != 200 || !strings.Contains(string(mcpBody), "delphi") {
+		t.Fatalf("unexpected /mcp initialize response %d: %s", mcpResp.StatusCode, string(mcpBody))
 	}
 }

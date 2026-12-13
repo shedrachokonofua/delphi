@@ -159,7 +159,7 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 		p.EmbedModel = "qwen3-0.6b-q8-1024d-v1"
 	}
 	if p.LiteLLMModel == "" {
-		p.LiteLLMModel = "aether/qwen3-embedding:0.6b"
+		p.LiteLLMModel = "qwen3-embedding:0.6b"
 	}
 	if p.TextConfig == "" {
 		p.TextConfig = "english"

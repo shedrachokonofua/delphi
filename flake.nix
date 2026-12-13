@@ -1,5 +1,5 @@
 {
-  description = "Delphi — Aether's unified Search, Agent RAG, Associative Graph, and Personal Recommendation platform";
+  description = "Delphi — Self-hosted Search, Agent RAG, Associative Graph, Decision-Model Judge, and Personal Recommendation engine on Go + PostgreSQL 18";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";

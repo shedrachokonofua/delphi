@@ -8,9 +8,26 @@ tasks:
       - go run ./cmd/delphi --dump-openapi-30 api/openapi-3.0.json --dump-openapi-31 api/openapi-3.1.json
 
   test:
-    desc: Run Go unit and live PG 18 integration tests with race detector
+    desc: Run Go unit tests with race detector
     cmds:
-      - go test -race -v ./internal/... ./cmd/...
+      - go test -race -v $(go list ./... | grep -v /internal/e2e)
+
+  test:e2e:
+    desc: Run full 17-stage live PostgreSQL 18 integration test suite in Docker
+    deps: [m0:pg-build]
+    cmds:
+      - |
+        set -euo pipefail
+        CID=$(docker run -d --rm -p 127.0.0.1:15439:5432 \
+          -e POSTGRES_USER=delphi -e POSTGRES_PASSWORD=delphi -e POSTGRES_DB=delphi \
+          delphi-test-pg18:m0)
+        trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+        for i in $(seq 1 30); do
+          if docker exec "$CID" pg_isready -U delphi -d delphi >/dev/null 2>&1; then break; fi
+          sleep 0.5
+        done
+        DELPHI_TEST_DSN="postgres://delphi:delphi@127.0.0.1:15439/delphi?sslmode=disable" \
+          go test -v -race ./internal/e2e
 
   m0:codegen:
     desc: Run the 5-language OpenAPI 3.0.3 client codegen + compile + roundtrip gate
@@ -29,6 +46,18 @@ tasks:
       - docker build -f ops/postgres/Dockerfile.test -t delphi-test-pg18:m0 ops/postgres
 
   m0:bench:
-    desc: Run PG 18 3-way vector + pg_textsearch + concurrency + cold-cache benchmark
+    desc: Run 259k-passage PG 18 3-way vector + BM25 benchmark in a disposable 2 vCPU / 2 GiB container
+    deps: [m0:pg-build]
     cmds:
-      - go run ./cmd/m0-bench {{.CLI_ARGS}}
+      - |
+        set -euo pipefail
+        CID=$(docker run -d --rm --cpus=2 --memory=2g --memory-swap=2g -p 127.0.0.1:55444:5432 \
+          -e POSTGRES_USER=delphi -e POSTGRES_PASSWORD=delphi -e POSTGRES_DB=delphi \
+          delphi-test-pg18:m0 \
+          postgres -c shared_preload_libraries=pg_textsearch -c shared_buffers=256MB -c work_mem=16MB -c effective_cache_size=1536MB -c pg_textsearch.memory_limit=64MB)
+        trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+        for i in $(seq 1 30); do
+          if docker exec "$CID" pg_isready -U delphi -d delphi >/dev/null 2>&1; then break; fi
+          sleep 0.5
+        done
+        go run ./cmd/m0-bench {{.CLI_ARGS}}

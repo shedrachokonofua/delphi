@@ -14,11 +14,11 @@ import (
 
 	"github.com/google/uuid"
 	pgvector "github.com/pgvector/pgvector-go"
-	"gitlab.home.shdr.ch/so/delphi/internal/db"
-	"gitlab.home.shdr.ch/so/delphi/internal/filter"
-	"gitlab.home.shdr.ch/so/delphi/internal/ingest"
-	"gitlab.home.shdr.ch/so/delphi/internal/judge"
-	"gitlab.home.shdr.ch/so/delphi/internal/worker"
+	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/filter"
+	"github.com/shedrachokonofua/delphi/internal/ingest"
+	"github.com/shedrachokonofua/delphi/internal/judge"
+	"github.com/shedrachokonofua/delphi/internal/worker"
 )
 
 var ErrBadRequest = errors.New("bad request")
@@ -318,7 +318,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 			var litellmModel string
 			_ = e.Store.Pool.QueryRow(ctx, `SELECT litellm_model FROM embedding_generations WHERE id = $1`, col.ActiveGeneration).Scan(&litellmModel)
 			if litellmModel == "" {
-				litellmModel = "aether/qwen3-embedding:0.6b"
+				litellmModel = "qwen3-embedding:0.6b"
 			}
 			for _, q := range queries {
 				v, err := e.Scheduler.EmbedInteractive(ctx, litellmModel, prof.QueryInstruct, q)

@@ -42,7 +42,7 @@ func (s *Store) CreateGeneration(ctx context.Context, col *Collection, embedMode
 		embedModel = "qwen3-0.6b-q8-1024d-v1"
 	}
 	if litellmModel == "" {
-		litellmModel = "aether/qwen3-embedding:0.6b"
+		litellmModel = "qwen3-embedding:0.6b"
 	}
 	if chunkerVersion == "" {
 		chunkerVersion = "v1"

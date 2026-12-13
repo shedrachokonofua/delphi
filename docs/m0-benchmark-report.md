@@ -27,9 +27,9 @@ Generated from Huma v2.41.0 downgraded to OpenAPI 3.0.3 (`api/openapi-3.0.json`,
 
 ## 2. Gate 2 — Live LiteLLM / `llama-swap` Model Probes (`PASS`)
 
-Measured live against `https://litellm.home.shdr.ch` (RTX Pro 6000):
+Measured live against a self-hosted LiteLLM + `llama-swap` gateway (single workstation GPU):
 
-### `aether/qwen3-reranker-4b` (Mnemo-sized ~200-token chunks)
+### `qwen3-reranker-4b` (~200-token chunks)
 | Batch Size | State | Latency | Score Range |
 |---:|---|---:|---|
 | `n=20` | Cold (`ttl: 120s`) | **3,025ms** (~2.45s load + 577ms compute) | `[0.0006, 0.9930]` |
@@ -40,10 +40,10 @@ Measured live against `https://litellm.home.shdr.ch` (RTX Pro 6000):
 
 - **Score Semantics:** Already sigmoid probabilities in `[0, 1]` (`postmortem=0.9929`, `promo=0.0026`, `dentist=0.0006`, `brainstorm=0.5189`).
 - **Instruction Steering Discovery:**
-  - Separate `instruction` JSON field on `/v1/rerank`: **IGNORED** (identical `0.0040 / 0.2574` under opposing instructions — confirming Astra's warning).
+  - Separate `instruction` JSON field on `/v1/rerank`: **IGNORED** (identical `0.0040 / 0.2574` under opposing instructions).
   - Query-embedded `Instruct: ...\nQuery: ...`: **WORKS — full ranking reversal achieved (`reversed = true`)!**
-- **`aether/qwen3-embedding:0.6b`:** `44ms` warm, 1024 dimensions.
-- **Multimodal:** Pinned vision LLM `aether/qwen3.8-flash-next` (`--mmproj`) responded in `247ms` on image input; confirmed `llama-server` supports native multimodal `/embedding` (`multimodal_data`) with `--mmproj --embedding` for future `Qwen3-VL-Embedding-2B` (2048d→1024d MRL, ~3 GB VRAM).
+- **`qwen3-embedding:0.6b`:** `44ms` warm, 1024 dimensions.
+- **Multimodal:** Pinned vision LLM `qwen3.8-flash-next` (`--mmproj`) responded in `247ms` on image input; confirmed `llama-server` supports native multimodal `/embedding` (`multimodal_data`) with `--mmproj --embedding` for future `Qwen3-VL-Embedding-2B` (2048d→1024d MRL, ~3 GB VRAM).
 
 ---
 
@@ -75,7 +75,7 @@ Container: `delphi-test-pg18:m0` (`PG 18`, `pgvector 1.0.0`, `pg_textsearch 1.6.
 | 5% non-co-located (`records.slot_k3` join) | n/a | **57.6ms** | n/a |
 | **4 Concurrent Queries (16 total, 2 vCPU)** | n/a | **p50 77.0ms / p95 94.5ms** | p50 32.0ms / p95 101.5ms |
 
-### 3.3 Real Production `qwen3-embedding:0.6b` Recall (25,000 Deduplicated Live `mnemo` Vectors)
+### 3.3 Real Production `qwen3-embedding:0.6b` Recall (25,000 Deduplicated Real Vectors)
 | Binary Candidate Depth | **Recall@10** (Gate `≥ 95%`) | **Recall@120** (Gate `≥ 90%`) |
 |---:|---:|---:|
 | `120` | 98.40% | 73.63% |
@@ -97,5 +97,5 @@ Container: `delphi-test-pg18:m0` (`PG 18`, `pgvector 1.0.0`, `pg_textsearch 1.6.
 **Ship `delphi` v1 with ZERO HNSW indexes (`Arm 2: physically split passage_bits + passage_vectors`, `depth=480` default, adaptive exact FP16 below 5,000 eligible rows).**
 - Faster than Binary HNSW at 100%, 25%, 5%, and 1% selectivity (`37.8ms` vs `54.5ms` unfiltered; `21.8ms` vs `252.5ms` at 5%).
 - Eliminates `107 MB` HNSW index RAM, `7m 45s` index build time, HNSW vacuum bloat, and iterative-scan starvation completely.
-- Achieves **`99.60%` Recall@10** and **`96.10%` Recall@120** on real production `mnemo` `qwen3-embedding:0.6b` vectors.
+- Achieves **`99.60%` Recall@10** and **`96.10%` Recall@120** on 25,000 deduplicated real `qwen3-embedding:0.6b` vectors.
 - Keeps Binary HNSW or VectorChord (`vchordrq`) as a clean zero-API-change drop-in if a single partition ever grows past ~500k–1M passages.

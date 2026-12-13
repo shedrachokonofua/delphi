@@ -2768,7 +2768,7 @@
     "securitySchemes": {
       "bearerAuth": {
         "bearerFormat": "JWT",
-        "description": "Multi-issuer OIDC JWT (Keycloak aether, Keycloak seven30, Daimyo org issuers, or Meridian RFC 8693 exchanged token).",
+        "description": "Multi-issuer OIDC JWT (standard Bearer JWT or RFC 8693 exchanged token).",
         "scheme": "bearer",
         "type": "http"
       }
@@ -2782,6 +2782,7 @@
   "paths": {
     "/v1/collections": {
       "get": {
+        "description": "List collections the authenticated caller is authorized to read.",
         "operationId": "listCollections",
         "responses": {
           "200": {
@@ -2815,11 +2816,15 @@
             "description": "Error"
           }
         },
-        "summary": "List collections the authenticated caller is authorized to read"
+        "summary": "List collections",
+        "tags": [
+          "Collections"
+        ]
       }
     },
     "/v1/collections/{col}": {
       "put": {
+        "description": "Create or update a collection schema, query profiles, and admin egress settings.",
         "operationId": "upsertCollection",
         "parameters": [
           {
@@ -2874,11 +2879,15 @@
             "description": "Error"
           }
         },
-        "summary": "Create or update a collection schema, profiles, and admin egress settings"
+        "summary": "Upsert collection",
+        "tags": [
+          "Collections"
+        ]
       }
     },
     "/v1/collections/{col}/context": {
       "post": {
+        "description": "Assemble tree-aware parent and neighbor chunk context fitted to max_tokens.",
         "operationId": "assembleContext",
         "parameters": [
           {
@@ -2933,11 +2942,15 @@
             "description": "Error"
           }
         },
-        "summary": "Assemble tree-aware parent + neighbor chunk context fitted to max_tokens"
+        "summary": "Assemble context",
+        "tags": [
+          "Search"
+        ]
       }
     },
     "/v1/collections/{col}/epochs": {
       "post": {
+        "description": "Explicitly rotate source_epoch after a source database restore.",
         "operationId": "rotateCollectionEpoch",
         "parameters": [
           {
@@ -2992,11 +3005,15 @@
             "description": "Error"
           }
         },
-        "summary": "Explicitly rotate source_epoch after a source database restore"
+        "summary": "Rotate epoch",
+        "tags": [
+          "Collections"
+        ]
       }
     },
     "/v1/collections/{col}/eval": {
       "get": {
+        "description": "List recent evaluation runs for a collection.",
         "operationId": "listEvalRuns",
         "parameters": [
           {
@@ -3041,9 +3058,13 @@
             "description": "Error"
           }
         },
-        "summary": "List recent evaluation runs for a collection"
+        "summary": "List eval runs",
+        "tags": [
+          "Eval \u0026 Feedback"
+        ]
       },
       "post": {
+        "description": "Run retrieval evaluation (Recall@10, Recall@120, nDCG@10, MRR, p95) against a golden set.",
         "operationId": "startEvalRun",
         "parameters": [
           {
@@ -3098,11 +3119,15 @@
             "description": "Error"
           }
         },
-        "summary": "Run retrieval evaluation (Recall@10, Recall@120, nDCG@10, MRR, p95) against a golden set"
+        "summary": "Run evaluation",
+        "tags": [
+          "Eval \u0026 Feedback"
+        ]
       }
     },
     "/v1/collections/{col}/eval/sets/{name}": {
       "put": {
+        "description": "Create or update a server-side golden evaluation query set.",
         "operationId": "upsertGoldenSet",
         "parameters": [
           {
@@ -3166,11 +3191,15 @@
             "description": "Error"
           }
         },
-        "summary": "Create or update a server-side golden evaluation query set"
+        "summary": "Upsert golden set",
+        "tags": [
+          "Eval \u0026 Feedback"
+        ]
       }
     },
     "/v1/collections/{col}/eval/{run_id}": {
       "get": {
+        "description": "Fetch a specific evaluation run result.",
         "operationId": "getEvalRun",
         "parameters": [
           {
@@ -3223,11 +3252,15 @@
             "description": "Error"
           }
         },
-        "summary": "Fetch a specific evaluation run result"
+        "summary": "Get eval run",
+        "tags": [
+          "Eval \u0026 Feedback"
+        ]
       }
     },
     "/v1/collections/{col}/generations": {
       "get": {
+        "description": "List embedding generations and backfill progress for a collection.",
         "operationId": "listGenerations",
         "parameters": [
           {
@@ -3272,9 +3305,13 @@
             "description": "Error"
           }
         },
-        "summary": "List embedding generations and backfill progress for a collection"
+        "summary": "List generations",
+        "tags": [
+          "Generations"
+        ]
       },
       "post": {
+        "description": "Create a blue/green embedding generation and enqueue P2 backfill.",
         "operationId": "createGeneration",
         "parameters": [
           {
@@ -3329,11 +3366,15 @@
             "description": "Error"
           }
         },
-        "summary": "Create a blue/green embedding generation and enqueue P2 backfill"
+        "summary": "Create generation",
+        "tags": [
+          "Generations"
+        ]
       }
     },
     "/v1/collections/{col}/generations/{gen}": {
       "delete": {
+        "description": "Detach concurrently and drop an inactive generation's partitions.",
         "operationId": "retireGeneration",
         "parameters": [
           {
@@ -3387,11 +3428,15 @@
             "description": "Error"
           }
         },
-        "summary": "Detach concurrently and drop an inactive generation's partitions"
+        "summary": "Retire generation",
+        "tags": [
+          "Generations"
+        ]
       }
     },
     "/v1/collections/{col}/generations/{gen}/promote": {
       "post": {
+        "description": "Atomically flip active_generation to a built generation (retains prior gen for rollback).",
         "operationId": "promoteGeneration",
         "parameters": [
           {
@@ -3445,11 +3490,15 @@
             "description": "Error"
           }
         },
-        "summary": "Atomically flip active_generation to a built generation (retains prior gen for rollback)"
+        "summary": "Promote generation",
+        "tags": [
+          "Generations"
+        ]
       }
     },
     "/v1/collections/{col}/grants": {
       "post": {
+        "description": "Grant read, write, or admin permission on a collection to an OIDC subject or role.",
         "operationId": "upsertCollectionGrant",
         "parameters": [
           {
@@ -3504,11 +3553,15 @@
             "description": "Error"
           }
         },
-        "summary": "Grant read, write, or admin permission on a collection to an OIDC subject or role"
+        "summary": "Grant access",
+        "tags": [
+          "Collections"
+        ]
       }
     },
     "/v1/collections/{col}/recommend": {
       "post": {
+        "description": "Personal recommendations using positive/negative seeds, feedback profile, MMR diversity, novelty, and optional taste rubric Judge.",
         "operationId": "recommendCollection",
         "parameters": [
           {
@@ -3563,11 +3616,15 @@
             "description": "Error"
           }
         },
-        "summary": "Personal recommendations using positive/negative seeds, feedback profile, MMR diversity, novelty, and optional taste rubric Judge"
+        "summary": "Recommend",
+        "tags": [
+          "Search"
+        ]
       }
     },
     "/v1/collections/{col}/reconcile/sessions": {
       "post": {
+        "description": "Open a write-seq fenced reconciliation session.",
         "operationId": "openReconcileSession",
         "parameters": [
           {
@@ -3622,11 +3679,15 @@
             "description": "Error"
           }
         },
-        "summary": "Open a write-seq fenced reconciliation session"
+        "summary": "Start reconcile",
+        "tags": [
+          "Reconcile"
+        ]
       }
     },
     "/v1/collections/{col}/reconcile/sessions/{session_id}/commit": {
       "post": {
+        "description": "Commit reconciliation session with expected_count and mass-delete guard.",
         "operationId": "commitReconcileSession",
         "parameters": [
           {
@@ -3689,11 +3750,15 @@
             "description": "Error"
           }
         },
-        "summary": "Commit reconciliation session with expected_count and mass-delete guard"
+        "summary": "Commit reconcile",
+        "tags": [
+          "Reconcile"
+        ]
       }
     },
     "/v1/collections/{col}/reconcile/sessions/{session_id}/pages": {
       "post": {
+        "description": "Upload one sorted COLLATE C page for incremental range-diff.",
         "operationId": "uploadReconcilePage",
         "parameters": [
           {
@@ -3756,11 +3821,15 @@
             "description": "Error"
           }
         },
-        "summary": "Upload one sorted COLLATE C page for incremental range-diff"
+        "summary": "Upload reconcile page",
+        "tags": [
+          "Reconcile"
+        ]
       }
     },
     "/v1/collections/{col}/records/batch": {
       "post": {
+        "description": "Bulk record upsert (typed JSON array, max 250 items, bounded concurrency).",
         "operationId": "batchRecords",
         "parameters": [
           {
@@ -3815,11 +3884,15 @@
             "description": "Error"
           }
         },
-        "summary": "Bulk record upsert (typed JSON array, max 250 items, bounded concurrency)"
+        "summary": "Batch upsert",
+        "tags": [
+          "Records"
+        ]
       }
     },
     "/v1/collections/{col}/records/delete": {
       "post": {
+        "description": "Tombstone delete by body external_id (supports arbitrary paths).",
         "operationId": "deleteRecordByBody",
         "parameters": [
           {
@@ -3874,11 +3947,15 @@
             "description": "Error"
           }
         },
-        "summary": "Tombstone delete by body (supports arbitrary external_id including paths)"
+        "summary": "Delete record",
+        "tags": [
+          "Records"
+        ]
       }
     },
     "/v1/collections/{col}/records/lookup": {
       "post": {
+        "description": "Fetch stored record details by body external_id (supports arbitrary paths).",
         "operationId": "lookupRecordByBody",
         "parameters": [
           {
@@ -3933,11 +4010,15 @@
             "description": "Error"
           }
         },
-        "summary": "Fetch stored record details by body external_id (supports paths)"
+        "summary": "Lookup record",
+        "tags": [
+          "Records"
+        ]
       }
     },
     "/v1/collections/{col}/records/upsert": {
       "post": {
+        "description": "Idempotent versioned record upsert (body external_id; supports arbitrary paths).",
         "operationId": "upsertRecordByBody",
         "parameters": [
           {
@@ -3992,11 +4073,15 @@
             "description": "Error"
           }
         },
-        "summary": "Idempotent versioned record upsert (supports arbitrary external_id including paths)"
+        "summary": "Upsert record",
+        "tags": [
+          "Records"
+        ]
       }
     },
     "/v1/collections/{col}/records/{external_id}": {
       "delete": {
+        "description": "Tombstone delete addressed by path external_id.",
         "operationId": "deleteRecord",
         "parameters": [
           {
@@ -4050,9 +4135,13 @@
             "description": "Error"
           }
         },
-        "summary": "Tombstone delete by path external_id"
+        "summary": "Delete record by ID",
+        "tags": [
+          "Records"
+        ]
       },
       "get": {
+        "description": "Fetch stored record details by path external_id.",
         "operationId": "getRecord",
         "parameters": [
           {
@@ -4106,9 +4195,13 @@
             "description": "Error"
           }
         },
-        "summary": "Fetch stored record details by path external_id"
+        "summary": "Get record",
+        "tags": [
+          "Records"
+        ]
       },
       "put": {
+        "description": "Idempotent versioned record upsert addressed by path external_id.",
         "operationId": "upsertRecord",
         "parameters": [
           {
@@ -4172,11 +4265,15 @@
             "description": "Error"
           }
         },
-        "summary": "Idempotent versioned record upsert by path external_id"
+        "summary": "Upsert record by ID",
+        "tags": [
+          "Records"
+        ]
       }
     },
     "/v1/collections/{col}/search": {
       "post": {
+        "description": "Single-collection hybrid, lexical, semantic, similar_to, or associative-graph search with facets, group_by, and pluggable Judge.",
         "operationId": "searchCollection",
         "parameters": [
           {
@@ -4231,11 +4328,15 @@
             "description": "Error"
           }
         },
-        "summary": "Single-collection hybrid, lexical, semantic, similar_to, or associative-graph search"
+        "summary": "Search collection",
+        "tags": [
+          "Search"
+        ]
       }
     },
     "/v1/collections/{col}/taggers": {
       "put": {
+        "description": "Configure declarative async derived.* auto-taggers for a collection (admin only).",
         "operationId": "setAutoTaggers",
         "parameters": [
           {
@@ -4290,11 +4391,15 @@
             "description": "Error"
           }
         },
-        "summary": "Configure declarative async derived.* auto-taggers for a collection (admin only)"
+        "summary": "Configure taggers",
+        "tags": [
+          "Collections"
+        ]
       }
     },
     "/v1/feedback": {
       "post": {
+        "description": "Record deduplicated user or agent interaction feedback for evals and recommendations.",
         "operationId": "recordFeedback",
         "requestBody": {
           "content": {
@@ -4338,11 +4443,15 @@
             "description": "Error"
           }
         },
-        "summary": "Record deduplicated user/agent interaction feedback for evals and recommendations"
+        "summary": "Record feedback",
+        "tags": [
+          "Eval \u0026 Feedback"
+        ]
       }
     },
     "/v1/search/federated": {
       "post": {
+        "description": "Search across multiple authorized collections with per-collection reserves and egress intersection.",
         "operationId": "searchFederated",
         "requestBody": {
           "content": {
@@ -4386,11 +4495,15 @@
             "description": "Error"
           }
         },
-        "summary": "Search across multiple authorized collections with reserves and egress intersection"
+        "summary": "Federated search",
+        "tags": [
+          "Search"
+        ]
       }
     },
     "/v1/stats": {
       "get": {
+        "description": "Inspect collection counts and async embedding queue status.",
         "operationId": "getStats",
         "responses": {
           "200": {
@@ -4424,7 +4537,10 @@
             "description": "Error"
           }
         },
-        "summary": "Inspect collection count and async embed queue status"
+        "summary": "Get stats",
+        "tags": [
+          "Admin"
+        ]
       }
     }
   },
