@@ -128,7 +128,7 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 	delete(cfg.Formats, "application/cbor")
 	delete(cfg.Formats, "cbor")
 	cfg.OpenAPIPath = ""
-	cfg.DocsPath = "/docs"
+	cfg.DocsPath = ""
 	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
 		"bearerAuth": {
 			Type:         "http",
@@ -164,7 +164,7 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 		_, _ = w.Write([]byte(`{"status":"ready"}`))
 	})
 
-	// OpenAPI 3.1 and progenitor-safe OpenAPI 3.0.3 endpoints
+	// OpenAPI 3.1 (JSON + YAML), progenitor-safe OpenAPI 3.0.3, and Stoplight Elements /docs.
 	mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
 		raw, err := humaAPI.OpenAPI().MarshalJSON()
 		if err != nil {
@@ -172,6 +172,15 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	})
+	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := humaAPI.OpenAPI().YAML()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/yaml")
 		_, _ = w.Write(raw)
 	})
 	mux.HandleFunc("GET /openapi-3.0.json", func(w http.ResponseWriter, r *http.Request) {
@@ -187,6 +196,28 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(norm)
+	})
+	mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="referrer" content="no-referrer">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Delphi Search &amp; RAG API Reference</title>
+    <link rel="stylesheet" href="https://unpkg.com/@stoplight/elements@9.0.29/styles.min.css">
+    <script src="https://unpkg.com/@stoplight/elements@9.0.29/web-components.min.js"></script>
+  </head>
+  <body style="height: 100vh; margin: 0;">
+    <elements-api
+      apiDescriptionUrl="/openapi.json"
+      router="hash"
+      layout="sidebar"
+      tryItCredentialsPolicy="same-origin"
+    ></elements-api>
+  </body>
+</html>`))
 	})
 
 	if s.MCPHandler != nil {
