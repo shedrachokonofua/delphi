@@ -11,5 +11,5 @@ FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/delphi /usr/local/bin/delphi
 EXPOSE 8080
 ENV GOMEMLIMIT=190MiB
-USER nonroot:nonroot
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/delphi"]
