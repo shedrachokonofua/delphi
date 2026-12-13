@@ -1,0 +1,79 @@
+package db
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	pgxvec "github.com/pgvector/pgvector-go/pgx"
+	sqlschema "gitlab.home.shdr.ch/so/delphi/sql"
+)
+
+// Store wraps pgxpool and serializes partition DDL lifecycle operations cleanly.
+type Store struct {
+	Pool  *pgxpool.Pool
+	ddlMu sync.Mutex
+}
+
+// Open bootstraps extensions/schema if needed and returns a pgxpool with pgvector types registered.
+func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
+	if maxConns <= 0 {
+		maxConns = 8
+	}
+	// First ensure extensions and initial schema exist so pgvector OIDs can be registered on connect.
+	bootCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse dsn: %w", err)
+	}
+	bootCfg.MaxConns = 2
+	bootPool, err := pgxpool.NewWithConfig(ctx, bootCfg)
+	if err != nil {
+		return nil, fmt.Errorf("open bootstrap pool: %w", err)
+	}
+	if err := applyMigrations(ctx, bootPool); err != nil {
+		bootPool.Close()
+		return nil, fmt.Errorf("apply migrations: %w", err)
+	}
+	bootPool.Close()
+
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse dsn: %w", err)
+	}
+	cfg.MaxConns = maxConns
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		return pgxvec.RegisterTypes(ctx, conn)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("open pool: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping db: %w", err)
+	}
+	return &Store{Pool: pool}, nil
+}
+
+func (s *Store) Close() {
+	if s != nil && s.Pool != nil {
+		s.Pool.Close()
+	}
+}
+
+func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
+	var exists bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.collections') IS NOT NULL`).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		if _, err := pool.Exec(ctx, sqlschema.InitSQL); err != nil {
+			return fmt.Errorf("0001_init.sql: %w", err)
+		}
+		_, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0001_init') ON CONFLICT DO NOTHING`)
+		return err
+	}
+	return nil
+}

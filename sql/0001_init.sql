@@ -183,6 +183,29 @@ CREATE TABLE reconcile_sessions (
   expires_at         TIMESTAMPTZ NOT NULL
 );
 
+CREATE TABLE reconcile_pages (
+  session_id         UUID NOT NULL REFERENCES reconcile_sessions(id) ON DELETE CASCADE,
+  page_seq           INT NOT NULL,
+  page_digest        TEXT NOT NULL,
+  entry_count        INT NOT NULL,
+  missing_count      INT NOT NULL DEFAULT 0,
+  stale_count        INT NOT NULL DEFAULT 0,
+  orphan_delta       INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (session_id, page_seq)
+);
+
+CREATE TABLE reconcile_pending_deletes (
+  session_id         UUID NOT NULL REFERENCES reconcile_sessions(id) ON DELETE CASCADE,
+  external_id        TEXT NOT NULL,
+  PRIMARY KEY (session_id, external_id)
+);
+
+-- Track applied schema migrations cleanly
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version            TEXT PRIMARY KEY,
+  applied_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Lightweight Associative Graph (HippoRAG 2 style, no Neo4j)
 CREATE TABLE record_links (
   src_collection_id  INT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
