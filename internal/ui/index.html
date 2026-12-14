@@ -58,6 +58,7 @@
         <input id="filter" class="grow" placeholder="Optional filter expression (e.g. is_bulk = false AND source_kind IN [email, note])" />
         <input id="criteria" class="grow" placeholder="Optional Judge criteria (steerable relevance / taste)" />
         <label style="font-size:12px;color:var(--muted)">Graph hops <input id="hops" type="number" min="0" max="2" value="0" style="width:54px" /></label>
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px"><input id="route" type="checkbox" /> Pre-route</label>
       </div>
       <div id="exec-bar" class="meta" style="margin-bottom:10px"></div>
       <div id="hits"></div>
@@ -125,16 +126,18 @@
     async function runSearch() {
       const col = document.getElementById('col').value;
       if (!col) return alert('Select a collection first');
+      const hops = Number(document.getElementById('hops').value || 0);
       const body = {
         profile: document.getElementById('profile').value || 'default',
         query: document.getElementById('query').value,
-        explain: true,
-        graph: { hops: Number(document.getElementById('hops').value || 0) }
+        explain: true
       };
+      if (hops > 0) body.graph = { hops };
       const f = document.getElementById('filter').value.trim();
       if (f) body.filter = f;
       const cr = document.getElementById('criteria').value.trim();
       if (cr) body.judge = { criteria: cr };
+      if (document.getElementById('route').checked) body.route = true;
 
       const r = await fetch(`/v1/collections/${encodeURIComponent(col)}/search`, {
         method: 'POST', headers: headers(), body: JSON.stringify(body)
@@ -150,7 +153,8 @@
         <span class="pill">vector: ${ex.vector_path}</span>
         <span class="pill">profile: ${ex.resolved_profile} v${ex.profile_version}</span>
         <span class="pill">cal: ${ex.calibration_state}</span>
-        <span class="pill">total: ${ex.timing_ms.total}ms (bm25 ${ex.timing_ms.lexical}ms · vec ${ex.timing_ms.vector}ms · graph ${ex.timing_ms.graph}ms · judge ${ex.timing_ms.judge}ms)</span>
+        ${ex.routing ? `<span class="pill ok">route: ${ex.routing.applied_mode} (${ex.routing.strategy} ${(ex.routing.strategy_confidence*100).toFixed(0)}% · rec ${(ex.routing.needs_recency_prob*100).toFixed(0)}% · graph ${(ex.routing.needs_graph_prob*100).toFixed(0)}% · judge ${(ex.routing.needs_judge_prob*100).toFixed(0)}%${ex.routing.skipped_judge ? ' · skipped judge' : ''})</span>` : ''}
+        <span class="pill">total: ${ex.timing_ms.total}ms (route ${ex.timing_ms.route || 0}ms · bm25 ${ex.timing_ms.lexical}ms · vec ${ex.timing_ms.vector}ms · graph ${ex.timing_ms.graph}ms · judge ${ex.timing_ms.judge}ms)</span>
       `;
       document.getElementById('hits').innerHTML = (d.hits || []).map(h => `
         <div class="hit">

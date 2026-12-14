@@ -640,6 +640,9 @@
           "resolved_profile": {
             "type": "string"
           },
+          "routing": {
+            "$ref": "#/components/schemas/RoutingInfo"
+          },
           "search_id": {
             "type": "string"
           },
@@ -1684,6 +1687,24 @@
             "format": "double",
             "type": "number"
           },
+          "router_deadline_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "router_graph_hops": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "router_provider": {
+            "type": "string"
+          },
+          "router_recency_weight": {
+            "format": "double",
+            "type": "number"
+          },
+          "router_skip_judge": {
+            "type": "boolean"
+          },
           "rrf_k": {
             "format": "int64",
             "type": "integer"
@@ -2268,6 +2289,68 @@
         ],
         "type": "object"
       },
+      "RoutingInfo": {
+        "additionalProperties": false,
+        "properties": {
+          "applied_graph": {
+            "type": "boolean"
+          },
+          "applied_mode": {
+            "type": "string"
+          },
+          "applied_recency_weight": {
+            "format": "double",
+            "type": "number"
+          },
+          "model_revision": {
+            "type": "string"
+          },
+          "needs_graph_prob": {
+            "format": "double",
+            "type": "number"
+          },
+          "needs_judge_prob": {
+            "format": "double",
+            "type": "number"
+          },
+          "needs_recency_prob": {
+            "format": "double",
+            "type": "number"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "skipped_judge": {
+            "type": "boolean"
+          },
+          "strategy": {
+            "enum": [
+              "lexical",
+              "hybrid",
+              "semantic"
+            ],
+            "type": "string"
+          },
+          "strategy_confidence": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "provider",
+          "model_revision",
+          "strategy",
+          "strategy_confidence",
+          "needs_recency_prob",
+          "needs_graph_prob",
+          "needs_judge_prob",
+          "applied_mode",
+          "applied_recency_weight",
+          "applied_graph",
+          "skipped_judge"
+        ],
+        "type": "object"
+      },
       "SearchHit": {
         "additionalProperties": false,
         "properties": {
@@ -2400,6 +2483,10 @@
             },
             "description": "Dedicated facet refinement groups for disjunctive faceting.",
             "type": "object"
+          },
+          "route": {
+            "description": "Override profile pre-retrieval query routing (true enables, false bypasses).",
+            "type": "boolean"
           },
           "similar_to": {
             "$ref": "#/components/schemas/SimilarToRequest"
@@ -2618,6 +2705,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "route": {
+            "format": "int64",
+            "type": "integer"
+          },
           "total": {
             "format": "int64",
             "type": "integer"
@@ -2628,6 +2719,7 @@
           }
         },
         "required": [
+          "route",
           "lexical",
           "query_embed",
           "vector",

@@ -220,6 +220,7 @@ type SearchRequest struct {
 	GroupBy     *GroupByRequest     `json:"group_by,omitempty"`
 	Graph       *GraphOptions       `json:"graph,omitempty"`
 	Judge       *JudgeRequest       `json:"judge,omitempty"`
+	Route       *bool               `json:"route,omitempty" doc:"Override profile pre-retrieval query routing (true enables, false bypasses)."`
 	Explain     bool                `json:"explain,omitempty"`
 }
 
@@ -267,7 +268,22 @@ type FreshnessInfo struct {
 	GenerationCoverage float64 `json:"generation_coverage"`
 }
 
+type RoutingInfo struct {
+	Provider             string  `json:"provider"`
+	ModelRev             string  `json:"model_revision"`
+	Strategy             string  `json:"strategy" enum:"lexical,hybrid,semantic"`
+	StrategyConfidence   float64 `json:"strategy_confidence"`
+	NeedsRecencyProb     float64 `json:"needs_recency_prob"`
+	NeedsGraphProb       float64 `json:"needs_graph_prob"`
+	NeedsJudgeProb       float64 `json:"needs_judge_prob"`
+	AppliedMode          string  `json:"applied_mode"`
+	AppliedRecencyWeight float64 `json:"applied_recency_weight"`
+	AppliedGraph         bool    `json:"applied_graph"`
+	SkippedJudge         bool    `json:"skipped_judge"`
+}
+
 type TimingMs struct {
+	Route      int `json:"route"`
 	Lexical    int `json:"lexical"`
 	QueryEmbed int `json:"query_embed"`
 	Vector     int `json:"vector"`
@@ -291,6 +307,7 @@ type ExecutionInfo struct {
 	ProfileVersion   int           `json:"profile_version"`
 	GenerationID     string        `json:"generation_id"`
 	Freshness        FreshnessInfo `json:"freshness"`
+	Routing          *RoutingInfo  `json:"routing,omitempty"`
 	TimingMs         TimingMs      `json:"timing_ms"`
 }
 

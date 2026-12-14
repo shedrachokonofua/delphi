@@ -40,8 +40,13 @@ type QueryProfile struct {
 	JudgeMaxTokens    int     `json:"judge_max_tokens,omitempty"`
 	JudgeDeadlineMs   int     `json:"judge_deadline_ms,omitempty"`
 	JudgeOnFailure    string  `json:"judge_on_failure,omitempty"`   // return_rrf | error
-	RecencyHalfLife   string  `json:"recency_half_life,omitempty"`  // e.g. "90d"
-	RecencyWeight     float64 `json:"recency_weight,omitempty"`
+	RecencyHalfLife     string  `json:"recency_half_life,omitempty"`     // e.g. "90d"
+	RecencyWeight       float64 `json:"recency_weight,omitempty"`        // pre-rerank recency boost weight
+	RouterProvider      string  `json:"router_provider,omitempty"`       // none | decision | gemini_decision | typesafe_jev
+	RouterDeadlineMs    int     `json:"router_deadline_ms,omitempty"`    // default 1500ms; fail-open on timeout
+	RouterRecencyWeight float64 `json:"router_recency_weight,omitempty"` // boost applied when needs_recency >= 0.65 (default 0.18)
+	RouterGraphHops     int     `json:"router_graph_hops,omitempty"`     // auto-enabled graph hops (1-2) when needs_graph >= 0.65
+	RouterSkipJudge     *bool   `json:"router_skip_judge,omitempty"`     // allow skipping judge when needs_judge < 0.45 (default true)
 }
 
 // Collection represents one logical isolated corpus in Delphi.

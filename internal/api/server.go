@@ -971,6 +971,7 @@ func convertSearchRequest(b SearchRequest) (search.Request, error) {
 		Where:       wn,
 		Refinements: b.Refinements,
 		AsOf:        b.AsOf,
+		Route:       b.Route,
 		Explain:     b.Explain,
 	}
 	if b.SimilarTo != nil {
@@ -1046,6 +1047,23 @@ func convertSearchResult(resp *search.Response) SearchResult {
 			facets[k] = FacetResult{Domain: f.Domain, Exact: f.Exact, Truncated: f.Truncated, Buckets: bks}
 		}
 	}
+	var routing *RoutingInfo
+	if resp.Execution.Routing != nil {
+		rt := resp.Execution.Routing
+		routing = &RoutingInfo{
+			Provider:             rt.Provider,
+			ModelRev:             rt.ModelRev,
+			Strategy:             rt.Strategy,
+			StrategyConfidence:   rt.StrategyConfidence,
+			NeedsRecencyProb:     rt.NeedsRecencyProb,
+			NeedsGraphProb:       rt.NeedsGraphProb,
+			NeedsJudgeProb:       rt.NeedsJudgeProb,
+			AppliedMode:          rt.AppliedMode,
+			AppliedRecencyWeight: rt.AppliedRecencyWeight,
+			AppliedGraph:         rt.AppliedGraph,
+			SkippedJudge:         rt.SkippedJudge,
+		}
+	}
 	return SearchResult{
 		Hits:          hits,
 		Facets:        facets,
@@ -1070,7 +1088,9 @@ func convertSearchResult(resp *search.Response) SearchResult {
 				PendingEmbedJobs:   resp.Execution.Freshness.PendingEmbedJobs,
 				GenerationCoverage: resp.Execution.Freshness.GenerationCoverage,
 			},
+			Routing: routing,
 			TimingMs: TimingMs{
+				Route:      resp.Execution.TimingRouteMs,
 				Lexical:    resp.Execution.TimingLexicalMs,
 				QueryEmbed: resp.Execution.TimingEmbedMs,
 				Vector:     resp.Execution.TimingVectorMs,

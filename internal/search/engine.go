@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -79,7 +80,22 @@ type Request struct {
 	GroupBy     *GroupBySpec
 	Graph       *GraphSpec
 	Judge       *JudgeSpec
+	Route       *bool
 	Explain     bool
+}
+
+type RoutingInfo struct {
+	Provider             string
+	ModelRev             string
+	Strategy             string
+	StrategyConfidence   float64
+	NeedsRecencyProb     float64
+	NeedsGraphProb       float64
+	NeedsJudgeProb       float64
+	AppliedMode          string
+	AppliedRecencyWeight float64
+	AppliedGraph         bool
+	SkippedJudge         bool
 }
 
 type HitExplain struct {
@@ -135,6 +151,8 @@ type Execution struct {
 	ProfileVersion   int
 	GenerationID     int64
 	Freshness        db.Freshness
+	Routing          *RoutingInfo
+	TimingRouteMs    int
 	TimingLexicalMs  int
 	TimingEmbedMs    int
 	TimingVectorMs   int
@@ -267,9 +285,6 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 	if activeJudge != nil && activeJudge.RequiresEgress() && !col.EgressAllowed {
 		return nil, fmt.Errorf("%w: collection %s has egress_allowed=false for judge %s", ErrBadRequest, col.Name, activeJudge.Name())
 	}
-	if activeJudge != nil && len(queries) > 0 && view != "ids_only" && len(req.Sort) == 0 {
-		activeJudge.Prewarm(ctx)
-	}
 
 	execInfo := Execution{
 		SearchID:         searchID,
@@ -287,9 +302,148 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 		return e.searchSortedRecords(ctx, col, req, rootFilter, queries, limit, view, execInfo, tTotal)
 	}
 
+	effRecencyWeight := prof.RecencyWeight
+	effRecencyHalfLife := prof.RecencyHalfLife
+	effGraph := req.Graph
+	skippedJudge := false
+
+	// --- Optional Pre-Retrieval Query Routing (single 0-output-token Decision Model pass) ---
+	wantRoute := (prof.RouterProvider != "" && prof.RouterProvider != "none")
+	if req.Route != nil {
+		wantRoute = *req.Route
+	}
+	if wantRoute && len(queries) > 0 && req.SimilarTo == nil && len(req.Sort) == 0 {
+		routerName := prof.RouterProvider
+		if routerName == "" || routerName == "none" {
+			routerName = "decision"
+		}
+		if rj, ok := e.Judges[routerName].(judge.Router); ok && rj != nil {
+			if rj.RequiresEgress() && !col.EgressAllowed {
+				return nil, fmt.Errorf("%w: collection %s has egress_allowed=false for router %s", ErrBadRequest, col.Name, rj.Name())
+			}
+			tRoute := time.Now()
+			dec, rerr := rj.Route(ctx, judge.RouteRequest{
+				CollectionName:        col.Name,
+				CollectionDescription: col.Description,
+				Query:                 queries[0],
+				DeadlineMs:            prof.RouterDeadlineMs,
+			})
+			execInfo.TimingRouteMs = int(time.Since(tRoute).Milliseconds())
+			if rerr != nil {
+				// Fail-open to static profile defaults on router timeout/transient error.
+				execInfo.Degraded = true
+				reason := "router_unavailable"
+				execInfo.DegradedReason = &reason
+			} else if dec != nil {
+				if dec.LatencyMs > 0 {
+					execInfo.TimingRouteMs = dec.LatencyMs
+				}
+				// Override retrieval mode only when caller did not explicitly pin req.Mode.
+				if req.Mode == "" {
+					switch {
+					case dec.Strategy == "lexical" && dec.StrategyConfidence >= 0.65:
+						mode = "lexical"
+					case dec.Strategy == "semantic" && dec.StrategyConfidence >= 0.70:
+						// Only drop lexical leg when corpus is well-embedded (>=90% coverage).
+						if fr, ferr := e.Store.GetFreshness(ctx, col); ferr == nil && fr.GenerationCoverage >= 0.90 {
+							mode = "semantic"
+						} else {
+							mode = "hybrid"
+						}
+					default:
+						mode = "hybrid"
+					}
+					execInfo.Mode = mode
+				}
+				// Dynamic recency boost for time-sensitive queries.
+				if dec.NeedsRecencyProb >= 0.65 {
+					rw := prof.RouterRecencyWeight
+					if rw <= 0 {
+						rw = 0.18
+					}
+					if rw > effRecencyWeight {
+						effRecencyWeight = rw
+					}
+					if effRecencyHalfLife == "" {
+						effRecencyHalfLife = "30d"
+					}
+				}
+				// Dynamic associative graph expansion when profile enables RouterGraphHops.
+				appliedGraph := effGraph != nil && effGraph.Hops > 0
+				if (effGraph == nil || effGraph.Hops == 0) && dec.NeedsGraphProb >= 0.65 && prof.RouterGraphHops > 0 {
+					hops := prof.RouterGraphHops
+					if hops > 2 {
+						hops = 2
+					}
+					effGraph = &GraphSpec{Hops: hops, PPRAlpha: 0.15, Boost: 0.25}
+					appliedGraph = true
+				}
+				// Adaptive judge skipping on straightforward lookups when caller did not explicitly request judge overrides.
+				canSkipJudge := prof.RouterSkipJudge == nil || *prof.RouterSkipJudge
+				if activeJudge != nil && canSkipJudge && req.Judge == nil && dec.NeedsJudgeProb < 0.45 {
+					activeJudge = nil
+					skippedJudge = true
+				}
+				execInfo.Routing = &RoutingInfo{
+					Provider:             dec.Provider,
+					ModelRev:             dec.ModelRev,
+					Strategy:             dec.Strategy,
+					StrategyConfidence:   dec.StrategyConfidence,
+					NeedsRecencyProb:     dec.NeedsRecencyProb,
+					NeedsGraphProb:       dec.NeedsGraphProb,
+					NeedsJudgeProb:       dec.NeedsJudgeProb,
+					AppliedMode:          mode,
+					AppliedRecencyWeight: effRecencyWeight,
+					AppliedGraph:         appliedGraph,
+					SkippedJudge:         skippedJudge,
+				}
+			}
+		} else if req.Route != nil && *req.Route {
+			return nil, fmt.Errorf("%w: unknown router provider %q", ErrBadRequest, routerName)
+		}
+	}
+
+	if activeJudge != nil && len(queries) > 0 && view != "ids_only" && len(req.Sort) == 0 {
+		activeJudge.Prewarm(ctx)
+	}
+
 	cands := map[string]*candItem{}
 	var lexList [][]string
 	var vecList [][]string
+
+	// In hybrid mode with interactive query embedding, overlap query_embed (HTTP to LiteLLM)
+	// with Leg 1 Lexical BM25 (PostgreSQL) to shave 60-250ms off every hybrid search!
+	var (
+		qVecs          [][]float32
+		embedErr       error
+		embedDurMs     int
+		embedRanAsync  bool
+		embedWG        sync.WaitGroup
+	)
+	if (mode == "hybrid" || mode == "semantic") && req.SimilarTo == nil && len(queries) > 0 && e.Scheduler != nil {
+		var litellmModel string
+		_ = e.Store.Pool.QueryRow(ctx, `SELECT litellm_model FROM embedding_generations WHERE id = $1`, col.ActiveGeneration).Scan(&litellmModel)
+		if litellmModel == "" {
+			litellmModel = "qwen3-embedding:0.6b"
+		}
+		embedRanAsync = true
+		embedWG.Add(1)
+		go func() {
+			defer embedWG.Done()
+			tEmb := time.Now()
+			vecs := make([][]float32, 0, len(queries))
+			for _, q := range queries {
+				v, err := e.Scheduler.EmbedInteractive(ctx, litellmModel, prof.QueryInstruct, q)
+				if err != nil {
+					embedErr = err
+					break
+				}
+				vecs = append(vecs, v)
+			}
+			qVecs = vecs
+			embedDurMs = int(time.Since(tEmb).Milliseconds())
+		}()
+	}
 
 	// --- Leg 1: Lexical BM25 (pg_textsearch 1.6.1, force_custom_plan) ---
 	if (mode == "hybrid" || mode == "lexical") && len(queries) > 0 {
@@ -297,6 +451,9 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 		for _, q := range queries {
 			ids, err := e.runLexicalLeg(ctx, col, target, q, rootFilter, req.Refinements, req.AsOf, cands)
 			if err != nil {
+				if embedRanAsync {
+					embedWG.Wait()
+				}
 				return nil, fmt.Errorf("lexical leg: %w", err)
 			}
 			lexList = append(lexList, ids)
@@ -306,36 +463,28 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 
 	// --- Leg 2: Vector (M0 Winner: Adaptive Exact FP16 <=5k OR Split Exact passage_bits -> PK FP16 Rescore) ---
 	if mode == "hybrid" || mode == "semantic" {
-		var qVecs [][]float32
-		tEmb := time.Now()
 		if req.SimilarTo != nil {
+			tEmb := time.Now()
 			sv, err := e.loadSimilarVector(ctx, col, req.SimilarTo.RecordExternalID)
 			if err != nil {
 				return nil, err
 			}
 			qVecs = append(qVecs, sv)
-		} else if len(queries) > 0 && e.Scheduler != nil {
-			var litellmModel string
-			_ = e.Store.Pool.QueryRow(ctx, `SELECT litellm_model FROM embedding_generations WHERE id = $1`, col.ActiveGeneration).Scan(&litellmModel)
-			if litellmModel == "" {
-				litellmModel = "qwen3-embedding:0.6b"
-			}
-			for _, q := range queries {
-				v, err := e.Scheduler.EmbedInteractive(ctx, litellmModel, prof.QueryInstruct, q)
-				if err != nil {
-					if mode == "hybrid" {
-						execInfo.Degraded = true
-						reason := "embed_unavailable"
-						execInfo.DegradedReason = &reason
-						execInfo.Outcome = "degraded"
-						break
-					}
-					return nil, fmt.Errorf("query embed: %w", err)
+			execInfo.TimingEmbedMs = int(time.Since(tEmb).Milliseconds())
+		} else if embedRanAsync {
+			embedWG.Wait()
+			execInfo.TimingEmbedMs = embedDurMs
+			if embedErr != nil {
+				if mode == "hybrid" {
+					execInfo.Degraded = true
+					reason := "embed_unavailable"
+					execInfo.DegradedReason = &reason
+					execInfo.Outcome = "degraded"
+				} else {
+					return nil, fmt.Errorf("query embed: %w", embedErr)
 				}
-				qVecs = append(qVecs, v)
 			}
 		}
-		execInfo.TimingEmbedMs = int(time.Since(tEmb).Milliseconds())
 
 		if len(qVecs) > 0 {
 			tVec := time.Now()
@@ -369,9 +518,9 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 		}
 	}
 
-	// Apply pre-rerank recency boost if configured in profile
-	if prof.RecencyWeight > 0 && prof.RecencyHalfLife != "" {
-		if halfLife, err := parseDurationDays(prof.RecencyHalfLife); err == nil && halfLife > 0 {
+	// Apply pre-rerank recency boost if configured in profile or activated by pre-retrieval router
+	if effRecencyWeight > 0 && effRecencyHalfLife != "" {
+		if halfLife, err := parseDurationDays(effRecencyHalfLife); err == nil && halfLife > 0 {
 			now := time.Now().UTC()
 			for _, c := range cands {
 				if c.occurredAt != nil {
@@ -380,7 +529,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 						age = 0
 					}
 					decay := math.Pow(0.5, age.Seconds()/halfLife.Seconds())
-					c.rrfScore *= (1.0 + prof.RecencyWeight*decay)
+					c.rrfScore *= (1.0 + effRecencyWeight*decay)
 				}
 			}
 		}
@@ -399,9 +548,9 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 	})
 
 	// --- Associative Graph Boost (HippoRAG 2 style 1-2 hop PPR over record_links in <2ms!) ---
-	if req.Graph != nil && req.Graph.Hops > 0 && len(ordered) > 0 {
+	if effGraph != nil && effGraph.Hops > 0 && len(ordered) > 0 {
 		tGraph := time.Now()
-		if err := e.applyGraphPPR(ctx, col, req.Graph, ordered, cands); err == nil {
+		if err := e.applyGraphPPR(ctx, col, effGraph, ordered, cands); err == nil {
 			ordered = ordered[:0]
 			for _, c := range cands {
 				ordered = append(ordered, c)
@@ -511,7 +660,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 				}
 			}
 		}
-	} else if activeJudge == nil && len(ordered) > 0 {
+	} else if activeJudge == nil && !skippedJudge && len(ordered) > 0 {
 		execInfo.Outcome = "unjudged"
 	}
 

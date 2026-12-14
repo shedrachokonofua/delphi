@@ -594,6 +594,14 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 		"source_epoch":   "e1",
 		"profiles": map[string]any{
 			"default": map[string]any{"mode": "hybrid", "target": "passages", "judge_provider": "gemini_decision"},
+			"routed": map[string]any{
+				"mode":                  "hybrid",
+				"target":                "passages",
+				"judge_provider":        "gemini_decision",
+				"router_provider":       "gemini_decision",
+				"router_recency_weight": 0.2,
+				"router_graph_hops":     2,
+			},
 		},
 	})
 	if resp.StatusCode != 200 {
@@ -643,6 +651,30 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 	gemExec := gemSearch["execution"].(map[string]any)
 	if gemExec["calibration_state"] != "calibrated" {
 		t.Fatalf("expected calibrated gemini_decision judge, got %v", gemExec)
+	}
+
+	// Verify Pre-Retrieval Query Routing on egress_allowed=true collection:
+	// Mock returns strategy="lexical" (0.91), needs_recency=0.88, needs_graph=0.88, needs_judge=0.88.
+	resp, routedSearch := doJSON(t, ts, http.MethodPost, "/v1/collections/pharos.library/search", readerTok, map[string]any{
+		"profile": "routed",
+		"query":   "postgresql mvcc snapshot isolation",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("routed search failed %d: %v", resp.StatusCode, routedSearch)
+	}
+	routedExec := routedSearch["execution"].(map[string]any)
+	rtInfo, ok := routedExec["routing"].(map[string]any)
+	if !ok || rtInfo["applied_mode"] != "lexical" || rtInfo["applied_graph"] != true || routedExec["vector_path"] != "none" {
+		t.Fatalf("unexpected routed execution: %v", routedExec)
+	}
+	// Verify Pre-Retrieval Routing is strictly blocked (422) on egress_allowed=false collection!
+	routeTrue := true
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/search", readerTok, map[string]any{
+		"query": "postgresql",
+		"route": &routeTrue,
+	})
+	if resp.StatusCode != 422 {
+		t.Fatalf("expected 422 blocking external query router when egress_allowed=false, got %d", resp.StatusCode)
 	}
 
 	// Verify Federated Search across orion.notes (egress=false) + pharos.library (egress=true):

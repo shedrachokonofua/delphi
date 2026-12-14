@@ -31,6 +31,33 @@ type Classifier interface {
 	Classify(ctx context.Context, req ClassifyRequest) (*ClassifyResult, error)
 }
 
+// RouteRequest drives single-pass pre-retrieval query intent routing (0 output tokens).
+type RouteRequest struct {
+	CollectionName        string
+	CollectionDescription string
+	Query                 string
+	DeadlineMs            int
+}
+
+// RouteDecision captures calibrated pre-retrieval routing signals from a Decision Model.
+type RouteDecision struct {
+	Provider           string
+	ModelRev           string
+	Strategy           string  // lexical | hybrid | semantic
+	StrategyConfidence float64 // 0..1 calibrated confidence of chosen strategy
+	NeedsRecencyProb   float64 // 0..1 calibrated probability query wants recent info
+	NeedsGraphProb     float64 // 0..1 calibrated probability associative graph expansion helps
+	NeedsJudgeProb     float64 // 0..1 calibrated probability post-retrieval judge helps
+	LatencyMs          int
+}
+
+// Router is implemented by decision-model judges for pre-retrieval query routing.
+type Router interface {
+	Name() string
+	RequiresEgress() bool
+	Route(ctx context.Context, req RouteRequest) (*RouteDecision, error)
+}
+
 // LiteLLMDecisionJudge calls LiteLLM's unified native POST /v1/decisions endpoint.
 // LiteLLM translates /v1/decisions across every configured decision model (Google gemini/gemini-decision-1,
 // TypeSafe typesafe/jev-latest, OpenAI luna, Bespoke, Laya, Cloudflare clef-omni) using one scoped virtual key.
@@ -317,4 +344,104 @@ func (j *LiteLLMDecisionJudge) Classify(ctx context.Context, req ClassifyRequest
 		res.Probs["false"] = 1.0 - a.Probability
 	}
 	return res, nil
+}
+
+// Route classifies query intent across retrieval strategy, recency sensitivity,
+// associative graph utility, and post-retrieval judge need in one 0-output-token forward pass.
+func (j *LiteLLMDecisionJudge) Route(ctx context.Context, req RouteRequest) (*RouteDecision, error) {
+	deadlineMs := req.DeadlineMs
+	if deadlineMs <= 0 {
+		deadlineMs = 1500
+	}
+	var inputBuf strings.Builder
+	inputBuf.WriteString("Collection: ")
+	inputBuf.WriteString(req.CollectionName)
+	if desc := strings.TrimSpace(req.CollectionDescription); desc != "" {
+		inputBuf.WriteString(" — ")
+		inputBuf.WriteString(desc)
+	}
+	inputBuf.WriteString("\nQuery: ")
+	inputBuf.WriteString(strings.TrimSpace(req.Query))
+
+	questions := []map[string]any{
+		{
+			"type":         "choice",
+			"name":         "strategy",
+			"instructions": "Choose the optimal retrieval strategy: 'lexical' for exact identifiers, codes, error strings, URLs, filenames, or literal keyword lookups; 'semantic' for abstract conceptual questions with few exact keywords; 'hybrid' for general questions benefiting from both keyword and semantic recall.",
+			"choices": []map[string]string{
+				{"value": "lexical"},
+				{"value": "hybrid"},
+				{"value": "semantic"},
+			},
+		},
+		{
+			"type":         "predicate",
+			"name":         "needs_recency",
+			"instructions": "Does the query ask for recent, latest, current, or time-sensitive information rather than evergreen knowledge?",
+		},
+		{
+			"type":         "predicate",
+			"name":         "needs_graph",
+			"instructions": "Would expanding linked or related records via an associative graph (wikilinks, citations, references, connected notes) improve recall for this query?",
+		},
+		{
+			"type":         "predicate",
+			"name":         "needs_judge",
+			"instructions": "Does this query have ambiguity, nuance, or multi-constraint intent that benefits from post-retrieval reranking/judging rather than fast RRF?",
+		},
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(deadlineMs)*time.Millisecond)
+	defer cancel()
+
+	parsed, lat, err := j.call(callCtx, inputBuf.String(), questions)
+	if err != nil {
+		return nil, err
+	}
+	if len(parsed.Answers) == 0 {
+		return nil, fmt.Errorf("%s: empty /v1/decisions routing answers", j.ProviderName)
+	}
+
+	modelRev := parsed.Model
+	if modelRev == "" {
+		modelRev = j.Model
+	}
+	dec := &RouteDecision{
+		Provider:  j.Name(),
+		ModelRev:  modelRev,
+		Strategy:  "hybrid",
+		LatencyMs: int(lat),
+	}
+
+	for _, a := range parsed.Answers {
+		switch a.Name {
+		case "strategy":
+			if a.Choice != nil {
+				s := strings.ToLower(strings.TrimSpace(fmt.Sprint(a.Choice)))
+				if s == "lexical" || s == "hybrid" || s == "semantic" {
+					dec.Strategy = s
+				}
+			}
+			dec.StrategyConfidence = a.Confidence
+			if dec.StrategyConfidence == 0 {
+				for _, item := range a.Probabilities {
+					k := item.Label
+					if item.Value != nil {
+						k = fmt.Sprint(item.Value)
+					}
+					if strings.EqualFold(k, dec.Strategy) {
+						dec.StrategyConfidence = item.Probability
+						break
+					}
+				}
+			}
+		case "needs_recency":
+			dec.NeedsRecencyProb = a.Probability
+		case "needs_graph":
+			dec.NeedsGraphProb = a.Probability
+		case "needs_judge":
+			dec.NeedsJudgeProb = a.Probability
+		}
+	}
+	return dec, nil
 }
