@@ -93,11 +93,11 @@ Open **`http://localhost:8080/`** for the embedded Search / Recommend / Eval Pla
 
 Most teams end up gluing together a separate search cluster, a vector database, a hand-rolled RAG chunker, a recommendation script, and an MCP wrapper — each with its own sync bugs and memory budget. Delphi unifies them around six principles:
 
-- **Instant lexical writes, async semantic indexing.** Every upsert commits the record, its passages, its associative links, and its `pg_textsearch` BM25 tokens in **one PostgreSQL ACID transaction**. Embeddings run asynchronously on a CAS-leased priority queue (`P0` query, `P1` live ingest, `P2` backfill/eval) so slow model servers never block writes. Metadata-only updates reuse existing embeddings with zero re-embed work.
-- **Physically split binary quantization (zero HNSW in v1).** Instead of maintaining HNSW graphs that starve under metadata filters, Delphi splits 1024-d binary fingerprints (`bit(1024)`) into a narrow `passage_bits` table (`68 MB` heap / `189 MB` including indexes at 259k rows) and rescores the top 480 candidates from a separate FP16 `passage_vectors` table.
-- **Observable retrieval via `execution`.** Every search response reports which vector path ran, whether fallback/degradation occurred, freshness (`indexed_write_seq`), calibration state, and judge counts. No silent degradation.
+- **Instant lexical writes, async semantic indexing.** Every upsert commits the record, its passages, its associative links, and its `pg_textsearch` BM25 tokens in **one PostgreSQL ACID transaction**. Embeddings run asynchronously on a CAS-leased priority queue (`P0` query, `P1` live ingest, `P2` backfill/eval) so slow model servers never block writes. Metadata-only updates reuse existing embeddings with zero re-embed work, and `skip_embedding: true` commits record-only BM25 rows without writing duplicate passages.
+- **Physically split binary quantization + two-phase hydration (zero HNSW in v1).** Instead of maintaining HNSW graphs that starve under metadata filters, Delphi splits 1024-d binary fingerprints (`bit(1024)`) into a narrow `passage_bits` table (`68 MB` heap / `189 MB` including indexes at 259k rows) and rescores the top candidates (`default depth=160`, configurable up to `960`) from a separate FP16 `passage_vectors` table. Retrieval legs fetch IDs and scores only (reusing `pg_textsearch` BM25 index scores directly without detoasting bodies), hydrating text strictly for top winners—or skipping text altogether on `view: "ids_only"`.
+- **Observable retrieval via `execution`.** Every search response reports which vector path ran, whether fallback/degradation occurred, freshness (`indexed_write_seq`), calibration state, router decisions, and judge counts. No silent degradation.
 - **Associative graph retrieval.** Records declare typed directed edges (`links: [{target_collection, target_external_id, relation}]`). Queries can opt into 2-hop Personalized PageRank (`graph: {hops: 2, ppr_alpha: 0.15}`) fused with BM25 and dense vectors.
-- **Pluggable Judge stage (local reranker + Decision Models).** Rerank locally with zero egress (`local_rerank` using query-embedded `Instruct:` steering), or opt specific collections into calibrated single-pass Decision Models via LiteLLM's native `POST /v1/decisions` (`gemini/gemini-decision-1`, TypeSafe Jev, or any `/v1/decisions` model) strictly gated behind admin-only `egress_allowed = true`.
+- **Decision-Model Pre-Retrieval Routing & Pluggable Judge.** Split collection profiles into zero-egress `fast` UI typeahead vs `rag` agent retrieval. Rerank locally (`local_rerank` with query-embedded `Instruct:` steering), or opt specific collections into single-pass Decision Models via LiteLLM's native `POST /v1/decisions` (`gemini/gemini-decision-1`, TypeSafe Jev, or any `/v1/decisions` model) for both **pre-retrieval query routing** (dynamically choosing lexical/hybrid/semantic, recency, 2-hop graph, and judge gating) and **calibrated passage judging**, strictly gated behind admin-only `egress_allowed = true`.
 - **Multi-issuer OIDC + Streamable HTTP MCP.** Verifies JWTs across multiple OIDC issuers with per-collection `read`/`write`/`admin` grants, CORS for direct browser instant-search without static API keys, and a read-only `/mcp` endpoint (`list_collections`, `search`, `get_record`, `get_context`) that accepts standard OIDC Bearer tokens (including externally exchanged RFC 8693 tokens).
 
 ---
@@ -110,9 +110,11 @@ Most teams end up gluing together a separate search cluster, a vector database, 
 |---|---:|---|
 | Benchmark PostgreSQL steady state | **322.6 MiB** | 259,000 synthetic passages + 10 populated BM25 partitions inside a 2 GiB cgroup cap |
 | Split binary table (`passage_bits`) | **68 MB heap** *(189 MB w/ indexes)* | `56 kB` TOAST; fits comfortably inside `shared_buffers = 256MB` |
-| Separate FP16 vector heap (`passage_vectors`) | **675 MB** | Touched only for top-480 exact cosine rescoring |
+| Separate FP16 vector heap (`passage_vectors`) | **675 MB** | Touched only for top-K exact cosine rescoring (default `depth=160`; benchmarked at `480`) |
 | Binary HNSW index storage avoided | **107 MB** | Eliminated along with HNSW build time and filter starvation |
-| Idle Kubernetes pod baseline | **8 MiB Go + 98 MiB PG 18** | Observed via `kubectl top` on an empty cluster before corpus load; external inference excluded |
+| Idle Kubernetes pod baseline | **8–16 MiB Go + 98 MiB PG 18** | Observed via `kubectl top` on an empty cluster before corpus load; external inference excluded |
+
+> **Production PostgreSQL RAM sizing (`pg_textsearch` compaction):** The 259k synthetic benchmark above runs inside a 2 GiB PG container (`322.6 MiB` steady state), and small/medium corpora run comfortably at 2 GiB. For large real-world full-text BM25 corpora whose `pg_textsearch` index exceeds ~1 GB (e.g. 250k–400k full emails or long documents), provision **4 GiB PostgreSQL RAM** (`shared_buffers=512MB`, `effective_cache_size=3GB`, `pg_textsearch.memory_limit=64MB`) so `pg_textsearch`'s background segment compaction has headroom to merge large L1/L2 segments without OOMing.
 
 ### PostgreSQL 18 vector showdown (259,000 synthetic passages · 2 vCPU · 2 GiB RAM)
 
@@ -224,9 +226,10 @@ Configure `judge_provider` (`"local_rerank"`, `"decision"`, `"gemini_decision"`,
 
 Delphi integrates with any LiteLLM-hosted Decision Model (`gemini/gemini-decision-1`, `typesafe/jev-latest`, OpenAI `luna`, etc.) through one unified provider-agnostic client ([`internal/judge/litellm_decision.go`](internal/judge/litellm_decision.go)):
 
-- **Calibrated retrieval judging:** evaluates up to 128 candidate passages in a single forward pass with **zero generated output tokens**, returning calibrated `predicate` probabilities (`0..1`) or rubric `score` ratings.
+- **Single-pass pre-retrieval query routing:** enable `use_router: true` on a collection profile (`PUT /v1/collections/{col}`) to classify each query before retrieval in one `/v1/decisions` call — dynamically selecting `lexical` vs `hybrid` vs `semantic`, turning on recency decay or 2-hop associative graph expansion when needed, and skipping the judge on clear exact-identifier matches. Hybrid queries overlap BM25 execution with query embedding, and router timeouts fail open to the profile's default mode.
+- **Calibrated retrieval judging:** evaluates up to 128 candidate passages in a single forward pass with **zero generated output tokens**, returning calibrated `predicate` probabilities (`0..1`) or rubric `score` ratings. Split collections into a zero-egress `fast` profile (local hybrid + `ids_only` for sub-100ms UI typeahead) and a `rag` profile (routed + judged for AI agents and answer pipelines).
 - **Declarative async `derived.*` auto-taggers:** `PUT /v1/collections/{col}/taggers` classifies newly indexed records in the background (`choice` or `predicate` questions), writing strictly into `records.derived` with rubric/model provenance without ever mutating source fields.
-- **Strict egress boundary:** collections default to `egress_allowed = false`. External judges on non-egress collections — and federated searches requesting an external `global_judge` when any contributing collection has `egress_allowed = false` — are rejected with `422`.
+- **Strict egress boundary:** collections default to `egress_allowed = false`. External routers or judges on non-egress collections — and federated searches requesting an external `global_judge` when any contributing collection has `egress_allowed = false` — are rejected with `422`.
 
 ### Agent RAG, Recommendations, Evals, and Generations
 
@@ -273,7 +276,7 @@ flowchart LR
     MCP["Streamable HTTP /mcp"]
     Auth["Multi-Issuer OIDC + Collection Grants"]
     Search["Hybrid BM25 + Split-Bits + 2-Hop PPR + Recommend"]
-    Judge["Pluggable Judge (local_rerank | LiteLLM /v1/decisions)"]
+    Judge["Pre-Retrieval Router & Judge (local_rerank | LiteLLM /v1/decisions)"]
     Worker["CAS-Leased Worker (P0/P1/P2 Embed · Taggers · Eval)"]
   end
 
@@ -290,7 +293,7 @@ flowchart LR
 ## Deployment
 
 - **Docker Compose (local dev):** [`docker-compose.yml`](docker-compose.yml) builds both Delphi and PostgreSQL 18 (`pgvector` + `pg_textsearch 1.6.1`).
-- **Kubernetes + CloudNativePG:** [`chart/`](chart/) ships a hardened non-root (`UID 65532`, read-only rootfs, dropped capabilities) Helm chart, and [`ops/postgres/Dockerfile`](ops/postgres/Dockerfile) builds a checksum-pinned CloudNativePG PostgreSQL 18 image with `pgvector` and `pg_textsearch 1.6.1`.
+- **Kubernetes + CloudNativePG:** [`chart/`](chart/) ships a hardened non-root (`UID 65532`, read-only rootfs, dropped capabilities) Helm chart, and [`ops/postgres/Dockerfile`](ops/postgres/Dockerfile) builds a checksum-pinned CloudNativePG PostgreSQL 18 image with `pgvector` and `pg_textsearch 1.6.1`. Size PostgreSQL at `2 GiB` RAM for small/medium corpora, or `4 GiB` (`shared_buffers=512MB`, `pg_textsearch.memory_limit=64MB`) when hosting `1+ GB` `pg_textsearch` BM25 indexes (e.g. 250k+ full-text emails) to give background segment compaction ample headroom.
 
 <details>
 <summary><strong>Environment variables (binary defaults vs Docker Compose overrides)</strong></summary>
