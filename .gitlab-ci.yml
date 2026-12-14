@@ -14,10 +14,14 @@ include:
       command: |
         nix develop --command bash -c '
           set -euo pipefail
+          mkdir -p "$CI_PROJECT_DIR/.gotmp" "$CI_PROJECT_DIR/.gocache"
+          trap '\''rm -rf "$CI_PROJECT_DIR/.gotmp" "$CI_PROJECT_DIR/.gocache"'\'' EXIT
+          export GOTMPDIR="$CI_PROJECT_DIR/.gotmp"
+          export GOCACHE="$CI_PROJECT_DIR/.gocache"
           go vet ./...
           go test -race $(go list ./... | grep -v /internal/e2e)
-          go run ./cmd/delphi --dump-openapi-30 /tmp/openapi-3.0.json
-          diff -u api/openapi-3.0.json /tmp/openapi-3.0.json
+          go run ./cmd/delphi --dump-openapi-30 "$GOTMPDIR/openapi-3.0.json"
+          diff -u api/openapi-3.0.json "$GOTMPDIR/openapi-3.0.json"
           gitleaks detect --no-banner --redact
         '
   - component: $CI_SERVER_FQDN/so/ci-templates/helm-chart@1
@@ -39,7 +43,7 @@ include:
       digest_var: DELPHI_POSTGRES_TEST_IMAGE
       rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-          changes: [ops/postgres/**/*, .gitlab-ci.yml]
+          changes: [ops/postgres/**/*]
         - if: $CI_COMMIT_TAG
         - if: $CI_PIPELINE_SOURCE == "merge_request_event"
           changes: [ops/postgres/**/*]
@@ -66,7 +70,7 @@ include:
       needs: [check:go-and-openapi, test:e2e]
       rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-          changes: [ops/postgres/**/*, .gitlab-ci.yml]
+          changes: [ops/postgres/**/*]
         - if: $CI_COMMIT_TAG
         - if: $CI_PIPELINE_SOURCE == "merge_request_event"
           changes: [ops/postgres/**/*]
