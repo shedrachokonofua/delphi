@@ -355,29 +355,32 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 		}
 	}
 
-	// Build chunks (explicit or deterministic auto-chunker)
+	// Build chunks (skip auto-chunking when skip_embedding=true and caller didn't supply explicit chunks,
+	// avoiding duplicate passages + passages BM25 index storage for record-only lexical corpora like bulk mail).
 	var chunks []Chunk
-	if in.Chunking == "explicit" || len(in.Chunks) > 0 {
-		for idx, c := range in.Chunks {
-			cid := c.ChunkID
-			if cid == "" {
-				cid = fmt.Sprintf("c%d", idx)
+	if !in.SkipEmbedding || len(in.Chunks) > 0 {
+		if in.Chunking == "explicit" || len(in.Chunks) > 0 {
+			for idx, c := range in.Chunks {
+				cid := c.ChunkID
+				if cid == "" {
+					cid = fmt.Sprintf("c%d", idx)
+				}
+				prov := c.Provenance
+				if prov == nil {
+					prov = map[string]string{}
+				}
+				chunks = append(chunks, Chunk{
+					ChunkIndex: idx,
+					ChunkID:    cid,
+					Text:       c.Text,
+					TokenCount: EstimateTokens(c.Text),
+					InputHash:  ComputeChunkInputHash(embedModel, titleStr, c.Text),
+					Provenance: prov,
+				})
 			}
-			prov := c.Provenance
-			if prov == nil {
-				prov = map[string]string{}
-			}
-			chunks = append(chunks, Chunk{
-				ChunkIndex: idx,
-				ChunkID:    cid,
-				Text:       c.Text,
-				TokenCount: EstimateTokens(c.Text),
-				InputHash:  ComputeChunkInputHash(embedModel, titleStr, c.Text),
-				Provenance: prov,
-			})
+		} else {
+			chunks = ChunkText(embedModel, titleStr, bodyStr)
 		}
-	} else {
-		chunks = ChunkText(embedModel, titleStr, bodyStr)
 	}
 
 	// Upsert record row

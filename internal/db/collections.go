@@ -122,7 +122,7 @@ func (c *Collection) ResolveProfile(name string) (string, QueryProfile, error) {
 		p.RRFK = 60
 	}
 	if p.BinaryDepth <= 0 {
-		p.BinaryDepth = 480
+		p.BinaryDepth = 160
 	}
 	if p.ExactCrossover <= 0 {
 		p.ExactCrossover = 5000

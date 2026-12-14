@@ -199,6 +199,7 @@ type candItem struct {
 	provenance   map[string]string
 	groupVal     string
 	occurredAt   *time.Time
+	hydrated     bool
 	lexRank      int
 	lexBM25      float64
 	hasLex       bool
@@ -445,11 +446,13 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 		}()
 	}
 
-	// --- Leg 1: Lexical BM25 (pg_textsearch 1.6.1, force_custom_plan) ---
+	candLimit := max(40, min(120, max(limit*4, prof.JudgeMaxCand*2)))
+
+	// --- Leg 1: Lexical BM25 (pg_textsearch 1.6.1, force_custom_plan, index-score reuse, 2-phase hydration) ---
 	if (mode == "hybrid" || mode == "lexical") && len(queries) > 0 {
 		tLex := time.Now()
 		for _, q := range queries {
-			ids, err := e.runLexicalLeg(ctx, col, target, q, rootFilter, req.Refinements, req.AsOf, cands)
+			ids, err := e.runLexicalLeg(ctx, col, target, q, candLimit, rootFilter, req.Refinements, req.AsOf, cands)
 			if err != nil {
 				if embedRanAsync {
 					embedWG.Wait()
@@ -489,7 +492,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 		if len(qVecs) > 0 {
 			tVec := time.Now()
 			for _, qv := range qVecs {
-				ids, vpath, err := e.runVectorLeg(ctx, col, prof, qv, req.SimilarTo, rootFilter, req.Refinements, req.AsOf, cands)
+				ids, vpath, err := e.runVectorLeg(ctx, col, prof, qv, candLimit, req.SimilarTo, rootFilter, req.Refinements, req.AsOf, cands)
 				if err != nil {
 					return nil, fmt.Errorf("vector leg: %w", err)
 				}
@@ -565,6 +568,28 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 		execInfo.TimingGraphMs = int(time.Since(tGraph).Milliseconds())
 	}
 
+	// --- Two-Phase PK Hydration (fetch TOASTed text & fields ONLY for top winners, not all 120-240 candidates!) ---
+	if len(ordered) > 0 {
+		hydrateN := limit
+		if req.GroupBy != nil || target == "records" {
+			hydrateN = max(hydrateN, limit*3)
+		}
+		if activeJudge != nil && len(queries) > 0 && view != "ids_only" {
+			jc := prof.JudgeMaxCand
+			if req.Judge != nil && req.Judge.MaxCandidates > 0 {
+				jc = min(req.Judge.MaxCandidates, prof.JudgeMaxCand)
+			}
+			hydrateN = max(hydrateN, jc)
+		}
+		if hydrateN > len(ordered) {
+			hydrateN = len(ordered)
+		}
+		needText := view != "ids_only"
+		if err := e.hydrateCandidates(ctx, col, ordered[:hydrateN], needText); err != nil {
+			return nil, fmt.Errorf("hydrate candidates: %w", err)
+		}
+	}
+
 	// --- Pluggable Judge Stage (DB connections already released back to pool!) ---
 	if activeJudge != nil && len(ordered) > 0 && len(queries) > 0 && view != "ids_only" {
 		jReq := judge.ScoreRequest{
@@ -592,7 +617,11 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 				jReq.DeadlineMs = min(req.Judge.DeadlineMs, prof.JudgeDeadlineMs)
 			}
 		}
-		for _, c := range ordered {
+		judgeSlice := ordered
+		if len(judgeSlice) > jReq.MaxCandidates {
+			judgeSlice = judgeSlice[:jReq.MaxCandidates]
+		}
+		for _, c := range judgeSlice {
 			txt := c.text
 			if c.title != nil && *c.title != "" {
 				txt = *c.title + "\n" + txt
@@ -705,6 +734,11 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 	if len(ordered) > limit {
 		ordered = ordered[:limit]
 	}
+	if len(ordered) > 0 {
+		if err := e.hydrateCandidates(ctx, col, ordered, view != "ids_only"); err != nil {
+			return nil, fmt.Errorf("hydrate final hits: %w", err)
+		}
+	}
 	if len(ordered) == 0 && !execInfo.Degraded {
 		execInfo.Outcome = "no_hits"
 	}
@@ -788,6 +822,7 @@ func (e *Engine) runLexicalLeg(
 	ctx context.Context,
 	col *db.Collection,
 	target, query string,
+	candLimit int,
 	rootFilter *filter.Node,
 	refinements map[string][]string,
 	asOf *time.Time,
@@ -807,26 +842,27 @@ func (e *Engine) runLexicalLeg(
 	}
 	args := append([]any{query}, compiled.Args...)
 
+	// CRITICAL pg_textsearch optimization: SELECT the exact same `<@>` expression as ORDER BY
+	// (NO unary minus in SQL!) and omit TOASTed body/chunk_text/fields so Postgres reuses the
+	// BM25 index score directly instead of detoasting & re-tokenizing every document (100x+ faster!).
 	var q string
 	if target == "records" {
 		q = fmt.Sprintf(`
-			SELECT r.id, 0::bigint, r.external_id, NULL::text, r.version, r.title, COALESCE(r.body,''), 0,
-			       r.fields, '{}'::jsonb, COALESCE(r.group_key,''), r.occurred_at,
-			       -(r.body <@> to_bm25query($1, '%s')) AS bm25
+			SELECT r.id, 0::bigint, r.external_id, r.version, COALESCE(r.group_key,''), r.occurred_at,
+			       r.body <@> to_bm25query($1, '%s') AS neg_bm25
 			FROM %s r
 			WHERE NOT r.deleted AND r.body IS NOT NULL AND (%s)
 			ORDER BY r.body <@> to_bm25query($1, '%s')
-			LIMIT 120`, col.RecordsBM25Idx(), col.RecordsTable(), compiled.SQL, col.RecordsBM25Idx())
+			LIMIT %d`, col.RecordsBM25Idx(), col.RecordsTable(), compiled.SQL, col.RecordsBM25Idx(), candLimit)
 	} else {
 		q = fmt.Sprintf(`
-			SELECT r.id, p.id, r.external_id, p.chunk_id, r.version, r.title, p.chunk_text, p.token_count,
-			       r.fields, p.provenance, COALESCE(r.group_key,''), r.occurred_at,
-			       -(p.chunk_text <@> to_bm25query($1, '%s')) AS bm25
+			SELECT r.id, p.id, r.external_id, r.version, COALESCE(r.group_key,''), r.occurred_at,
+			       p.chunk_text <@> to_bm25query($1, '%s') AS neg_bm25
 			FROM %s p
 			JOIN %s r ON r.id = p.record_id
 			WHERE NOT r.deleted AND (%s)
 			ORDER BY p.chunk_text <@> to_bm25query($1, '%s')
-			LIMIT 120`, col.PassagesBM25Idx(), col.PassagesTable(), col.RecordsTable(), compiled.SQL, col.PassagesBM25Idx())
+			LIMIT %d`, col.PassagesBM25Idx(), col.PassagesTable(), col.RecordsTable(), compiled.SQL, col.PassagesBM25Idx(), candLimit)
 	}
 
 	rows, err := tx.Query(ctx, q, args...)
@@ -839,15 +875,13 @@ func (e *Engine) runLexicalLeg(
 	rank := 0
 	for rows.Next() {
 		var recID, pasID, ver int64
-		var extID, text, grpVal string
-		var chunkID, title *string
-		var tokCnt int
-		var fieldsRaw, provRaw []byte
+		var extID, grpVal string
 		var occ *time.Time
-		var bm25 float64
-		if err := rows.Scan(&recID, &pasID, &extID, &chunkID, &ver, &title, &text, &tokCnt, &fieldsRaw, &provRaw, &grpVal, &occ, &bm25); err != nil {
+		var negBM25 float64
+		if err := rows.Scan(&recID, &pasID, &extID, &ver, &grpVal, &occ, &negBM25); err != nil {
 			return nil, err
 		}
+		bm25 := -negBM25
 		if bm25 <= 0 {
 			continue
 		}
@@ -858,14 +892,9 @@ func (e *Engine) runLexicalLeg(
 		}
 		c, ok := cands[key]
 		if !ok {
-			flds := map[string]string{}
-			prov := map[string]string{}
-			_ = json.Unmarshal(fieldsRaw, &flds)
-			_ = json.Unmarshal(provRaw, &prov)
 			c = &candItem{
-				key: key, recordID: recID, passageID: pasID, externalID: extID, chunkID: chunkID,
-				version: ver, title: title, text: text, tokenCount: tokCnt,
-				fields: flds, provenance: prov, groupVal: grpVal, occurredAt: occ,
+				key: key, recordID: recID, passageID: pasID, externalID: extID,
+				version: ver, groupVal: grpVal, occurredAt: occ,
 			}
 			cands[key] = c
 		}
@@ -884,6 +913,7 @@ func (e *Engine) runVectorLeg(
 	col *db.Collection,
 	prof db.QueryProfile,
 	queryVec []float32,
+	candLimit int,
 	sim *SimilarToSpec,
 	rootFilter *filter.Node,
 	refinements map[string][]string,
@@ -899,7 +929,7 @@ func (e *Engine) runVectorLeg(
 	hv := pgvector.NewHalfVector(queryVec)
 	depth := prof.BinaryDepth
 	if depth <= 0 {
-		depth = 480
+		depth = 160
 	}
 
 	// Exclude self for similar_to if requested
@@ -912,8 +942,8 @@ func (e *Engine) runVectorLeg(
 		extraArgs = append(extraArgs, sim.RecordExternalID)
 	}
 
-	// M0 Winner: Physically split passage_bits (68MB, fits in shared_buffers) -> PK rescore on passage_vectors!
-	// Zero HNSW! Uses B-tree/GIN when selective, sequential bit scan when broad.
+	// M0 Winner: Physically split passage_bits (fits in shared_buffers) -> PK rescore on passage_vectors!
+	// Zero HNSW! Two-phase hydration avoids reading TOASTed chunk_text/fields for discarded candidates.
 	fromBits := fmt.Sprintf("FROM %s b", col.BitsTable())
 	if compiled.NeedsRecordsJoin {
 		fromBits = fmt.Sprintf("FROM %s b JOIN %s r ON r.id = b.record_id", col.BitsTable(), col.RecordsTable())
@@ -921,29 +951,27 @@ func (e *Engine) runVectorLeg(
 
 	sql := fmt.Sprintf(`
 		WITH cand AS MATERIALIZED (
-			SELECT b.passage_id
+			SELECT b.passage_id, b.record_id
 			%s
 			WHERE (%s)%s
 			ORDER BY b.bits <~> $1::bit(1024)
 			LIMIT $3
 		),
 		rescored AS (
-			SELECT v.passage_id, (1.0 - (v.embedding <=> $2)) AS cosine
+			SELECT c.record_id, v.passage_id, (1.0 - (v.embedding <=> $2)) AS cosine
 			FROM cand c
 			JOIN %s v ON v.generation_id = %d AND v.passage_id = c.passage_id
 			ORDER BY v.embedding <=> $2
-			LIMIT 120
+			LIMIT %d
 		)
-		SELECT r.id, p.id, r.external_id, p.chunk_id, r.version, r.title, p.chunk_text, p.token_count,
-		       r.fields, p.provenance, COALESCE(r.group_key,''), r.occurred_at, rs.cosine
+		SELECT r.id, rs.passage_id, r.external_id, r.version, COALESCE(r.group_key,''), r.occurred_at, rs.cosine
 		FROM rescored rs
-		JOIN %s p ON p.id = rs.passage_id
-		JOIN %s r ON r.id = p.record_id
+		JOIN %s r ON r.id = rs.record_id
 		WHERE NOT r.deleted
 		ORDER BY rs.cosine DESC`,
 		fromBits, compiled.SQL, extraWhere,
-		col.VectorsTable(), col.ActiveGeneration,
-		col.PassagesTable(), col.RecordsTable(),
+		col.VectorsTable(), col.ActiveGeneration, candLimit,
+		col.RecordsTable(),
 	)
 
 	args := append([]any{bitsStr, hv, depth}, compiled.Args...)
@@ -959,27 +987,19 @@ func (e *Engine) runVectorLeg(
 	rank := 0
 	for rows.Next() {
 		var recID, pasID, ver int64
-		var extID, text, grpVal string
-		var chunkID, title *string
-		var tokCnt int
-		var fieldsRaw, provRaw []byte
+		var extID, grpVal string
 		var occ *time.Time
 		var cosine float64
-		if err := rows.Scan(&recID, &pasID, &extID, &chunkID, &ver, &title, &text, &tokCnt, &fieldsRaw, &provRaw, &grpVal, &occ, &cosine); err != nil {
+		if err := rows.Scan(&recID, &pasID, &extID, &ver, &grpVal, &occ, &cosine); err != nil {
 			return nil, "split_bits_exact", err
 		}
 		rank++
 		key := fmt.Sprintf("p:%d", pasID)
 		c, ok := cands[key]
 		if !ok {
-			flds := map[string]string{}
-			prov := map[string]string{}
-			_ = json.Unmarshal(fieldsRaw, &flds)
-			_ = json.Unmarshal(provRaw, &prov)
 			c = &candItem{
-				key: key, recordID: recID, passageID: pasID, externalID: extID, chunkID: chunkID,
-				version: ver, title: title, text: text, tokenCount: tokCnt,
-				fields: flds, provenance: prov, groupVal: grpVal, occurredAt: occ,
+				key: key, recordID: recID, passageID: pasID, externalID: extID,
+				version: ver, groupVal: grpVal, occurredAt: occ,
 			}
 			cands[key] = c
 		}
@@ -991,6 +1011,126 @@ func (e *Engine) runVectorLeg(
 		ids = append(ids, key)
 	}
 	return ids, "split_bits_exact", rows.Err()
+}
+
+// hydrateCandidates batch-fetches title, fields, provenance, and (when needText) body/chunk_text
+// strictly for the top post-RRF candidates via PK ANY($1) lookups.
+func (e *Engine) hydrateCandidates(ctx context.Context, col *db.Collection, items []*candItem, needText bool) error {
+	recIDSet := map[int64]bool{}
+	pasIDSet := map[int64]bool{}
+	needRecBody := false
+	for _, c := range items {
+		if c.hydrated {
+			continue
+		}
+		recIDSet[c.recordID] = true
+		if c.passageID > 0 {
+			pasIDSet[c.passageID] = true
+		} else if needText {
+			needRecBody = true
+		}
+	}
+	if len(recIDSet) == 0 {
+		return nil
+	}
+
+	recIDs := make([]int64, 0, len(recIDSet))
+	for id := range recIDSet {
+		recIDs = append(recIDs, id)
+	}
+	type recMeta struct {
+		title  *string
+		body   string
+		fields map[string]string
+	}
+	recMap := make(map[int64]recMeta, len(recIDs))
+	bodyCol := "''"
+	if needRecBody {
+		bodyCol = "COALESCE(body,'')"
+	}
+	rRows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
+		SELECT id, title, %s, fields
+		FROM %s
+		WHERE id = ANY($1)`, bodyCol, col.RecordsTable()), recIDs)
+	if err != nil {
+		return err
+	}
+	for rRows.Next() {
+		var id int64
+		var title *string
+		var body string
+		var fieldsRaw []byte
+		if err := rRows.Scan(&id, &title, &body, &fieldsRaw); err == nil {
+			flds := map[string]string{}
+			_ = json.Unmarshal(fieldsRaw, &flds)
+			recMap[id] = recMeta{title: title, body: body, fields: flds}
+		}
+	}
+	rRows.Close()
+
+	type pasMeta struct {
+		chunkID    *string
+		text       string
+		tokenCount int
+		provenance map[string]string
+	}
+	pasMap := make(map[int64]pasMeta, len(pasIDSet))
+	if len(pasIDSet) > 0 {
+		pasIDs := make([]int64, 0, len(pasIDSet))
+		for id := range pasIDSet {
+			pasIDs = append(pasIDs, id)
+		}
+		textCol := "''"
+		if needText {
+			textCol = "chunk_text"
+		}
+		pRows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
+			SELECT id, chunk_id, %s, token_count, provenance
+			FROM %s
+			WHERE id = ANY($1)`, textCol, col.PassagesTable()), pasIDs)
+		if err != nil {
+			return err
+		}
+		for pRows.Next() {
+			var id int64
+			var chunkID *string
+			var txt string
+			var tokCnt int
+			var provRaw []byte
+			if err := pRows.Scan(&id, &chunkID, &txt, &tokCnt, &provRaw); err == nil {
+				prov := map[string]string{}
+				_ = json.Unmarshal(provRaw, &prov)
+				pasMap[id] = pasMeta{chunkID: chunkID, text: txt, tokenCount: tokCnt, provenance: prov}
+			}
+		}
+		pRows.Close()
+	}
+
+	for _, c := range items {
+		if c.hydrated {
+			continue
+		}
+		if rm, ok := recMap[c.recordID]; ok {
+			c.title = rm.title
+			c.fields = rm.fields
+			if c.passageID == 0 {
+				c.text = rm.body
+				if c.provenance == nil {
+					c.provenance = map[string]string{}
+				}
+			}
+		}
+		if c.passageID > 0 {
+			if pm, ok := pasMap[c.passageID]; ok {
+				c.chunkID = pm.chunkID
+				c.text = pm.text
+				c.tokenCount = pm.tokenCount
+				c.provenance = pm.provenance
+			}
+		}
+		c.hydrated = true
+	}
+	return nil
 }
 
 func (e *Engine) loadSimilarVector(ctx context.Context, col *db.Collection, externalID string) ([]float32, error) {
@@ -1133,7 +1273,7 @@ func (e *Engine) applyGraphPPR(ctx context.Context, col *db.Collection, g *Graph
 						key: key, recordID: recID, externalID: extID, version: ver,
 						title: title, text: body, tokenCount: ingest.EstimateTokens(body),
 						fields: flds, provenance: map[string]string{"source": "graph_ppr"},
-						groupVal: grpVal, occurredAt: occ, graphBoost: gb, finalScore: gb,
+						groupVal: grpVal, occurredAt: occ, hydrated: true, graphBoost: gb, finalScore: gb,
 					}
 				}
 			}
