@@ -189,6 +189,7 @@ func (j *LiteLLMDecisionJudge) Score(ctx context.Context, req ScoreRequest) (*Sc
 	inputBuf.WriteString("\n\nCandidate Passages:\n")
 
 	questions := make([]map[string]any, 0, min(len(req.Candidates), maxCand))
+	qNameToKey := make(map[string]string, min(len(req.Candidates), maxCand))
 	for _, c := range req.Candidates {
 		if len(budgeted) >= maxCand {
 			break
@@ -203,12 +204,14 @@ func (j *LiteLLMDecisionJudge) Score(ctx context.Context, req ScoreRequest) (*Sc
 		usedTokens += ct
 		idx := len(budgeted)
 		budgeted = append(budgeted, c)
+		qName := fmt.Sprintf("p_%d", idx)
+		qNameToKey[qName] = c.Key
 		fmt.Fprintf(&inputBuf, "[P%d]\n%s\n\n", idx, c.Text)
 
 		if req.Mode == "rubric" {
 			questions = append(questions, map[string]any{
 				"type":         "score",
-				"name":         c.Key,
+				"name":         qName,
 				"instructions": fmt.Sprintf("Rate how strongly passage [P%d] matches the query and criteria.", idx),
 				"levels": []map[string]string{
 					{"label": "irrelevant"},
@@ -222,7 +225,7 @@ func (j *LiteLLMDecisionJudge) Score(ctx context.Context, req ScoreRequest) (*Sc
 		} else {
 			questions = append(questions, map[string]any{
 				"type":         "predicate",
-				"name":         c.Key,
+				"name":         qName,
 				"instructions": fmt.Sprintf("Does passage [P%d] contain concrete evidence relevant to the query and criteria?", idx),
 			})
 		}
@@ -238,8 +241,12 @@ func (j *LiteLLMDecisionJudge) Score(ctx context.Context, req ScoreRequest) (*Sc
 
 	scores := make(map[string]ScoreItem, len(parsed.Answers))
 	for i, a := range parsed.Answers {
-		key := a.Name
-		if key == "" && i < len(budgeted) {
+		key := ""
+		if orig, ok := qNameToKey[a.Name]; ok {
+			key = orig
+		} else if a.Name != "" {
+			key = a.Name
+		} else if i < len(budgeted) {
 			key = budgeted[i].Key
 		}
 		if req.Mode == "rubric" || a.Type == "score" {
