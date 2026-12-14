@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -468,6 +469,44 @@ type Freshness struct {
 	GenerationCoverage float64
 }
 
+// InvalidateFreshness clears cached passage/bits coverage counts for a collection after mutations.
+func (s *Store) InvalidateFreshness(colID int) {
+	if s == nil {
+		return
+	}
+	prefix := fmt.Sprintf("c%d:", colID)
+	s.freshMu.Lock()
+	for k := range s.freshCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.freshCache, k)
+		}
+	}
+	s.freshMu.Unlock()
+}
+
+// GetGenerationLiteLLMModel returns the immutable litellm_model for a generation, cached in memory.
+func (s *Store) GetGenerationLiteLLMModel(ctx context.Context, genID int64) string {
+	s.genModelMu.RLock()
+	if m, ok := s.genModelCache[genID]; ok {
+		s.genModelMu.RUnlock()
+		return m
+	}
+	s.genModelMu.RUnlock()
+
+	var m string
+	_ = s.Pool.QueryRow(ctx, `SELECT litellm_model FROM embedding_generations WHERE id = $1`, genID).Scan(&m)
+	if m == "" {
+		m = "qwen3-embedding:0.6b"
+	}
+	s.genModelMu.Lock()
+	if s.genModelCache == nil {
+		s.genModelCache = map[int64]string{}
+	}
+	s.genModelCache[genID] = m
+	s.genModelMu.Unlock()
+	return m
+}
+
 func (s *Store) GetFreshness(ctx context.Context, col *Collection) (Freshness, error) {
 	var f Freshness
 	f.IndexedWriteSeq = col.WriteSeq
@@ -475,6 +514,18 @@ func (s *Store) GetFreshness(ctx context.Context, col *Collection) (Freshness, e
 	if err := s.Pool.QueryRow(ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM delphi_write_seq`).Scan(&seqVal); err == nil && seqVal > f.IndexedWriteSeq {
 		f.IndexedWriteSeq = seqVal
 	}
+
+	cacheKey := fmt.Sprintf("c%d:g%d", col.ID, col.ActiveGeneration)
+	now := time.Now()
+	s.freshMu.RLock()
+	if ent, ok := s.freshCache[cacheKey]; ok && now.Before(ent.expiresAt) {
+		s.freshMu.RUnlock()
+		f.PendingEmbedJobs = ent.pendingEmbedJobs
+		f.GenerationCoverage = ent.generationCoverage
+		return f, nil
+	}
+	s.freshMu.RUnlock()
+
 	if err := s.Pool.QueryRow(ctx, `
 		SELECT count(*) FROM jobs
 		WHERE collection_id = $1 AND job_kind = 'embed' AND status IN ('pending', 'processing')`,
@@ -492,6 +543,21 @@ func (s *Store) GetFreshness(ctx context.Context, col *Collection) (Freshness, e
 		if f.GenerationCoverage > 1.0 {
 			f.GenerationCoverage = 1.0
 		}
+	}
+
+	// Only cache coverage counts when the embed queue is quiet (5s TTL), avoiding two full-table
+	// count(*) scans per search while staying immediately accurate during active embedding.
+	if f.PendingEmbedJobs == 0 {
+		s.freshMu.Lock()
+		if s.freshCache == nil {
+			s.freshCache = map[string]freshnessCacheEntry{}
+		}
+		s.freshCache[cacheKey] = freshnessCacheEntry{
+			pendingEmbedJobs:   0,
+			generationCoverage: f.GenerationCoverage,
+			expiresAt:          now.Add(5 * time.Second),
+		}
+		s.freshMu.Unlock()
 	}
 	return f, nil
 }

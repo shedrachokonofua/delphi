@@ -241,6 +241,7 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	s.Store.InvalidateFreshness(col.ID)
 	if publish && s.Publisher != nil {
 		s.Publisher.PublishRecordIndexed(ev)
 	}
@@ -330,6 +331,7 @@ func (s *Service) BatchUpsertRecords(ctx context.Context, col *db.Collection, it
 	}
 
 	if pendingEvents, err := tryBatch(); err == nil {
+		s.Store.InvalidateFreshness(col.ID)
 		if s.Publisher != nil {
 			for _, ev := range pendingEvents {
 				s.Publisher.PublishRecordIndexed(ev)

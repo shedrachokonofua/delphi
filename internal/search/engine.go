@@ -170,9 +170,11 @@ type Response struct {
 }
 
 type Engine struct {
-	Store     *db.Store
-	Scheduler *worker.Scheduler
-	Judges    map[string]judge.Judge
+	Store      *db.Store
+	Scheduler  *worker.Scheduler
+	Judges     map[string]judge.Judge
+	embedCache *ttlLRU[string, []float32]
+	routeCache *ttlLRU[string, *judge.RouteDecision]
 }
 
 func NewEngine(store *db.Store, sched *worker.Scheduler, judges ...judge.Judge) *Engine {
@@ -182,7 +184,13 @@ func NewEngine(store *db.Store, sched *worker.Scheduler, judges ...judge.Judge) 
 			jm[j.Name()] = j
 		}
 	}
-	return &Engine{Store: store, Scheduler: sched, Judges: jm}
+	return &Engine{
+		Store:      store,
+		Scheduler:  sched,
+		Judges:     jm,
+		embedCache: newTTLLRU[string, []float32](1024, 15*time.Minute),
+		routeCache: newTTLLRU[string, *judge.RouteDecision](512, 10*time.Minute),
+	}
 }
 
 type candItem struct {
@@ -308,13 +316,19 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 	effGraph := req.Graph
 	skippedJudge := false
 
-	// --- Optional Pre-Retrieval Query Routing (single 0-output-token Decision Model pass) ---
+	// --- Optional Pre-Retrieval Query Routing + Speculative Parallel Retrieval ---
+	// When routing is enabled, run the cloud /v1/decisions route call in parallel with
+	// lexical BM25 and (query_embed -> vector) using isolated per-leg candidate maps,
+	// hiding the entire 50-430ms retrieval stage behind the ~300ms route RTT while
+	// applying 100% of the router's exact decision afterward (cancelling any unused leg).
 	wantRoute := (prof.RouterProvider != "" && prof.RouterProvider != "none")
 	if req.Route != nil {
 		wantRoute = *req.Route
 	}
+	var activeRouter judge.Router
+	routerName := ""
 	if wantRoute && len(queries) > 0 && req.SimilarTo == nil && len(req.Sort) == 0 {
-		routerName := prof.RouterProvider
+		routerName = prof.RouterProvider
 		if routerName == "" || routerName == "none" {
 			routerName = "decision"
 		}
@@ -322,85 +336,197 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 			if rj.RequiresEgress() && !col.EgressAllowed {
 				return nil, fmt.Errorf("%w: collection %s has egress_allowed=false for router %s", ErrBadRequest, col.Name, rj.Name())
 			}
-			tRoute := time.Now()
-			dec, rerr := rj.Route(ctx, judge.RouteRequest{
-				CollectionName:        col.Name,
-				CollectionDescription: col.Description,
-				Query:                 queries[0],
-				DeadlineMs:            prof.RouterDeadlineMs,
-			})
-			execInfo.TimingRouteMs = int(time.Since(tRoute).Milliseconds())
-			if rerr != nil {
-				// Fail-open to static profile defaults on router timeout/transient error.
-				execInfo.Degraded = true
-				reason := "router_unavailable"
-				execInfo.DegradedReason = &reason
-			} else if dec != nil {
-				if dec.LatencyMs > 0 {
-					execInfo.TimingRouteMs = dec.LatencyMs
-				}
-				// Override retrieval mode only when caller did not explicitly pin req.Mode.
-				if req.Mode == "" {
-					switch {
-					case dec.Strategy == "lexical" && dec.StrategyConfidence >= 0.65:
-						mode = "lexical"
-					case dec.Strategy == "semantic" && dec.StrategyConfidence >= 0.70:
-						// Only drop lexical leg when corpus is well-embedded (>=90% coverage).
-						if fr, ferr := e.Store.GetFreshness(ctx, col); ferr == nil && fr.GenerationCoverage >= 0.90 {
-							mode = "semantic"
-						} else {
-							mode = "hybrid"
-						}
-					default:
-						mode = "hybrid"
-					}
-					execInfo.Mode = mode
-				}
-				// Dynamic recency boost for time-sensitive queries.
-				if dec.NeedsRecencyProb >= 0.65 {
-					rw := prof.RouterRecencyWeight
-					if rw <= 0 {
-						rw = 0.18
-					}
-					if rw > effRecencyWeight {
-						effRecencyWeight = rw
-					}
-					if effRecencyHalfLife == "" {
-						effRecencyHalfLife = "30d"
-					}
-				}
-				// Dynamic associative graph expansion when profile enables RouterGraphHops.
-				appliedGraph := effGraph != nil && effGraph.Hops > 0
-				if (effGraph == nil || effGraph.Hops == 0) && dec.NeedsGraphProb >= 0.65 && prof.RouterGraphHops > 0 {
-					hops := prof.RouterGraphHops
-					if hops > 2 {
-						hops = 2
-					}
-					effGraph = &GraphSpec{Hops: hops, PPRAlpha: 0.15, Boost: 0.25}
-					appliedGraph = true
-				}
-				// Adaptive judge skipping on straightforward lookups when caller did not explicitly request judge overrides.
-				canSkipJudge := prof.RouterSkipJudge == nil || *prof.RouterSkipJudge
-				if activeJudge != nil && canSkipJudge && req.Judge == nil && dec.NeedsJudgeProb < 0.45 {
-					activeJudge = nil
-					skippedJudge = true
-				}
-				execInfo.Routing = &RoutingInfo{
-					Provider:             dec.Provider,
-					ModelRev:             dec.ModelRev,
-					Strategy:             dec.Strategy,
-					StrategyConfidence:   dec.StrategyConfidence,
-					NeedsRecencyProb:     dec.NeedsRecencyProb,
-					NeedsGraphProb:       dec.NeedsGraphProb,
-					NeedsJudgeProb:       dec.NeedsJudgeProb,
-					AppliedMode:          mode,
-					AppliedRecencyWeight: effRecencyWeight,
-					AppliedGraph:         appliedGraph,
-					SkippedJudge:         skippedJudge,
-				}
-			}
+			activeRouter = rj
 		} else if req.Route != nil && *req.Route {
 			return nil, fmt.Errorf("%w: unknown router provider %q", ErrBadRequest, routerName)
+		}
+	}
+
+	candLimit := max(40, min(120, max(limit*4, prof.JudgeMaxCand*2)))
+
+	// Determine which legs can run speculatively in parallel right now.
+	specLex := len(queries) > 0 && (mode == "hybrid" || mode == "lexical" || (activeRouter != nil && req.Mode == ""))
+	specVec := req.SimilarTo == nil && len(queries) > 0 && e.Scheduler != nil && (mode == "hybrid" || mode == "semantic" || (activeRouter != nil && req.Mode == ""))
+
+	// Launch Goroutine 0: Pre-retrieval Decision Router (with pure profile-versioned LRU cache).
+	var (
+		routeDec   *judge.RouteDecision
+		routeErr   error
+		routeDurMs int
+		routeWG    sync.WaitGroup
+	)
+	if activeRouter != nil {
+		routeCacheKey := col.Name + "\x00" + strconv.Itoa(col.ProfileVersion) + "\x00" + routerName + "\x00" + col.Description + "\x00" + queries[0]
+		if cached, ok := e.routeCache.Get(routeCacheKey); ok {
+			routeDec = cached
+			routeDurMs = 0
+		} else {
+			routeWG.Add(1)
+			go func() {
+				defer routeWG.Done()
+				tRoute := time.Now()
+				dec, rerr := activeRouter.Route(ctx, judge.RouteRequest{
+					CollectionName:        col.Name,
+					CollectionDescription: col.Description,
+					Query:                 queries[0],
+					DeadlineMs:            prof.RouterDeadlineMs,
+				})
+				routeDurMs = int(time.Since(tRoute).Milliseconds())
+				routeDec = dec
+				routeErr = rerr
+				if rerr == nil && dec != nil {
+					if dec.LatencyMs > 0 {
+						routeDurMs = dec.LatencyMs
+					}
+					e.routeCache.Set(routeCacheKey, dec)
+				}
+			}()
+		}
+	}
+
+	// Launch Goroutine 1: Lexical BM25 into its own isolated map.
+	lexCtx, lexCancel := context.WithCancel(ctx)
+	defer lexCancel()
+	lexCands := map[string]*candItem{}
+	var (
+		lexList  [][]string
+		lexErr   error
+		lexDurMs int
+		lexWG    sync.WaitGroup
+	)
+	if specLex {
+		lexWG.Add(1)
+		go func() {
+			defer lexWG.Done()
+			tLex := time.Now()
+			for _, q := range queries {
+				ids, err := e.runLexicalLeg(lexCtx, col, target, q, candLimit, rootFilter, req.Refinements, req.AsOf, lexCands)
+				if err != nil {
+					lexErr = err
+					return
+				}
+				lexList = append(lexList, ids)
+			}
+			lexDurMs = int(time.Since(tLex).Milliseconds())
+		}()
+	}
+
+	// Launch Goroutine 2: Query Embedding (pure LRU cache) -> Split Exact Vector Leg into its own isolated map.
+	vecCtx, vecCancel := context.WithCancel(ctx)
+	defer vecCancel()
+	vecCands := map[string]*candItem{}
+	var (
+		vecList     [][]string
+		vecPath     = "none"
+		embedErr    error
+		vecErr      error
+		embedDurMs  int
+		vecDurMs    int
+		vecWG       sync.WaitGroup
+	)
+	if specVec {
+		litellmModel := e.Store.GetGenerationLiteLLMModel(ctx, col.ActiveGeneration)
+		vecWG.Add(1)
+		go func() {
+			defer vecWG.Done()
+			tEmb := time.Now()
+			vecs := make([][]float32, 0, len(queries))
+			for _, q := range queries {
+				embKey := litellmModel + "\x00" + prof.QueryInstruct + "\x00" + q
+				if cached, ok := e.embedCache.Get(embKey); ok {
+					vecs = append(vecs, cached)
+					continue
+				}
+				v, err := e.Scheduler.EmbedInteractive(vecCtx, litellmModel, prof.QueryInstruct, q)
+				if err != nil {
+					embedErr = err
+					embedDurMs = int(time.Since(tEmb).Milliseconds())
+					return
+				}
+				e.embedCache.Set(embKey, v)
+				vecs = append(vecs, v)
+			}
+			embedDurMs = int(time.Since(tEmb).Milliseconds())
+			if len(vecs) > 0 {
+				tVec := time.Now()
+				for _, qv := range vecs {
+					ids, vp, err := e.runVectorLeg(vecCtx, col, prof, qv, candLimit, nil, rootFilter, req.Refinements, req.AsOf, vecCands)
+					if err != nil {
+						vecErr = err
+						return
+					}
+					vecPath = vp
+					vecList = append(vecList, ids)
+				}
+				vecDurMs = int(time.Since(tVec).Milliseconds())
+			}
+		}()
+	}
+
+	// Wait for Pre-Retrieval Router first and apply 100% of its decision.
+	if activeRouter != nil {
+		routeWG.Wait()
+		execInfo.TimingRouteMs = routeDurMs
+		if routeErr != nil {
+			// Fail-open to static profile defaults on router timeout/transient error.
+			execInfo.Degraded = true
+			reason := "router_unavailable"
+			execInfo.DegradedReason = &reason
+		} else if routeDec != nil {
+			if req.Mode == "" {
+				switch {
+				case routeDec.Strategy == "lexical" && routeDec.StrategyConfidence >= 0.65:
+					mode = "lexical"
+				case routeDec.Strategy == "semantic" && routeDec.StrategyConfidence >= 0.70:
+					if fr, ferr := e.Store.GetFreshness(ctx, col); ferr == nil && fr.GenerationCoverage >= 0.90 {
+						mode = "semantic"
+					} else {
+						mode = "hybrid"
+					}
+				default:
+					mode = "hybrid"
+				}
+				execInfo.Mode = mode
+			}
+			if routeDec.NeedsRecencyProb >= 0.65 {
+				rw := prof.RouterRecencyWeight
+				if rw <= 0 {
+					rw = 0.18
+				}
+				if rw > effRecencyWeight {
+					effRecencyWeight = rw
+				}
+				if effRecencyHalfLife == "" {
+					effRecencyHalfLife = "30d"
+				}
+			}
+			appliedGraph := effGraph != nil && effGraph.Hops > 0
+			if (effGraph == nil || effGraph.Hops == 0) && routeDec.NeedsGraphProb >= 0.65 && prof.RouterGraphHops > 0 {
+				hops := prof.RouterGraphHops
+				if hops > 2 {
+					hops = 2
+				}
+				effGraph = &GraphSpec{Hops: hops, PPRAlpha: 0.15, Boost: 0.25}
+				appliedGraph = true
+			}
+			canSkipJudge := prof.RouterSkipJudge == nil || *prof.RouterSkipJudge
+			if activeJudge != nil && canSkipJudge && req.Judge == nil && routeDec.NeedsJudgeProb < 0.45 {
+				activeJudge = nil
+				skippedJudge = true
+			}
+			execInfo.Routing = &RoutingInfo{
+				Provider:             routeDec.Provider,
+				ModelRev:             routeDec.ModelRev,
+				Strategy:             routeDec.Strategy,
+				StrategyConfidence:   routeDec.StrategyConfidence,
+				NeedsRecencyProb:     routeDec.NeedsRecencyProb,
+				NeedsGraphProb:       routeDec.NeedsGraphProb,
+				NeedsJudgeProb:       routeDec.NeedsJudgeProb,
+				AppliedMode:          mode,
+				AppliedRecencyWeight: effRecencyWeight,
+				AppliedGraph:         appliedGraph,
+				SkippedJudge:         skippedJudge,
+			}
 		}
 	}
 
@@ -408,74 +534,46 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 		activeJudge.Prewarm(ctx)
 	}
 
+	// Cancel any speculative leg that the router decided not to use, and drain cleanly (zero goroutine leaks).
+	wantLex := (mode == "hybrid" || mode == "lexical") && len(queries) > 0
+	wantVec := mode == "hybrid" || mode == "semantic"
+	if !wantLex {
+		lexCancel()
+	}
+	if !wantVec {
+		vecCancel()
+	}
+	lexWG.Wait()
+	vecWG.Wait()
+
 	cands := map[string]*candItem{}
-	var lexList [][]string
-	var vecList [][]string
-
-	// In hybrid mode with interactive query embedding, overlap query_embed (HTTP to LiteLLM)
-	// with Leg 1 Lexical BM25 (PostgreSQL) to shave 60-250ms off every hybrid search!
-	var (
-		qVecs          [][]float32
-		embedErr       error
-		embedDurMs     int
-		embedRanAsync  bool
-		embedWG        sync.WaitGroup
-	)
-	if (mode == "hybrid" || mode == "semantic") && req.SimilarTo == nil && len(queries) > 0 && e.Scheduler != nil {
-		var litellmModel string
-		_ = e.Store.Pool.QueryRow(ctx, `SELECT litellm_model FROM embedding_generations WHERE id = $1`, col.ActiveGeneration).Scan(&litellmModel)
-		if litellmModel == "" {
-			litellmModel = "qwen3-embedding:0.6b"
+	if wantLex {
+		if lexErr != nil {
+			return nil, fmt.Errorf("lexical leg: %w", lexErr)
 		}
-		embedRanAsync = true
-		embedWG.Add(1)
-		go func() {
-			defer embedWG.Done()
-			tEmb := time.Now()
-			vecs := make([][]float32, 0, len(queries))
-			for _, q := range queries {
-				v, err := e.Scheduler.EmbedInteractive(ctx, litellmModel, prof.QueryInstruct, q)
-				if err != nil {
-					embedErr = err
-					break
-				}
-				vecs = append(vecs, v)
-			}
-			qVecs = vecs
-			embedDurMs = int(time.Since(tEmb).Milliseconds())
-		}()
+		execInfo.TimingLexicalMs = lexDurMs
+		cands = lexCands
+	} else {
+		lexList = nil
 	}
 
-	candLimit := max(40, min(120, max(limit*4, prof.JudgeMaxCand*2)))
-
-	// --- Leg 1: Lexical BM25 (pg_textsearch 1.6.1, force_custom_plan, index-score reuse, 2-phase hydration) ---
-	if (mode == "hybrid" || mode == "lexical") && len(queries) > 0 {
-		tLex := time.Now()
-		for _, q := range queries {
-			ids, err := e.runLexicalLeg(ctx, col, target, q, candLimit, rootFilter, req.Refinements, req.AsOf, cands)
-			if err != nil {
-				if embedRanAsync {
-					embedWG.Wait()
-				}
-				return nil, fmt.Errorf("lexical leg: %w", err)
-			}
-			lexList = append(lexList, ids)
-		}
-		execInfo.TimingLexicalMs = int(time.Since(tLex).Milliseconds())
-	}
-
-	// --- Leg 2: Vector (M0 Winner: Adaptive Exact FP16 <=5k OR Split Exact passage_bits -> PK FP16 Rescore) ---
-	if mode == "hybrid" || mode == "semantic" {
+	if wantVec {
 		if req.SimilarTo != nil {
 			tEmb := time.Now()
 			sv, err := e.loadSimilarVector(ctx, col, req.SimilarTo.RecordExternalID)
 			if err != nil {
 				return nil, err
 			}
-			qVecs = append(qVecs, sv)
 			execInfo.TimingEmbedMs = int(time.Since(tEmb).Milliseconds())
-		} else if embedRanAsync {
-			embedWG.Wait()
+			tVec := time.Now()
+			ids, vp, err := e.runVectorLeg(ctx, col, prof, sv, candLimit, req.SimilarTo, rootFilter, req.Refinements, req.AsOf, cands)
+			if err != nil {
+				return nil, fmt.Errorf("vector leg: %w", err)
+			}
+			execInfo.VectorPath = vp
+			execInfo.TimingVectorMs = int(time.Since(tVec).Milliseconds())
+			vecList = append(vecList, ids)
+		} else if specVec {
 			execInfo.TimingEmbedMs = embedDurMs
 			if embedErr != nil {
 				if mode == "hybrid" {
@@ -483,24 +581,28 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 					reason := "embed_unavailable"
 					execInfo.DegradedReason = &reason
 					execInfo.Outcome = "degraded"
+					vecList = nil
 				} else {
 					return nil, fmt.Errorf("query embed: %w", embedErr)
 				}
-			}
-		}
-
-		if len(qVecs) > 0 {
-			tVec := time.Now()
-			for _, qv := range qVecs {
-				ids, vpath, err := e.runVectorLeg(ctx, col, prof, qv, candLimit, req.SimilarTo, rootFilter, req.Refinements, req.AsOf, cands)
-				if err != nil {
-					return nil, fmt.Errorf("vector leg: %w", err)
+			} else if vecErr != nil {
+				return nil, fmt.Errorf("vector leg: %w", vecErr)
+			} else {
+				execInfo.VectorPath = vecPath
+				execInfo.TimingVectorMs = vecDurMs
+				for k, vc := range vecCands {
+					if existing, ok := cands[k]; ok {
+						existing.hasVec = true
+						existing.vecRank = vc.vecRank
+						existing.fp16Cosine = vc.fp16Cosine
+					} else {
+						cands[k] = vc
+					}
 				}
-				execInfo.VectorPath = vpath
-				vecList = append(vecList, ids)
 			}
-			execInfo.TimingVectorMs = int(time.Since(tVec).Milliseconds())
 		}
+	} else {
+		vecList = nil
 	}
 
 	// --- RRF Fusion (k=60) + Pre-Rerank Recency Boost ---

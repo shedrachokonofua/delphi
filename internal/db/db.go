@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -11,10 +12,20 @@ import (
 	sqlschema "github.com/shedrachokonofua/delphi/sql"
 )
 
+type freshnessCacheEntry struct {
+	pendingEmbedJobs   int
+	generationCoverage float64
+	expiresAt          time.Time
+}
+
 // Store wraps pgxpool and serializes partition DDL lifecycle operations cleanly.
 type Store struct {
-	Pool  *pgxpool.Pool
-	ddlMu sync.Mutex
+	Pool          *pgxpool.Pool
+	ddlMu         sync.Mutex
+	freshMu       sync.RWMutex
+	freshCache    map[string]freshnessCacheEntry
+	genModelMu    sync.RWMutex
+	genModelCache map[int64]string
 }
 
 // Open bootstraps extensions/schema if needed and returns a pgxpool with pgvector types registered.
@@ -54,7 +65,11 @@ func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("ping db: %w", err)
 	}
-	return &Store{Pool: pool}, nil
+	return &Store{
+		Pool:          pool,
+		freshCache:    map[string]freshnessCacheEntry{},
+		genModelCache: map[int64]string{},
+	}, nil
 }
 
 func (s *Store) Close() {
