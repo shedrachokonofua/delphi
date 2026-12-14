@@ -46,10 +46,46 @@ func NewLiteLLMEmbedder(baseURL, apiKey string) *LiteLLMEmbedder {
 	}
 }
 
+const (
+	embedSubBatchMaxItems = 16
+	embedSubBatchMaxChars = 32000
+	embedSingleMaxChars   = 24000
+)
+
 func (e *LiteLLMEmbedder) Embed(ctx context.Context, model string, inputs []string) ([][]float32, error) {
 	if len(inputs) == 0 {
 		return nil, nil
 	}
+	out := make([][]float32, len(inputs))
+	for start := 0; start < len(inputs); {
+		end := start
+		chars := 0
+		sub := make([]string, 0, embedSubBatchMaxItems)
+		for end < len(inputs) && len(sub) < embedSubBatchMaxItems {
+			txt := inputs[end]
+			if len(txt) > embedSingleMaxChars {
+				txt = txt[:embedSingleMaxChars]
+			}
+			if len(sub) > 0 && chars+len(txt) > embedSubBatchMaxChars {
+				break
+			}
+			sub = append(sub, txt)
+			chars += len(txt)
+			end++
+		}
+		vecs, err := e.embedBatch(ctx, model, sub)
+		if err != nil {
+			return nil, err
+		}
+		for i, v := range vecs {
+			out[start+i] = v
+		}
+		start = end
+	}
+	return out, nil
+}
+
+func (e *LiteLLMEmbedder) embedBatch(ctx context.Context, model string, inputs []string) ([][]float32, error) {
 	body, _ := json.Marshal(map[string]any{
 		"model": model,
 		"input": inputs,
@@ -362,7 +398,6 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 				WHERE j.id = $1
 				  AND j.lease_token = $2
 				  AND r.epoch_seq = j.epoch_seq
-				  AND r.version = j.record_version
 				  AND NOT r.deleted
 				  AND r.current_set_id = $3
 				  AND g.status IN ('active', 'building', 'ready')
@@ -371,6 +406,8 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 			return true, err
 		}
 		if !stillValid {
+			_, _ = pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+			_ = pubTx.Commit(ctx)
 			return true, nil
 		}
 
@@ -525,6 +562,8 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) error {
 			WHERE j.id = $1 AND j.lease_token = $2 AND r.epoch_seq = j.epoch_seq AND r.version = j.record_version AND NOT r.deleted
 		)`, recTable), job.id, job.leaseToken).Scan(&valid)
 	if !valid {
+		_, _ = pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		_ = pubTx.Commit(ctx)
 		return nil
 	}
 	if _, err := pubTx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET derived = derived || $2::jsonb, updated_at = now() WHERE id = $1`, recTable), *job.recordID, derivedEntry); err != nil {
