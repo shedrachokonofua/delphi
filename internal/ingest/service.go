@@ -179,6 +179,12 @@ func extractSlots(col *db.Collection, fields map[string]string, tags []string) (
 	return sv, nil
 }
 
+// BatchItemResult carries the per-item outcome of BatchUpsertRecords.
+type BatchItemResult struct {
+	Output *UpsertOutput
+	Err    error
+}
+
 // UpsertRecord atomically commits record + immutable passage_sets + passages + links + embed job.
 // Keyword BM25 search is live immediately on commit; metadata-only edits skip re-embedding;
 // partial text edits reuse embeddings for unchanged chunks via chunk_input_hash.
@@ -200,40 +206,169 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 	}
 	defer tx.Rollback(ctx)
 
-	// Re-verify active collection epoch & advance monotonic write_seq under row lock.
+	// Shared row lock allows concurrent writers in parallel while still serializing against
+	// RotateEpoch / OpenReconcileSession / CommitReconcileSession (which take UPDATE/FOR UPDATE).
 	var epochSeq, writeSeq, activeGen int64
 	var activeEpoch string
+	var taggersRaw []byte
 	if err := tx.QueryRow(ctx, `
-		UPDATE collections
-		SET write_seq = write_seq + 1, updated_at = now()
+		SELECT source_epoch, epoch_seq, active_generation, auto_taggers
+		FROM collections
 		WHERE id = $1
-		RETURNING source_epoch, epoch_seq, write_seq, active_generation`,
+		FOR SHARE`,
 		col.ID,
-	).Scan(&activeEpoch, &epochSeq, &writeSeq, &activeGen); err != nil {
+	).Scan(&activeEpoch, &epochSeq, &activeGen, &taggersRaw); err != nil {
 		return nil, err
 	}
 	if activeEpoch != in.SourceEpoch {
 		return nil, fmt.Errorf("%w: source_epoch rotated concurrently", ErrConflict)
+	}
+	if err := tx.QueryRow(ctx, `SELECT nextval('delphi_write_seq')`).Scan(&writeSeq); err != nil {
+		return nil, err
 	}
 
 	var embedModel string
 	if err := tx.QueryRow(ctx, `SELECT embed_model FROM embedding_generations WHERE id = $1`, activeGen).Scan(&embedModel); err != nil {
 		return nil, err
 	}
+	var taggers []db.AutoTaggerConfig
+	_ = json.Unmarshal(taggersRaw, &taggers)
 
+	out, ev, publish, err := s.upsertRecordTx(ctx, tx, col, epochSeq, writeSeq, activeGen, embedModel, taggers, in, slots)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	if publish && s.Publisher != nil {
+		s.Publisher.PublishRecordIndexed(ev)
+	}
+	return out, nil
+}
+
+// BatchUpsertRecords commits all valid items in one shared-locked transaction (single WAL fsync)
+// and falls back to per-item UpsertRecord only if the batch hits a conflict or transient error.
+func (s *Service) BatchUpsertRecords(ctx context.Context, col *db.Collection, items []UpsertInput) []BatchItemResult {
+	results := make([]BatchItemResult, len(items))
+	if len(items) == 0 {
+		return results
+	}
+
+	validIdxs := make([]int, 0, len(items))
+	validSlots := make([]slotValues, 0, len(items))
+	for i, in := range items {
+		if in.ExternalID == "" || in.ExternalID == "." || in.ExternalID == ".." {
+			results[i].Err = fmt.Errorf("%w: invalid external_id", ErrBadRequest)
+			continue
+		}
+		if in.SourceEpoch != col.SourceEpoch {
+			results[i].Err = fmt.Errorf("%w: source_epoch %q does not match active epoch %q", ErrConflict, in.SourceEpoch, col.SourceEpoch)
+			continue
+		}
+		slots, err := extractSlots(col, in.Fields, in.Tags)
+		if err != nil {
+			results[i].Err = err
+			continue
+		}
+		validIdxs = append(validIdxs, i)
+		validSlots = append(validSlots, slots)
+	}
+	if len(validIdxs) == 0 {
+		return results
+	}
+
+	tryBatch := func() ([]events.RecordIndexedEvent, error) {
+		tx, err := s.Store.Pool.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback(ctx)
+
+		var epochSeq, writeSeq, activeGen int64
+		var activeEpoch string
+		var taggersRaw []byte
+		if err := tx.QueryRow(ctx, `
+			SELECT source_epoch, epoch_seq, active_generation, auto_taggers
+			FROM collections
+			WHERE id = $1
+			FOR SHARE`,
+			col.ID,
+		).Scan(&activeEpoch, &epochSeq, &activeGen, &taggersRaw); err != nil {
+			return nil, err
+		}
+		if err := tx.QueryRow(ctx, `SELECT nextval('delphi_write_seq')`).Scan(&writeSeq); err != nil {
+			return nil, err
+		}
+
+		var embedModel string
+		if err := tx.QueryRow(ctx, `SELECT embed_model FROM embedding_generations WHERE id = $1`, activeGen).Scan(&embedModel); err != nil {
+			return nil, err
+		}
+		var taggers []db.AutoTaggerConfig
+		_ = json.Unmarshal(taggersRaw, &taggers)
+
+		pendingEvents := make([]events.RecordIndexedEvent, 0, len(validIdxs))
+		for k, idx := range validIdxs {
+			in := items[idx]
+			if activeEpoch != in.SourceEpoch {
+				return nil, fmt.Errorf("%w: source_epoch rotated concurrently", ErrConflict)
+			}
+			out, ev, publish, err := s.upsertRecordTx(ctx, tx, col, epochSeq, writeSeq, activeGen, embedModel, taggers, in, validSlots[k])
+			if err != nil {
+				return nil, err
+			}
+			results[idx] = BatchItemResult{Output: out}
+			if publish {
+				pendingEvents = append(pendingEvents, ev)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		return pendingEvents, nil
+	}
+
+	if pendingEvents, err := tryBatch(); err == nil {
+		if s.Publisher != nil {
+			for _, ev := range pendingEvents {
+				s.Publisher.PublishRecordIndexed(ev)
+			}
+		}
+		return results
+	}
+
+	// Fallback: isolate per-item conflicts/errors cleanly so valid items still commit.
+	for _, idx := range validIdxs {
+		out, err := s.UpsertRecord(ctx, col, items[idx])
+		results[idx] = BatchItemResult{Output: out, Err: err}
+	}
+	return results
+}
+
+func (s *Service) upsertRecordTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	col *db.Collection,
+	epochSeq, writeSeq, activeGen int64,
+	embedModel string,
+	taggers []db.AutoTaggerConfig,
+	in UpsertInput,
+	slots slotValues,
+) (*UpsertOutput, events.RecordIndexedEvent, bool, error) {
 	// Check existing record fence (FOR UPDATE prevents concurrent duplicate writers)
 	var existingID int64
 	var existingEpoch, existingVer, existingWriteSeq int64
 	var existingContentHash, existingMetaHash string
 	var existingDeleted bool
 	var existingSetID *int64
-	err = tx.QueryRow(ctx, fmt.Sprintf(`
+	err := tx.QueryRow(ctx, fmt.Sprintf(`
 		SELECT id, epoch_seq, version, write_seq, content_hash, meta_hash, deleted, current_set_id
 		FROM %s WHERE external_id = $1 FOR UPDATE`, col.RecordsTable()), in.ExternalID,
 	).Scan(&existingID, &existingEpoch, &existingVer, &existingWriteSeq, &existingContentHash, &existingMetaHash, &existingDeleted, &existingSetID)
 	hasExisting := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
+		return nil, events.RecordIndexedEvent{}, false, err
 	}
 
 	if hasExisting {
@@ -246,7 +381,7 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 				LexicalVisible: !existingDeleted,
 				SemanticStatus: "ready",
 				GenerationID:   activeGen,
-			}, nil
+			}, events.RecordIndexedEvent{}, false, nil
 		}
 		if existingEpoch == epochSeq && in.Version == existingVer {
 			if existingContentHash == in.ContentHash && existingMetaHash == in.MetaHash && !existingDeleted {
@@ -258,9 +393,9 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 					LexicalVisible: true,
 					SemanticStatus: "ready",
 					GenerationID:   activeGen,
-				}, nil
+				}, events.RecordIndexedEvent{}, false, nil
 			}
-			return nil, fmt.Errorf("%w: same version %d with differing hash", ErrConflict, in.Version)
+			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("%w: same version %d with differing hash", ErrConflict, in.Version)
 		}
 	}
 
@@ -282,8 +417,8 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 		bodyStr = *in.Text
 	}
 
-	// Fast path: metadata-only edit (content_hash unchanged & not previously deleted & has active set)
-	if hasExisting && !existingDeleted && existingContentHash == in.ContentHash && existingSetID != nil {
+	// Fast path: metadata-only edit (content_hash unchanged & not previously deleted)
+	if hasExisting && !existingDeleted && existingContentHash == in.ContentHash && (existingSetID != nil || (in.SkipEmbedding && len(in.Chunks) == 0)) {
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`
 			UPDATE %s
 			SET parent_external_id = $2, epoch_seq = $3, version = $4, write_seq = $5,
@@ -298,24 +433,27 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 			slots.b1, slots.b2, slots.i1, slots.i2, slots.actorLabel,
 			slots.tags, fieldsJSON, mediaJSON,
 		); err != nil {
-			return nil, fmt.Errorf("update metadata-only record: %w", err)
+			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("update metadata-only record: %w", err)
 		}
-		// Sync hot filter columns on narrow passage_bits partition (cheap, zero re-embed!)
-		if _, err := tx.Exec(ctx, fmt.Sprintf(`
-			UPDATE %s
-			SET group_key = $2, occurred_at = $3, valid_from = $4, valid_until = $5,
-			    slot_k1 = $6, slot_k2 = $7, slot_b1 = $8, tags = $9
-			WHERE record_id = $1`, col.BitsTable()),
-			existingID, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil,
-			slots.k1, slots.k2, slots.b1, slots.tags,
-		); err != nil {
-			return nil, fmt.Errorf("sync passage_bits metadata: %w", err)
+		if existingSetID != nil {
+			// Sync hot filter columns on narrow passage_bits partition (cheap, zero re-embed!)
+			if _, err := tx.Exec(ctx, fmt.Sprintf(`
+				UPDATE %s
+				SET group_key = $2, occurred_at = $3, valid_from = $4, valid_until = $5,
+				    slot_k1 = $6, slot_k2 = $7, slot_b1 = $8, tags = $9
+				WHERE record_id = $1`, col.BitsTable()),
+				existingID, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil,
+				slots.k1, slots.k2, slots.b1, slots.tags,
+			); err != nil {
+				return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("sync passage_bits metadata: %w", err)
+			}
 		}
 		if err := s.replaceLinksTx(ctx, tx, col.ID, in.ExternalID, in.Links); err != nil {
-			return nil, err
+			return nil, events.RecordIndexedEvent{}, false, err
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return nil, err
+		semStatus := "reused"
+		if existingSetID == nil {
+			semStatus = "skipped"
 		}
 		return &UpsertOutput{
 			ExternalID:     in.ExternalID,
@@ -323,9 +461,9 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 			Version:        in.Version,
 			WriteSeq:       writeSeq,
 			LexicalVisible: true,
-			SemanticStatus: "reused",
+			SemanticStatus: semStatus,
 			GenerationID:   activeGen,
-		}, nil
+		}, events.RecordIndexedEvent{}, false, nil
 	}
 
 	// Capture existing chunk embeddings by chunk_input_hash BEFORE replacing passage_sets
@@ -335,7 +473,7 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 		vec  pgvector.HalfVector
 	}
 	reusable := map[string]cachedVec{}
-	if hasExisting && !existingDeleted && existingSetID != nil {
+	if hasExisting && !existingDeleted && existingSetID != nil && !in.SkipEmbedding {
 		rows, err := tx.Query(ctx, fmt.Sprintf(`
 			SELECT v.chunk_input_hash, b.bits::text, v.embedding
 			FROM %s p
@@ -405,7 +543,7 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 			slots.actorLabel, slots.tags, fieldsJSON, mediaJSON,
 			in.Title, in.Text,
 		); err != nil {
-			return nil, fmt.Errorf("update record: %w", err)
+			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("update record: %w", err)
 		}
 	} else {
 		if err := tx.QueryRow(ctx, fmt.Sprintf(`
@@ -425,73 +563,82 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 			slots.k1, slots.k2, slots.k3, slots.k4, slots.b1, slots.b2, slots.i1, slots.i2,
 			slots.actorLabel, slots.tags, fieldsJSON, mediaJSON, in.Title, in.Text,
 		).Scan(&recordID); err != nil {
-			return nil, fmt.Errorf("insert record: %w", err)
+			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("insert record: %w", err)
 		}
 	}
 
-	// Create immutable passage_set and insert passages; reuse unchanged chunk vectors immediately!
+	// Create immutable passage_set only when chunks exist; avoids a redundant UPDATE on records
+	// (and duplicate BM25 dead tuples) for record-only skip_embedding corpora.
 	var newSetID int64
-	if err := tx.QueryRow(ctx, fmt.Sprintf(`
-		INSERT INTO %s (collection_id, record_id, epoch_seq, record_version, chunker_version, chunk_count)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING id`, col.PassageSetsTable()),
-		col.ID, recordID, epochSeq, in.Version, DefaultChunkerVersion, len(chunks),
-	).Scan(&newSetID); err != nil {
-		return nil, fmt.Errorf("insert passage_set: %w", err)
-	}
-
 	missingEmbeddings := 0
-	for _, ch := range chunks {
-		provJSON, _ := json.Marshal(ch.Provenance)
-		var passageID int64
+	if len(chunks) > 0 {
 		if err := tx.QueryRow(ctx, fmt.Sprintf(`
-			INSERT INTO %s (collection_id, set_id, record_id, chunk_index, chunk_id, chunk_input_hash, token_count, chunk_text, provenance)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-			RETURNING id`, col.PassagesTable()),
-			col.ID, newSetID, recordID, ch.ChunkIndex, ch.ChunkID, ch.InputHash, ch.TokenCount, ch.Text, provJSON,
-		).Scan(&passageID); err != nil {
-			return nil, fmt.Errorf("insert passage: %w", err)
+			INSERT INTO %s (collection_id, record_id, epoch_seq, record_version, chunker_version, chunk_count)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			RETURNING id`, col.PassageSetsTable()),
+			col.ID, recordID, epochSeq, in.Version, DefaultChunkerVersion, len(chunks),
+		).Scan(&newSetID); err != nil {
+			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("insert passage_set: %w", err)
 		}
-		if !in.SkipEmbedding {
-			if cached, ok := reusable[ch.InputHash]; ok {
-				if _, err := tx.Exec(ctx, fmt.Sprintf(`
-					INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags)
-					VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12)`, col.BitsTable()),
-					activeGen, passageID, recordID, cached.bits, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil, slots.k1, slots.k2, slots.b1, slots.tags,
-				); err != nil {
-					return nil, fmt.Errorf("reuse passage_bits: %w", err)
+
+		for _, ch := range chunks {
+			provJSON, _ := json.Marshal(ch.Provenance)
+			var passageID int64
+			if err := tx.QueryRow(ctx, fmt.Sprintf(`
+				INSERT INTO %s (collection_id, set_id, record_id, chunk_index, chunk_id, chunk_input_hash, token_count, chunk_text, provenance)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+				RETURNING id`, col.PassagesTable()),
+				col.ID, newSetID, recordID, ch.ChunkIndex, ch.ChunkID, ch.InputHash, ch.TokenCount, ch.Text, provJSON,
+			).Scan(&passageID); err != nil {
+				return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("insert passage: %w", err)
+			}
+			if !in.SkipEmbedding {
+				if cached, ok := reusable[ch.InputHash]; ok {
+					if _, err := tx.Exec(ctx, fmt.Sprintf(`
+						INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags)
+						VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12)`, col.BitsTable()),
+						activeGen, passageID, recordID, cached.bits, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil, slots.k1, slots.k2, slots.b1, slots.tags,
+					); err != nil {
+						return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("reuse passage_bits: %w", err)
+					}
+					if _, err := tx.Exec(ctx, fmt.Sprintf(`
+						INSERT INTO %s (generation_id, passage_id, chunk_input_hash, embedding)
+						VALUES ($1,$2,$3,$4)`, col.VectorsTable()),
+						activeGen, passageID, ch.InputHash, cached.vec,
+					); err != nil {
+						return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("reuse passage_vectors: %w", err)
+					}
+				} else {
+					missingEmbeddings++
 				}
-				if _, err := tx.Exec(ctx, fmt.Sprintf(`
-					INSERT INTO %s (generation_id, passage_id, chunk_input_hash, embedding)
-					VALUES ($1,$2,$3,$4)`, col.VectorsTable()),
-					activeGen, passageID, ch.InputHash, cached.vec,
-				); err != nil {
-					return nil, fmt.Errorf("reuse passage_vectors: %w", err)
-				}
-			} else {
-				missingEmbeddings++
 			}
 		}
+
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET current_set_id = $2 WHERE id = $1`, col.RecordsTable()), recordID, newSetID); err != nil {
+			return nil, events.RecordIndexedEvent{}, false, err
+		}
+	} else if existingSetID != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET current_set_id = NULL WHERE id = $1`, col.RecordsTable()), recordID); err != nil {
+			return nil, events.RecordIndexedEvent{}, false, err
+		}
 	}
 
-	// Atomically publish new passage_set and delete superseded set + orphaned embeddings in same tx!
-	if _, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET current_set_id = $2 WHERE id = $1`, col.RecordsTable()), recordID, newSetID); err != nil {
-		return nil, err
-	}
 	if existingSetID != nil {
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE set_id = $1)`, col.BitsTable(), col.PassagesTable()), *existingSetID); err != nil {
-			return nil, err
+			return nil, events.RecordIndexedEvent{}, false, err
 		}
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE set_id = $1)`, col.VectorsTable(), col.PassagesTable()), *existingSetID); err != nil {
-			return nil, err
+			return nil, events.RecordIndexedEvent{}, false, err
 		}
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, col.PassageSetsTable()), *existingSetID); err != nil {
-			return nil, err
+			return nil, events.RecordIndexedEvent{}, false, err
 		}
 	}
 
-	if err := s.replaceLinksTx(ctx, tx, col.ID, in.ExternalID, in.Links); err != nil {
-		return nil, err
+	if hasExisting || len(in.Links) > 0 {
+		if err := s.replaceLinksTx(ctx, tx, col.ID, in.ExternalID, in.Links); err != nil {
+			return nil, events.RecordIndexedEvent{}, false, err
+		}
 	}
 
 	// Enqueue CAS-fenced embed job if needed (invalidating any in-flight lease on previous version!)
@@ -520,10 +667,10 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 					available_at = now()`,
 				dedupeKey, col.ID, activeGen, recordID, epochSeq, in.Version, payload,
 			); err != nil {
-				return nil, fmt.Errorf("enqueue embed job: %w", err)
+				return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("enqueue embed job: %w", err)
 			}
 		}
-	} else {
+	} else if hasExisting {
 		_, _ = tx.Exec(ctx, `DELETE FROM jobs WHERE dedupe_key = $1`, dedupeKey)
 	}
 
@@ -545,17 +692,11 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 				available_at = now()`,
 			col.ID, recordID, epochSeq, in.Version, payload, activeGen,
 		); err != nil {
-			return nil, fmt.Errorf("enqueue dual-write jobs: %w", err)
+			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("enqueue dual-write jobs: %w", err)
 		}
 	}
 
 	// Enqueue declarative derived.* auto-tagger P2 jobs if configured on collection
-	var taggersRaw []byte
-	if err := tx.QueryRow(ctx, `SELECT auto_taggers FROM collections WHERE id = $1`, col.ID).Scan(&taggersRaw); err != nil {
-		return nil, fmt.Errorf("read auto_taggers: %w", err)
-	}
-	var taggers []db.AutoTaggerConfig
-	_ = json.Unmarshal(taggersRaw, &taggers)
 	for _, tg := range taggers {
 		if tg.Name == "" || tg.Question == "" {
 			continue
@@ -575,25 +716,18 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 				available_at = now()`,
 			tKey, col.ID, activeGen, recordID, epochSeq, in.Version, tPayload,
 		); err != nil {
-			return nil, fmt.Errorf("enqueue tagger job %s: %w", tg.Name, err)
+			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("enqueue tagger job %s: %w", tg.Name, err)
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+	ev := events.RecordIndexedEvent{
+		Collection:    col.Name,
+		ExternalID:    in.ExternalID,
+		Version:       in.Version,
+		WriteSeq:      writeSeq,
+		Deleted:       false,
+		SemanticReady: semStatus == "reused" || semStatus == "ready",
 	}
-
-	if s.Publisher != nil {
-		s.Publisher.PublishRecordIndexed(events.RecordIndexedEvent{
-			Collection:    col.Name,
-			ExternalID:    in.ExternalID,
-			Version:       in.Version,
-			WriteSeq:      writeSeq,
-			Deleted:       false,
-			SemanticReady: semStatus == "reused" || semStatus == "ready",
-		})
-	}
-
 	return &UpsertOutput{
 		ExternalID:     in.ExternalID,
 		Status:         "accepted",
@@ -602,7 +736,7 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 		LexicalVisible: true,
 		SemanticStatus: semStatus,
 		GenerationID:   activeGen,
-	}, nil
+	}, ev, true, nil
 }
 
 func (s *Service) replaceLinksTx(ctx context.Context, tx pgx.Tx, srcColID int, srcExtID string, links []LinkInput) error {
@@ -652,15 +786,19 @@ func (s *Service) DeleteRecord(ctx context.Context, col *db.Collection, external
 	var epochSeq, writeSeq, activeGen int64
 	var activeEpoch string
 	if err := tx.QueryRow(ctx, `
-		UPDATE collections SET write_seq = write_seq + 1, updated_at = now()
+		SELECT source_epoch, epoch_seq, active_generation
+		FROM collections
 		WHERE id = $1
-		RETURNING source_epoch, epoch_seq, write_seq, active_generation`,
+		FOR SHARE`,
 		col.ID,
-	).Scan(&activeEpoch, &epochSeq, &writeSeq, &activeGen); err != nil {
+	).Scan(&activeEpoch, &epochSeq, &activeGen); err != nil {
 		return nil, err
 	}
 	if sourceEpoch != nil && *sourceEpoch != "" && *sourceEpoch != activeEpoch {
 		return nil, fmt.Errorf("%w: source_epoch mismatch", ErrConflict)
+	}
+	if err := tx.QueryRow(ctx, `SELECT nextval('delphi_write_seq')`).Scan(&writeSeq); err != nil {
+		return nil, err
 	}
 
 	var recID, existingEpoch, existingVer, existingWriteSeq int64
@@ -813,15 +951,36 @@ func (s *Service) OpenReconcileSession(ctx context.Context, col *db.Collection, 
 	id := uuid.New()
 	expires := time.Now().UTC().Add(2 * time.Hour)
 
-	var epochSeq, startWriteSeq int64
-	if err := s.Store.Pool.QueryRow(ctx, `SELECT epoch_seq, write_seq FROM collections WHERE id = $1`, col.ID).Scan(&epochSeq, &startWriteSeq); err != nil {
+	tx, err := s.Store.Pool.Begin(ctx)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := s.Store.Pool.Exec(ctx, `
+	defer tx.Rollback(ctx)
+
+	// Brief FOR UPDATE waits for in-flight FOR SHARE writers to commit so startWriteSeq
+	// strictly separates already-committed rows from concurrent writers started afterward.
+	var activeEpoch string
+	var epochSeq, startWriteSeq int64
+	if err := tx.QueryRow(ctx, `SELECT source_epoch, epoch_seq FROM collections WHERE id = $1 FOR UPDATE`, col.ID).Scan(&activeEpoch, &epochSeq); err != nil {
+		return nil, err
+	}
+	if activeEpoch != sourceEpoch {
+		return nil, fmt.Errorf("%w: source_epoch mismatch", ErrConflict)
+	}
+	if err := tx.QueryRow(ctx, `SELECT nextval('delphi_write_seq')`).Scan(&startWriteSeq); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE collections SET write_seq = $2, updated_at = now() WHERE id = $1`, col.ID, startWriteSeq); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO reconcile_sessions (id, collection_id, epoch_seq, start_write_seq, max_delete_pct, status, expires_at)
 		VALUES ($1, $2, $3, $4, $5, 'open', $6)`,
 		id, col.ID, epochSeq, startWriteSeq, maxDeletePct, expires,
 	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return &ReconcileSessionState{
@@ -984,7 +1143,7 @@ func (s *Service) CommitReconcileSession(ctx context.Context, col *db.Collection
 
 	// Lock collection row to serialize commit against epoch rotation & concurrent commits
 	var colEpochSeq, writeSeq int64
-	if err := tx.QueryRow(ctx, `UPDATE collections SET write_seq = write_seq + 1, last_reconciled_at = now(), updated_at = now() WHERE id = $1 RETURNING epoch_seq, write_seq`, col.ID).
+	if err := tx.QueryRow(ctx, `UPDATE collections SET write_seq = nextval('delphi_write_seq'), last_reconciled_at = now(), updated_at = now() WHERE id = $1 RETURNING epoch_seq, write_seq`, col.ID).
 		Scan(&colEpochSeq, &writeSeq); err != nil {
 		return nil, err
 	}

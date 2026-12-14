@@ -134,6 +134,7 @@ func main() {
 		EmbedModel:  cfg.EmbedModelID,
 		LiteLLMMod:  cfg.EmbedModel,
 		MaxBatchB:   cfg.MaxBatchBytes,
+		BatchConc:   cfg.BatchConcurrency,
 		CORSOrigins: cfg.AllowedOrigins,
 		MCPHandler:  mcpHandler,
 	}

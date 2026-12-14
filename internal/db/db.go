@@ -88,5 +88,17 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	var m3 bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0003_parallel_writes')`).Scan(&m3); err != nil {
+		return err
+	}
+	if !m3 {
+		if _, err := pool.Exec(ctx, sqlschema.Migration0003SQL); err != nil {
+			return fmt.Errorf("0003_parallel_writes.sql: %w", err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0003_parallel_writes') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
 	return nil
 }

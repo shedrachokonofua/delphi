@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"hash/fnv"
 	"io"
 	"math"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -757,5 +759,84 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 	mcpResp.Body.Close()
 	if mcpResp.StatusCode != 200 || !strings.Contains(string(mcpBody), "delphi") {
 		t.Fatalf("unexpected /mcp initialize response %d: %s", mcpResp.StatusCode, string(mcpBody))
+	}
+
+	// 18. Parallel single-tx /records/batch writers + partial-conflict fallback isolation.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			items := make([]map[string]any, 0, 10)
+			for j := 0; j < 10; j++ {
+				ext := fmt.Sprintf("bulk/w%d-item-%02d.txt", workerID, j)
+				items = append(items, map[string]any{
+					"external_id":    ext,
+					"source_epoch":   "e1",
+					"version":        "1",
+					"content_hash":   fmt.Sprintf("h-w%d-%d", workerID, j),
+					"meta_hash":      "m1",
+					"title":          fmt.Sprintf("Parallel Bulk %d-%d", workerID, j),
+					"text":           fmt.Sprintf("Lock-free batch writer payload %d %d", workerID, j),
+					"skip_embedding": true,
+				})
+			}
+			r, res := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/batch", writerTok, map[string]any{"items": items})
+			if r.StatusCode != 200 {
+				errCh <- fmt.Errorf("worker %d status=%d body=%v", workerID, r.StatusCode, res)
+				return
+			}
+			rows, _ := res["results"].([]any)
+			if len(rows) != 10 {
+				errCh <- fmt.Errorf("worker %d expected 10 results, got %d", workerID, len(rows))
+				return
+			}
+			for _, raw := range rows {
+				m := raw.(map[string]any)
+				if m["status"] != "accepted" {
+					errCh <- fmt.Errorf("worker %d item not accepted: %v", workerID, m)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("parallel batch writer failed: %v", err)
+	}
+
+	// Partial batch conflict: 1 valid record + 1 conflicting same-version hash must commit the valid record and reject only the conflict.
+	resp, mixRes := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/records/batch", writerTok, map[string]any{
+		"items": []map[string]any{
+			{
+				"external_id":    "bulk/mixed-ok.txt",
+				"source_epoch":   "e1",
+				"version":        "1",
+				"content_hash":   "h-ok",
+				"meta_hash":      "m1",
+				"title":          "Mixed Batch Valid",
+				"text":           "Should commit via fallback isolation",
+				"skip_embedding": true,
+			},
+			{
+				"external_id":    "bulk/w0-item-00.txt",
+				"source_epoch":   "e1",
+				"version":        "1",
+				"content_hash":   "DIFFERENT-HASH-CONFLICT",
+				"meta_hash":      "m1",
+				"title":          "Conflict",
+				"text":           "Must fail 409",
+				"skip_embedding": true,
+			},
+		},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("mixed batch failed %d: %v", resp.StatusCode, mixRes)
+	}
+	mixRows := mixRes["results"].([]any)
+	if mixRows[0].(map[string]any)["status"] != "accepted" || int(mixRows[1].(map[string]any)["http_status"].(float64)) != 409 {
+		t.Fatalf("unexpected mixed batch isolation: %v", mixRows)
 	}
 }

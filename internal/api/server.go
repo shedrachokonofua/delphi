@@ -110,6 +110,7 @@ type Server struct {
 	EmbedModel  string
 	LiteLLMMod  string
 	MaxBatchB   int64
+	BatchConc   int
 	batchSem    chan struct{}
 	CORSOrigins []string
 	MCPHandler  http.Handler
@@ -117,7 +118,11 @@ type Server struct {
 
 func (s *Server) Handler() (http.Handler, huma.API) {
 	if s.batchSem == nil {
-		s.batchSem = make(chan struct{}, 2)
+		n := s.BatchConc
+		if n <= 0 {
+			n = 6
+		}
+		s.batchSem = make(chan struct{}, n)
 	}
 	if s.MaxBatchB <= 0 {
 		s.MaxBatchB = 8 * 1024 * 1024
@@ -494,31 +499,53 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		case <-ctx.Done():
 			return nil, huma.Error503ServiceUnavailable("batch concurrency saturated")
 		}
-		out := make([]BatchItemStatus, 0, len(in.Body.Items))
-		for _, item := range in.Body.Items {
-			res, err := s.handleUpsert(ctx, col, item)
+		out := make([]BatchItemStatus, len(in.Body.Items))
+		inputs := make([]ingest.UpsertInput, 0, len(in.Body.Items))
+		inputIdxs := make([]int, 0, len(in.Body.Items))
+		for i, item := range in.Body.Items {
+			ui, err := toUpsertInput(item)
 			if err != nil {
 				msg := err.Error()
-				code := http.StatusUnprocessableEntity
-				var se huma.StatusError
-				if errors.As(err, &se) {
-					code = se.GetStatus()
-				}
-				out = append(out, BatchItemStatus{
+				out[i] = BatchItemStatus{
 					ExternalID: item.ExternalID,
-					HTTPStatus: code,
+					HTTPStatus: http.StatusUnprocessableEntity,
 					Status:     "error",
 					Error:      &msg,
-				})
+				}
 				continue
 			}
-			ws := res.WriteSeq
-			out = append(out, BatchItemStatus{
-				ExternalID: res.ExternalID,
-				HTTPStatus: http.StatusAccepted,
-				Status:     res.Status,
-				WriteSeq:   &ws,
-			})
+			inputs = append(inputs, ui)
+			inputIdxs = append(inputIdxs, i)
+		}
+		if len(inputs) > 0 {
+			batchRes := s.Ingest.BatchUpsertRecords(ctx, col, inputs)
+			for k, r := range batchRes {
+				origIdx := inputIdxs[k]
+				item := in.Body.Items[origIdx]
+				if r.Err != nil {
+					mapped := mapIngestErr(r.Err)
+					msg := mapped.Error()
+					code := http.StatusUnprocessableEntity
+					var se huma.StatusError
+					if errors.As(mapped, &se) {
+						code = se.GetStatus()
+					}
+					out[origIdx] = BatchItemStatus{
+						ExternalID: item.ExternalID,
+						HTTPStatus: code,
+						Status:     "error",
+						Error:      &msg,
+					}
+					continue
+				}
+				ws := strconv.FormatInt(r.Output.WriteSeq, 10)
+				out[origIdx] = BatchItemStatus{
+					ExternalID: r.Output.ExternalID,
+					HTTPStatus: http.StatusAccepted,
+					Status:     r.Output.Status,
+					WriteSeq:   &ws,
+				}
+			}
 		}
 		return &struct{ Body BatchRecordsResult }{Body: BatchRecordsResult{Results: out}}, nil
 	})
@@ -775,10 +802,10 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 	})
 }
 
-func (s *Server) handleUpsert(ctx context.Context, col *db.Collection, body RecordPayload) (*UpsertResult, error) {
+func toUpsertInput(body RecordPayload) (ingest.UpsertInput, error) {
 	ver, err := strconv.ParseInt(body.Version, 10, 64)
 	if err != nil {
-		return nil, huma.Error422UnprocessableEntity("invalid version")
+		return ingest.UpsertInput{}, huma.Error422UnprocessableEntity("invalid version")
 	}
 	chunks := make([]ingest.ExplicitChunkInput, 0, len(body.Chunks))
 	for _, c := range body.Chunks {
@@ -797,8 +824,7 @@ func (s *Server) handleUpsert(ctx context.Context, col *db.Collection, body Reco
 	for _, m := range body.Media {
 		media = append(media, ingest.MediaInput{URI: m.URI, MimeType: m.MimeType, Caption: m.Caption, Transcript: m.Transcript})
 	}
-
-	out, err := s.Ingest.UpsertRecord(ctx, col, ingest.UpsertInput{
+	return ingest.UpsertInput{
 		ExternalID:       body.ExternalID,
 		ParentExternalID: body.ParentExternalID,
 		SourceEpoch:      body.SourceEpoch,
@@ -816,7 +842,15 @@ func (s *Server) handleUpsert(ctx context.Context, col *db.Collection, body Reco
 		Media:            media,
 		Chunking:         body.Chunking,
 		SkipEmbedding:    body.SkipEmbedding,
-	})
+	}, nil
+}
+
+func (s *Server) handleUpsert(ctx context.Context, col *db.Collection, body RecordPayload) (*UpsertResult, error) {
+	ui, err := toUpsertInput(body)
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.Ingest.UpsertRecord(ctx, col, ui)
 	if err != nil {
 		return nil, mapIngestErr(err)
 	}

@@ -41,13 +41,14 @@ type Config struct {
 	WorkerEnabled    bool
 	WorkerPollEvery  time.Duration
 	MaxBatchBytes    int64
+	BatchConcurrency int
 }
 
 func LoadFromEnv() Config {
 	cfg := Config{
 		ListenAddr:       envOr("DELPHI_LISTEN_ADDR", ":8080"),
 		DatabaseURL:      envOr("DELPHI_DATABASE_URL", "postgres://delphi:delphi@127.0.0.1:5432/delphi?sslmode=disable"),
-		DBMaxConns:       int32(envInt("DELPHI_DB_MAX_CONNS", 8)),
+		DBMaxConns:       int32(envInt("DELPHI_DB_MAX_CONNS", 16)),
 		LiteLLMBaseURL:   strings.TrimRight(envOr("DELPHI_LITELLM_BASE_URL", "http://localhost:4000"), "/"),
 		LiteLLMAPIKey:    os.Getenv("DELPHI_LITELLM_API_KEY"),
 		EmbedModel:       envOr("DELPHI_EMBED_MODEL", "qwen3-embedding:0.6b"),
@@ -66,6 +67,7 @@ func LoadFromEnv() Config {
 		WorkerEnabled:    envBool("DELPHI_WORKER_ENABLED", true),
 		WorkerPollEvery:  time.Duration(envInt("DELPHI_WORKER_POLL_MS", 500)) * time.Millisecond,
 		MaxBatchBytes:    int64(envInt("DELPHI_MAX_BATCH_BYTES", 8*1024*1024)),
+		BatchConcurrency: envInt("DELPHI_BATCH_CONCURRENCY", 6),
 	}
 
 	// Parse comma-separated DELPHI_OIDC_ISSUERS="https://auth.example.com/realms/main|delphi,..."

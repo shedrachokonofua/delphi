@@ -471,6 +471,10 @@ type Freshness struct {
 func (s *Store) GetFreshness(ctx context.Context, col *Collection) (Freshness, error) {
 	var f Freshness
 	f.IndexedWriteSeq = col.WriteSeq
+	var seqVal int64
+	if err := s.Pool.QueryRow(ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM delphi_write_seq`).Scan(&seqVal); err == nil && seqVal > f.IndexedWriteSeq {
+		f.IndexedWriteSeq = seqVal
+	}
 	if err := s.Pool.QueryRow(ctx, `
 		SELECT count(*) FROM jobs
 		WHERE collection_id = $1 AND job_kind = 'embed' AND status IN ('pending', 'processing')`,

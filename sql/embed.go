@@ -7,3 +7,6 @@ var InitSQL string
 
 //go:embed 0002_full_platform.sql
 var Migration0002SQL string
+
+//go:embed 0003_parallel_writes.sql
+var Migration0003SQL string
