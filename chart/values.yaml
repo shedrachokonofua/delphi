@@ -7,12 +7,28 @@ imagePullSecrets: []
 
 replicaCount: 1
 
+# Optional Deployment strategy override (e.g. type: RollingUpdate, rollingUpdate: {maxUnavailable: 0, maxSurge: 1}).
+strategy: {}
+
 deploymentAnnotations: {}
 podAnnotations: {}
 podLabels: {}
 
 service:
   port: 8080
+
+# Private Prometheus /metrics listener scraped directly on pod containerPort "metrics" (never exposed on Service).
+metrics:
+  enabled: true
+  port: 9090
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+podAntiAffinity:
+  enabled: false
+  type: "preferred" # "preferred" or "required"
 
 resources:
   requests:

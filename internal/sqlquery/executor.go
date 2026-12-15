@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"strconv"
 	"strings"
@@ -15,7 +16,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/search"
 )
 
@@ -143,8 +146,10 @@ func (r *Result) ToMapRows() []map[string]any {
 
 // Executor compiles and executes safe read-only analytical SQL + delphi_score() macros against PostgreSQL.
 type Executor struct {
-	Store  *db.Store
-	Search Searcher
+	Store   *db.Store
+	Search  Searcher
+	Metrics *metrics.Registry
+	Logger  *slog.Logger
 }
 
 func NewExecutor(store *db.Store, searcher Searcher) *Executor {
@@ -159,7 +164,7 @@ func (e *Executor) QueryCollection(
 	req QueryRequest,
 ) (*Result, error) {
 	cat := BuildSingleCollectionCatalog(col, readableCols)
-	return e.execute(ctx, cat, req)
+	return e.execute(ctx, "single", cat, req)
 }
 
 // QueryCrossCollection runs a safe read-only SQL query across all collections the caller can read.
@@ -169,11 +174,22 @@ func (e *Executor) QueryCrossCollection(
 	req QueryRequest,
 ) (*Result, error) {
 	cat := BuildCrossCollectionCatalog(readableCols)
-	return e.execute(ctx, cat, req)
+	return e.execute(ctx, "cross", cat, req)
 }
 
-func (e *Executor) execute(ctx context.Context, cat *Catalog, req QueryRequest) (*Result, error) {
+func (e *Executor) execute(ctx context.Context, mode string, cat *Catalog, req QueryRequest) (res *Result, retErr error) {
 	t0 := time.Now()
+	defer func() {
+		status := "ok"
+		if retErr != nil {
+			if errors.Is(retErr, ErrInvalid) || errors.Is(retErr, ErrForbidden) {
+				status = "rejected"
+			} else {
+				status = "error"
+			}
+		}
+		e.Metrics.ObserveSQL(mode, status, time.Since(t0))
+	}()
 
 	maxRows := req.MaxRows
 	if maxRows <= 0 {
@@ -209,21 +225,11 @@ func (e *Executor) execute(ctx context.Context, cat *Catalog, req QueryRequest) 
 		return nil, err
 	}
 
-	pool := e.Store.ReadOnlyPool()
-	if pool == nil {
-		return nil, fmt.Errorf("database pool is not initialized")
-	}
-
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := e.beginReadOnlyTx(ctx, timeoutMs)
 	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback(ctx)
-
-	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", timeoutMs)); err != nil {
 		return nil, mapPGError(err)
 	}
-	_, _ = tx.Exec(ctx, `SET LOCAL plan_cache_mode = force_custom_plan`)
+	defer tx.Rollback(ctx)
 
 	rows, err := tx.Query(ctx, compiled.SQL, compiled.Args...)
 	if err != nil {
@@ -282,6 +288,68 @@ func (e *Executor) execute(ctx context.Context, cat *Catalog, req QueryRequest) 
 		Truncated: truncated,
 		TimingMs:  int(time.Since(t0).Milliseconds()),
 	}, nil
+}
+
+// beginReadOnlyTx starts a READ ONLY transaction with statement_timeout set.
+// When a dedicated read-only standby pool is configured and temporarily unreachable before
+// query execution (e.g. standby scaling, reboot, or switchover), it transparently falls back
+// to a READ ONLY transaction on the primary pool and increments delphi_sql_ro_fallback_total.
+func (e *Executor) beginReadOnlyTx(ctx context.Context, timeoutMs int) (pgx.Tx, error) {
+	if e.Store == nil {
+		return nil, fmt.Errorf("database pool is not initialized")
+	}
+	roPool := e.Store.DedicatedReadOnlyPool()
+	rwPool := e.Store.Pool
+	if roPool == nil {
+		if rwPool == nil {
+			return nil, fmt.Errorf("database pool is not initialized")
+		}
+		return beginConfiguredReadOnlyTx(ctx, rwPool, timeoutMs)
+	}
+	tx, err := beginConfiguredReadOnlyTx(ctx, roPool, timeoutMs)
+	if err == nil {
+		return tx, nil
+	}
+	if rwPool == nil || !shouldFallbackFromReadOnly(ctx, err) {
+		return nil, err
+	}
+	logger := e.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("readonly standby pool unavailable for analytical SQL; falling back to primary READ ONLY transaction", "err", err)
+	e.Metrics.IncSQLROFallback()
+	return beginConfiguredReadOnlyTx(ctx, rwPool, timeoutMs)
+}
+
+func beginConfiguredReadOnlyTx(ctx context.Context, pool *pgxpool.Pool, timeoutMs int) (pgx.Tx, error) {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", timeoutMs)); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	_, _ = tx.Exec(ctx, `SET LOCAL plan_cache_mode = force_custom_plan`)
+	return tx, nil
+}
+
+func shouldFallbackFromReadOnly(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		// Fall back on PostgreSQL connection exceptions (08xxx) or standby shutdown/startup/recovery (57P01-57P03).
+		// Never mask SQL syntax, authentication (28xxx), or permission (42501) errors.
+		if strings.HasPrefix(pgErr.Code, "08") ||
+			pgErr.Code == "57P01" || pgErr.Code == "57P02" || pgErr.Code == "57P03" {
+			return true
+		}
+		return false
+	}
+	return true
 }
 
 func (e *Executor) evalMacros(ctx context.Context, macros []SearchMacro) ([][]ScoredRecord, error) {

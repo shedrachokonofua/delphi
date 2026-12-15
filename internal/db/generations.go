@@ -57,6 +57,10 @@ func (s *Store) CreateGeneration(ctx context.Context, col *Collection, embedMode
 	}
 	defer tx.Rollback(ctx)
 
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('delphi_ddl'))`); err != nil {
+		return nil, fmt.Errorf("acquire ddl advisory lock: %w", err)
+	}
+
 	var genID int64
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO embedding_generations (collection_id, embed_model, litellm_model, dimensions, chunker_version, status)
@@ -81,6 +85,12 @@ func (s *Store) CreateGeneration(ctx context.Context, col *Collection, embedMode
 		if _, err := tx.Exec(ctx, stmt); err != nil {
 			return nil, fmt.Errorf("create generation partition: %w", err)
 		}
+	}
+	if err := grantReadOnlyOnTablesTx(ctx, tx,
+		fmt.Sprintf("passage_bits_g%d", genID),
+		fmt.Sprintf("passage_vectors_g%d", genID),
+	); err != nil {
+		return nil, err
 	}
 
 	// Enqueue P2 background backfill jobs for all live, non-skipped records in this collection
@@ -193,8 +203,23 @@ func (s *Store) RetireGeneration(ctx context.Context, col *Collection, genID int
 	s.ddlMu.Lock()
 	defer s.ddlMu.Unlock()
 
+	conn, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire retire conn: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('delphi_ddl'))`); err != nil {
+		return fmt.Errorf("acquire ddl advisory lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtext('delphi_ddl'))`)
+	}()
+
 	var status string
-	err := s.Pool.QueryRow(ctx, `SELECT status FROM embedding_generations WHERE id = $1 AND collection_id = $2`, genID, col.ID).Scan(&status)
+	err = conn.QueryRow(ctx, `SELECT status FROM embedding_generations WHERE id = $1 AND collection_id = $2`, genID, col.ID).Scan(&status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -205,14 +230,14 @@ func (s *Store) RetireGeneration(ctx context.Context, col *Collection, genID int
 		return fmt.Errorf("%w: cannot retire active generation %d", ErrConflict, genID)
 	}
 
-	_, _ = s.Pool.Exec(ctx, `UPDATE embedding_generations SET status = 'retiring' WHERE id = $1`, genID)
-	_, _ = s.Pool.Exec(ctx, `DELETE FROM jobs WHERE collection_id = $1 AND generation_id = $2`, col.ID, genID)
+	_, _ = conn.Exec(ctx, `UPDATE embedding_generations SET status = 'retiring' WHERE id = $1`, genID)
+	_, _ = conn.Exec(ctx, `DELETE FROM jobs WHERE collection_id = $1 AND generation_id = $2`, col.ID, genID)
 
 	// DETACH CONCURRENTLY cannot run inside a multi-statement transaction block!
-	_, _ = s.Pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE passage_bits DETACH PARTITION passage_bits_g%d CONCURRENTLY`, genID))
-	_, _ = s.Pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE passage_vectors DETACH PARTITION passage_vectors_g%d CONCURRENTLY`, genID))
-	_, _ = s.Pool.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS passage_bits_g%d, passage_vectors_g%d`, genID, genID))
-	_, err = s.Pool.Exec(ctx, `DELETE FROM embedding_generations WHERE id = $1`, genID)
+	_, _ = conn.Exec(ctx, fmt.Sprintf(`ALTER TABLE passage_bits DETACH PARTITION passage_bits_g%d CONCURRENTLY`, genID))
+	_, _ = conn.Exec(ctx, fmt.Sprintf(`ALTER TABLE passage_vectors DETACH PARTITION passage_vectors_g%d CONCURRENTLY`, genID))
+	_, _ = conn.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS passage_bits_g%d, passage_vectors_g%d`, genID, genID))
+	_, err = conn.Exec(ctx, `DELETE FROM embedding_generations WHERE id = $1`, genID)
 	return err
 }
 

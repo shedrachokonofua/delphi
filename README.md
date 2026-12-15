@@ -353,7 +353,7 @@ flowchart LR
 ## Deployment
 
 - **Docker Compose (local dev):** [`docker-compose.yml`](docker-compose.yml) builds both Delphi and PostgreSQL 18 (`pgvector` + `pg_textsearch 1.6.1`).
-- **Kubernetes + CloudNativePG:** [`chart/`](chart/) ships a hardened non-root (`UID 65532`, read-only rootfs, dropped capabilities) Helm chart, and [`ops/postgres/Dockerfile`](ops/postgres/Dockerfile) builds a checksum-pinned CloudNativePG PostgreSQL 18 image with `pgvector` and `pg_textsearch 1.6.1`. Size PostgreSQL at `2 GiB` RAM for small/medium corpora, or `4 GiB` (`shared_buffers=512MB`, `pg_textsearch.memory_limit=64MB`) when hosting `1+ GB` `pg_textsearch` BM25 indexes (e.g. 250k+ full-text emails) to give background segment compaction ample headroom.
+- **Kubernetes + CloudNativePG (HA-ready):** [`chart/`](chart/) ships a hardened non-root (`UID 65532`, read-only rootfs, dropped capabilities) Helm chart with optional `replicaCount: 2+`, `podDisruptionBudget`, `podAntiAffinity`, `strategy`, and a private pod-only Prometheus metrics listener (`metrics.enabled: true`, `DELPHI_METRICS_ADDR=":9090"`, never exposed on the HTTP `Service`). Delphi pods are safe to run multi-replica: `/mcp` runs in stateless Streamable HTTP mode, startup migrations and partition DDL (`UpsertCollection`/`DeleteCollection`/`CreateGeneration`/`RetireGeneration`) serialize across replicas via PostgreSQL advisory locks, async workers coordinate with `FOR UPDATE SKIP LOCKED` + CAS leases, `delphi_readonly` least-privilege grants are reconciled automatically when that role exists, and `DELPHI_READONLY_DATABASE_URL` tolerates standby scaling/switchovers by falling back transparently to a primary `READ ONLY` transaction when the standby has zero ready endpoints. [`ops/postgres/Dockerfile`](ops/postgres/Dockerfile) builds a checksum-pinned CloudNativePG PostgreSQL 18 image with `pgvector` and `pg_textsearch 1.6.1`. Size PostgreSQL at `2 GiB` RAM for small/medium corpora, or `4 GiB` (`shared_buffers=512MB`, `pg_textsearch.memory_limit=64MB`) when hosting `1+ GB` `pg_textsearch` BM25 indexes (e.g. 250k+ full-text emails) to give background segment compaction ample headroom.
 
 <details>
 <summary><strong>Environment variables (binary defaults vs Docker Compose overrides)</strong></summary>
@@ -361,8 +361,9 @@ flowchart LR
 | Variable | Binary default | Purpose |
 |---|---|---|
 | `DELPHI_LISTEN_ADDR` | `:8080` | HTTP listen address |
+| `DELPHI_METRICS_ADDR` | *(empty — disabled)* | Optional private Prometheus `/metrics` listen address (e.g. `:9090`; never served on `DELPHI_LISTEN_ADDR`) |
 | `DELPHI_DATABASE_URL` | `postgres://delphi:delphi@127.0.0.1:5432/delphi?sslmode=disable` | PostgreSQL 18 DSN |
-| `DELPHI_READONLY_DATABASE_URL` | *(empty — uses primary pool in `READ ONLY` tx)* | Optional dedicated read-only PostgreSQL pool for analytical SQL queries |
+| `DELPHI_READONLY_DATABASE_URL` | *(empty — uses primary pool in `READ ONLY` tx)* | Optional dedicated read-only standby pool for analytical SQL (auto-falls back to primary `READ ONLY` tx if standby is unreachable) |
 | `DELPHI_LITELLM_BASE_URL` | `http://localhost:4000` | OpenAI/LiteLLM-compatible gateway URL (`docker-compose.yml` defaults to `http://host.docker.internal:4000`) |
 | `DELPHI_LITELLM_API_KEY` | *(empty)* | Scoped gateway key for embeddings, reranking, and `/v1/decisions` |
 | `DELPHI_EMBED_MODEL` | `qwen3-embedding:0.6b` | 1024-d embedding model name on gateway |

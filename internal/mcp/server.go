@@ -34,6 +34,9 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 	}
 
 	listReadable := func(ctx context.Context) ([]sqlquery.AuthorizedCollection, error) {
+		if store == nil {
+			return nil, fmt.Errorf("database store not configured")
+		}
 		cols, err := store.ListCollections(ctx)
 		if err != nil {
 			return nil, err
@@ -355,5 +358,7 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 
 	return mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return srv
-	}, nil)
+	}, &mcp.StreamableHTTPOptions{
+		Stateless: true,
+	})
 }

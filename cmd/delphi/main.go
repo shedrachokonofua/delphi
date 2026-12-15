@@ -21,6 +21,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
 	delphimcp "github.com/shedrachokonofua/delphi/internal/mcp"
+	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
@@ -33,6 +34,7 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
 	cfg := config.LoadFromEnv()
 
 	if *dump30 != "" || *dump31 != "" {
@@ -111,12 +113,17 @@ func main() {
 	geminiJudge := judge.NewLiteLLMDecisionJudge("gemini_decision", cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, cfg.DecisionModel, true)
 	jevJudge := judge.NewLiteLLMDecisionJudge("typesafe_jev", cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, cfg.TypeSafeJevModel, true)
 
+	reg := metrics.NewRegistry(metrics.NewStoreStatsSource(store))
+
 	ing := ingest.NewService(store, pub)
 	eng := search.NewEngine(store, sched, localJudge, decisionJudge, geminiJudge, jevJudge)
+	eng.Metrics = reg
 	ctxAsm := contextasm.New(store)
 	evalSvc := eval.NewService(store, eng)
 	recEng := recommend.NewEngine(store, localJudge, decisionJudge, geminiJudge, jevJudge)
 	sqlExec := sqlquery.NewExecutor(store, eng)
+	sqlExec.Metrics = reg
+	sqlExec.Logger = logger
 
 	if cfg.WorkerEnabled {
 		w := worker.New(store, sched, cfg.WorkerPollEvery, logger)
@@ -128,6 +135,7 @@ func main() {
 		}
 		w.EvalExec = evalSvc
 		w.Publisher = pub
+		w.Metrics = reg
 		go w.Run(ctx)
 		logger.Info("async CAS-leased worker started (embed + derived.* tag + eval)", "poll", cfg.WorkerPollEvery)
 	}
@@ -148,6 +156,7 @@ func main() {
 		BatchConc:   cfg.BatchConcurrency,
 		CORSOrigins: cfg.AllowedOrigins,
 		MCPHandler:  mcpHandler,
+		Metrics:     reg,
 	}
 	handler, _ := apiSrv.Handler()
 
@@ -157,15 +166,34 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	var metricsSrv *http.Server
+	if cfg.MetricsAddr != "" {
+		metricsSrv = &http.Server{
+			Addr:              cfg.MetricsAddr,
+			Handler:           reg.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		go func() {
+			logger.Info("private prometheus metrics server listening", "addr", cfg.MetricsAddr)
+			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Error("metrics server error", "addr", cfg.MetricsAddr, "err", err)
+			}
+		}()
+	}
+
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		if metricsSrv != nil {
+			_ = metricsSrv.Shutdown(shutCtx)
+		}
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
 	logger.Info("delphi server listening",
 		"addr", cfg.ListenAddr,
+		"metrics_addr", cfg.MetricsAddr,
 		"litellm", cfg.LiteLLMBaseURL,
 		"nats_enabled", cfg.NATSURL != "",
 	)

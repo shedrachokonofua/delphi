@@ -26,6 +26,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
 	delphimcp "github.com/shedrachokonofua/delphi/internal/mcp"
+	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
@@ -880,13 +881,17 @@ func TestDelphiAuthzAndAnalyticalSQL(t *testing.T) {
 	sched := worker.NewScheduler(emb)
 	ing := ingest.NewService(store, events.Noop())
 	mj := &mockJudge{}
+	reg := metrics.NewRegistry(metrics.NewStoreStatsSource(store))
 	eng := search.NewEngine(store, sched, mj)
+	eng.Metrics = reg
 	ctxAsm := contextasm.New(store)
 	evalSvc := eval.NewService(store, eng)
 	recEng := recommend.NewEngine(store, mj)
 	sqlExec := sqlquery.NewExecutor(store, eng)
+	sqlExec.Metrics = reg
 	w := worker.New(store, sched, 0, nil)
 	w.Judges = map[string]judge.Judge{mj.Name(): mj}
+	w.Metrics = reg
 
 	srv := &api.Server{
 		Store:      store,
@@ -898,6 +903,7 @@ func TestDelphiAuthzAndAnalyticalSQL(t *testing.T) {
 		Recommend:  recEng,
 		SQL:        sqlExec,
 		MCPHandler: delphimcp.NewHandler(store, authz, ing, eng, ctxAsm, sqlExec),
+		Metrics:    reg,
 	}
 	h, _ := srv.Handler()
 	ts := httptest.NewServer(h)
@@ -1060,5 +1066,111 @@ func TestDelphiAuthzAndAnalyticalSQL(t *testing.T) {
 	resp, delRes := doJSON(t, ts, http.MethodDelete, "/v1/collections/daimyo.memory", daimyoAdminTok, nil)
 	if resp.StatusCode != 200 || delRes["deleted"] != true {
 		t.Fatalf("delegated DELETE collection failed %d: %v", resp.StatusCode, delRes)
+	}
+
+	// 6. Tier-1 HA verification:
+	//    a) Concurrent db.Open across 3 independent stores (serialized via pg_advisory_lock('delphi_migrations')).
+	//    b) Concurrent brand-new UpsertCollection for the SAME collection across independent stores (serialized via pg_advisory_xact_lock('delphi_ddl')).
+	//    c) Stateless MCP tools/call on a fresh handler instance with zero Mcp-Session-Id.
+	//    d) Private /metrics Prometheus exposition output.
+	stores := make([]*db.Store, 3)
+	openErrs := make(chan error, 3)
+	var openWG sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		openWG.Add(1)
+		go func(idx int) {
+			defer openWG.Done()
+			st, err := db.Open(ctx, dsn, 4)
+			if err != nil {
+				openErrs <- err
+				return
+			}
+			stores[idx] = st
+		}(i)
+	}
+	openWG.Wait()
+	close(openErrs)
+	for err := range openErrs {
+		t.Fatalf("concurrent db.Open failed: %v", err)
+	}
+	for _, st := range stores {
+		defer st.Close()
+	}
+
+	colIDs := make(chan int, 6)
+	ddlErrs := make(chan error, 6)
+	var ddlWG sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		ddlWG.Add(1)
+		st := stores[i%len(stores)]
+		go func(idx int, s *db.Store) {
+			defer ddlWG.Done()
+			c, err := s.UpsertCollection(ctx, db.UpsertCollectionParams{
+				Name:        "daimyo.concurrent.race",
+				Description: fmt.Sprintf("race-pod-%d", idx),
+			})
+			if err != nil {
+				ddlErrs <- err
+				return
+			}
+			colIDs <- c.ID
+		}(i, st)
+	}
+	ddlWG.Wait()
+	close(ddlErrs)
+	close(colIDs)
+	for err := range ddlErrs {
+		t.Fatalf("concurrent brand-new UpsertCollection failed: %v", err)
+	}
+	firstID := 0
+	for cid := range colIDs {
+		if firstID == 0 {
+			firstID = cid
+		} else if cid != firstID {
+			t.Fatalf("concurrent UpsertCollection created divergent IDs: %d vs %d", firstID, cid)
+		}
+	}
+	if err := stores[0].DeleteCollection(ctx, "daimyo.concurrent.race"); err != nil {
+		t.Fatalf("cleanup daimyo.concurrent.race: %v", err)
+	}
+
+	// Stateless MCP direct tools/call without initialize or session header.
+	mcpReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_collections","arguments":{}}}`))
+	mcpReq.Header.Set("Authorization", "Bearer "+adminTok)
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpReq.Header.Set("Accept", "application/json, text/event-stream")
+	mcpResp, err := http.DefaultClient.Do(mcpReq)
+	if err != nil {
+		t.Fatalf("stateless MCP tools/call: %v", err)
+	}
+	mcpRaw, _ := io.ReadAll(mcpResp.Body)
+	mcpResp.Body.Close()
+	if mcpResp.StatusCode != 200 || !strings.Contains(string(mcpRaw), `"result"`) {
+		t.Fatalf("stateless MCP tools/call failed %d: %s", mcpResp.StatusCode, string(mcpRaw))
+	}
+
+	// Verify private /metrics exposition output.
+	metricsTS := httptest.NewServer(reg.Handler())
+	defer metricsTS.Close()
+	mResp, err := http.Get(metricsTS.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	mBody, _ := io.ReadAll(mResp.Body)
+	mResp.Body.Close()
+	prom := string(mBody)
+	for _, want := range []string{
+		"delphi_up 1",
+		"delphi_http_requests_total{",
+		"delphi_search_requests_total{",
+		"delphi_sql_queries_total{",
+		"delphi_sql_ro_fallback_total 0",
+		"delphi_worker_jobs_total{",
+		"delphi_collections_total ",
+		`delphi_db_pool_conns{pool="rw",`,
+	} {
+		if !strings.Contains(prom, want) {
+			t.Fatalf("e2e /metrics missing %q:\n%s", want, prom)
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/auth"
 	"github.com/shedrachokonofua/delphi/internal/config"
 	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
 )
@@ -525,5 +527,65 @@ func TestLivePG18AuthzAndAnalyticalSQL(t *testing.T) {
 	}
 	if !foundCustom || !strings.Contains(sch.Examples[0], "delphi_score") {
 		t.Fatalf("expected custom_lbl and delphi_score example in schema: %+v", sch)
+	}
+
+	// 8. Verify HA ReadOnly standby fallback + Prometheus metrics when standby endpoint is temporarily unreachable!
+	mreg := metrics.NewRegistry(metrics.NewStoreStatsSource(store))
+	execSvc.Metrics = mreg
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	unreachableRO := fmt.Sprintf("postgres://delphi_readonly@%s/postgres?sslmode=disable&connect_timeout=1", closedAddr)
+	if err := store.OpenReadOnly(ctx, unreachableRO, 4); err != nil {
+		t.Fatalf("OpenReadOnly should not fail on unreachable standby: %v", err)
+	}
+
+	fbRes, err := execSvc.QueryCollection(ctx, ac1, readable, sqlquery.QueryRequest{
+		SQL: `SELECT external_id FROM records ORDER BY external_id`,
+	})
+	if err != nil {
+		t.Fatalf("expected transparent RO->RW READ ONLY fallback to succeed, got err=%v", err)
+	}
+	if fbRes.RowCount != 2 {
+		t.Fatalf("expected 2 rows via RO fallback, got %d", fbRes.RowCount)
+	}
+	if got := mreg.SQLROFallbackCount(); got != 1 {
+		t.Fatalf("expected delphi_sql_ro_fallback_total == 1, got %d", got)
+	}
+
+	// Cancelled context MUST NOT trigger fallback counter.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := execSvc.QueryCollection(cancelCtx, ac1, readable, sqlquery.QueryRequest{
+		SQL: `SELECT external_id FROM records`,
+	}); err == nil {
+		t.Fatalf("expected cancelled context error")
+	}
+	if got := mreg.SQLROFallbackCount(); got != 1 {
+		t.Fatalf("cancelled context must not trigger RO fallback (still 1), got %d", got)
+	}
+
+	// Rejected SQL increments status="rejected" without touching fallback.
+	if _, err := execSvc.QueryCollection(ctx, ac1, readable, sqlquery.QueryRequest{
+		SQL: `DELETE FROM records`,
+	}); !errors.Is(err, sqlquery.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on DELETE, got %v", err)
+	}
+
+	promText := string(mreg.Render(ctx))
+	for _, want := range []string{
+		"delphi_sql_ro_fallback_total 1",
+		`delphi_sql_queries_total{mode="single",status="ok"} 1`,
+		`delphi_sql_queries_total{mode="single",status="rejected"} 1`,
+		`delphi_db_pool_conns{pool="ro",state="max"} 4`,
+	} {
+		if !strings.Contains(promText, want) {
+			t.Fatalf("missing metric %q in render:\n%s", want, promText)
+		}
 	}
 }

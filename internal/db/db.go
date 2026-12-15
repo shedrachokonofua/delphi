@@ -3,6 +3,8 @@ package db
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -87,6 +89,11 @@ func (s *Store) Close() {
 
 // OpenReadOnly configures a dedicated read-only pgxpool (e.g. from DELPHI_READONLY_DATABASE_URL)
 // used for analytical SQL queries. Safe to skip when no separate read-only DSN is set.
+//
+// In HA deployments (e.g. CloudNativePG scaling 1->2 or standby maintenance/switchover),
+// the read-only service may temporarily have 0 ready endpoints at pod startup. OpenReadOnly
+// only fails on invalid DSN/pool configuration; if the initial ping fails it logs a warning
+// and still attaches the pool so pgx connects automatically once the standby is ready.
 func (s *Store) OpenReadOnly(ctx context.Context, dsn string, maxConns int32) error {
 	if dsn == "" {
 		return nil
@@ -99,15 +106,23 @@ func (s *Store) OpenReadOnly(ctx context.Context, dsn string, maxConns int32) er
 		return fmt.Errorf("parse readonly dsn: %w", err)
 	}
 	cfg.MaxConns = maxConns
+	if cfg.ConnConfig.ConnectTimeout == 0 {
+		cfg.ConnConfig.ConnectTimeout = 2 * time.Second
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("open readonly pool: %w", err)
 	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return fmt.Errorf("ping readonly db: %w", err)
+	if s.roPool != nil {
+		s.roPool.Close()
 	}
 	s.roPool = pool
+
+	pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		slog.Warn("readonly postgres pool initial ping failed; keeping pool attached for automatic reconnect when standby is ready", "err", err)
+	}
 	return nil
 }
 
@@ -122,54 +137,157 @@ func (s *Store) ReadOnlyPool() *pgxpool.Pool {
 	return s.Pool
 }
 
+// DedicatedReadOnlyPool returns the dedicated read-only pool when configured, or nil if using the primary pool.
+func (s *Store) DedicatedReadOnlyPool() *pgxpool.Pool {
+	if s == nil {
+		return nil
+	}
+	return s.roPool
+}
+
+// EnsureReadOnlyRoleGrants idempotently configures least-privilege SELECT grants for delphi_readonly
+// when that PostgreSQL role exists, serialized under the cluster migration advisory lock.
+func (s *Store) EnsureReadOnlyRoleGrants(ctx context.Context) error {
+	conn, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire grant conn: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('delphi_migrations'))`); err != nil {
+		return fmt.Errorf("acquire migration advisory lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtext('delphi_migrations'))`)
+	}()
+	return ensureReadOnlyRoleGrants(ctx, conn)
+}
+
 func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire migration conn: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('delphi_migrations'))`); err != nil {
+		return fmt.Errorf("acquire migration advisory lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtext('delphi_migrations'))`)
+	}()
+
 	var exists bool
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.collections') IS NOT NULL`).Scan(&exists); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT to_regclass('public.collections') IS NOT NULL`).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {
-		if _, err := pool.Exec(ctx, sqlschema.InitSQL); err != nil {
+		if _, err := conn.Exec(ctx, sqlschema.InitSQL); err != nil {
 			return fmt.Errorf("0001_init.sql: %w", err)
 		}
-		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0001_init') ON CONFLICT DO NOTHING`); err != nil {
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0001_init') ON CONFLICT DO NOTHING`); err != nil {
 			return err
 		}
 	}
 	var m2 bool
-	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0002_full_platform')`).Scan(&m2); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0002_full_platform')`).Scan(&m2); err != nil {
 		return err
 	}
 	if !m2 {
-		if _, err := pool.Exec(ctx, sqlschema.Migration0002SQL); err != nil {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0002SQL); err != nil {
 			return fmt.Errorf("0002_full_platform.sql: %w", err)
 		}
-		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0002_full_platform') ON CONFLICT DO NOTHING`); err != nil {
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0002_full_platform') ON CONFLICT DO NOTHING`); err != nil {
 			return err
 		}
 	}
 	var m3 bool
-	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0003_parallel_writes')`).Scan(&m3); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0003_parallel_writes')`).Scan(&m3); err != nil {
 		return err
 	}
 	if !m3 {
-		if _, err := pool.Exec(ctx, sqlschema.Migration0003SQL); err != nil {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0003SQL); err != nil {
 			return fmt.Errorf("0003_parallel_writes.sql: %w", err)
 		}
-		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0003_parallel_writes') ON CONFLICT DO NOTHING`); err != nil {
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0003_parallel_writes') ON CONFLICT DO NOTHING`); err != nil {
 			return err
 		}
 	}
 	var m4 bool
-	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0004_authz_and_sql')`).Scan(&m4); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0004_authz_and_sql')`).Scan(&m4); err != nil {
 		return err
 	}
 	if !m4 {
-		if _, err := pool.Exec(ctx, sqlschema.Migration0004SQL); err != nil {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0004SQL); err != nil {
 			return fmt.Errorf("0004_authz_and_sql.sql: %w", err)
 		}
-		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0004_authz_and_sql') ON CONFLICT DO NOTHING`); err != nil {
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0004_authz_and_sql') ON CONFLICT DO NOTHING`); err != nil {
 			return err
 		}
+	}
+	if err := ensureReadOnlyRoleGrants(ctx, conn); err != nil {
+		return fmt.Errorf("ensure delphi_readonly grants: %w", err)
+	}
+	return nil
+}
+
+func ensureReadOnlyRoleGrants(ctx context.Context, conn *pgxpool.Conn) error {
+	var roleExists bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'delphi_readonly')`).Scan(&roleExists); err != nil {
+		return err
+	}
+	if !roleExists {
+		return nil
+	}
+	var curUser string
+	if err := conn.QueryRow(ctx, `SELECT current_user`).Scan(&curUser); err != nil {
+		return fmt.Errorf("query current_user: %w", err)
+	}
+	stmts := []string{
+		`GRANT USAGE ON SCHEMA public TO delphi_readonly`,
+		`GRANT SELECT ON ALL TABLES IN SCHEMA public TO delphi_readonly`,
+		`REVOKE SELECT ON collection_grants, namespace_grants, jobs FROM delphi_readonly`,
+		fmt.Sprintf(`ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA public GRANT SELECT ON TABLES TO delphi_readonly`, pgx.Identifier{curUser}.Sanitize()),
+	}
+	for _, stmt := range stmts {
+		if _, err := conn.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("readonly grant [%s]: %w", stmt, err)
+		}
+	}
+	return nil
+}
+
+func grantReadOnlyOnTablesTx(ctx context.Context, tx pgx.Tx, tables ...string) error {
+	if len(tables) == 0 {
+		return nil
+	}
+	var roleExists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'delphi_readonly')`).Scan(&roleExists); err != nil {
+		return err
+	}
+	if !roleExists {
+		return nil
+	}
+	sanitized := make([]string, 0, len(tables))
+	for _, tbl := range tables {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, tbl).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			sanitized = append(sanitized, pgx.Identifier{tbl}.Sanitize())
+		}
+	}
+	if len(sanitized) == 0 {
+		return nil
+	}
+	stmt := fmt.Sprintf(`GRANT SELECT ON %s TO delphi_readonly`, strings.Join(sanitized, ", "))
+	if _, err := tx.Exec(ctx, stmt); err != nil {
+		return fmt.Errorf("grant readonly on partitions: %w", err)
 	}
 	return nil
 }

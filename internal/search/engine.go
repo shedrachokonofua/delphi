@@ -19,6 +19,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
+	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/worker"
 )
 
@@ -175,6 +176,7 @@ type Engine struct {
 	Store      *db.Store
 	Scheduler  *worker.Scheduler
 	Judges     map[string]judge.Judge
+	Metrics    *metrics.Registry
 	embedCache *ttlLRU[string, []float32]
 	routeCache *ttlLRU[string, *judge.RouteDecision]
 }
@@ -224,9 +226,23 @@ type candItem struct {
 	finalScore   float64
 }
 
-func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*Response, error) {
+func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (resp *Response, retErr error) {
 	tTotal := time.Now()
 	searchID := uuid.NewString()
+	profileForMetrics := "unknown"
+	defer func() {
+		reranked := false
+		status := "ok"
+		if retErr != nil {
+			status = "error"
+		} else if resp != nil {
+			reranked = resp.Execution.JudgedCount > 0
+			if resp.Execution.Degraded {
+				status = "degraded"
+			}
+		}
+		e.Metrics.ObserveSearch(profileForMetrics, reranked, status, time.Since(tTotal))
+	}()
 
 	if req.FilterExpr != nil && req.Where != nil {
 		return nil, fmt.Errorf("%w: filter and where are mutually exclusive", ErrBadRequest)
@@ -236,6 +252,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
+	profileForMetrics = profileName
 
 	mode := req.Mode
 	if mode == "" {
@@ -360,9 +377,11 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 	if activeRouter != nil {
 		routeCacheKey := ScopedCacheKey(req.ScopeHash, col.Name, strconv.Itoa(col.ProfileVersion), routerName, col.Description, queries[0])
 		if cached, ok := e.routeCache.Get(routeCacheKey); ok {
+			e.Metrics.IncSearchCache("route", true)
 			routeDec = cached
 			routeDurMs = 0
 		} else {
+			e.Metrics.IncSearchCache("route", false)
 			routeWG.Add(1)
 			go func() {
 				defer routeWG.Done()
@@ -436,9 +455,11 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 			for _, q := range queries {
 				embKey := ScopedCacheKey(req.ScopeHash, litellmModel, prof.QueryInstruct, q)
 				if cached, ok := e.embedCache.Get(embKey); ok {
+					e.Metrics.IncSearchCache("embed", true)
 					vecs = append(vecs, cached)
 					continue
 				}
+				e.Metrics.IncSearchCache("embed", false)
 				v, err := e.Scheduler.EmbedInteractive(vecCtx, litellmModel, prof.QueryInstruct, q)
 				if err != nil {
 					embedErr = err
@@ -736,7 +757,17 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 				TokenCount: c.tokenCount,
 			})
 		}
+		tJudge := time.Now()
 		jResp, err := activeJudge.Score(ctx, jReq)
+		judgeStatus := "ok"
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				judgeStatus = "timeout"
+			} else {
+				judgeStatus = "error"
+			}
+		}
+		e.Metrics.ObserveJudge(activeJudge.Name(), judgeStatus, time.Since(tJudge))
 		if err != nil {
 			if prof.JudgeOnFailure == "error" {
 				return nil, fmt.Errorf("judge failed (on_failure=error): %w", err)

@@ -16,6 +16,7 @@ type OIDCProviderConfig struct {
 // Config holds all runtime settings for the delphi server.
 type Config struct {
 	ListenAddr          string
+	MetricsAddr         string
 	DatabaseURL         string
 	ReadOnlyDatabaseURL string
 	DBMaxConns          int32
@@ -49,6 +50,7 @@ type Config struct {
 func LoadFromEnv() Config {
 	cfg := Config{
 		ListenAddr:          envOr("DELPHI_LISTEN_ADDR", ":8080"),
+		MetricsAddr:         strings.TrimSpace(os.Getenv("DELPHI_METRICS_ADDR")),
 		DatabaseURL:         envOr("DELPHI_DATABASE_URL", "postgres://delphi:delphi@127.0.0.1:5432/delphi?sslmode=disable"),
 		ReadOnlyDatabaseURL: strings.TrimSpace(os.Getenv("DELPHI_READONLY_DATABASE_URL")),
 		DBMaxConns:          int32(envInt("DELPHI_DB_MAX_CONNS", 16)),

@@ -253,17 +253,30 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 	s.ddlMu.Lock()
 	defer s.ddlMu.Unlock()
 
-	existing, err := s.GetCollection(ctx, p.Name)
-	if err != nil && !errors.Is(err, ErrNotFound) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	// Cluster-wide DDL advisory lock serializes concurrent collection creation/updates across HA replicas.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('delphi_ddl'))`); err != nil {
+		return nil, fmt.Errorf("acquire ddl advisory lock: %w", err)
+	}
+
+	var existingID int
+	var existingEgress bool
+	err = tx.QueryRow(ctx, `SELECT id, egress_allowed FROM collections WHERE name = $1`, p.Name).Scan(&existingID, &existingEgress)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
 
-	if existing != nil {
-		egress := existing.EgressAllowed
+	if err == nil {
+		egress := existingEgress
 		if p.EgressAllowed != nil {
 			egress = *p.EgressAllowed
 		}
-		_, err := s.Pool.Exec(ctx, `
+		_, err := tx.Exec(ctx, `
 			UPDATE collections
 			SET trust_domain = $2,
 			    description = $3,
@@ -274,9 +287,18 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 			    profile_version = profile_version + 1,
 			    updated_at = now()
 			WHERE id = $1`,
-			existing.ID, p.TrustDomain, p.Description, egress, p.ValidTimeDefault, schemaJSON, profilesJSON)
+			existingID, p.TrustDomain, p.Description, egress, p.ValidTimeDefault, schemaJSON, profilesJSON)
 		if err != nil {
 			return nil, fmt.Errorf("update collection: %w", err)
+		}
+		if err := grantReadOnlyOnTablesTx(ctx, tx,
+			fmt.Sprintf("records_c%d", existingID),
+			fmt.Sprintf("passages_c%d", existingID),
+		); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("commit collection update: %w", err)
 		}
 		return s.GetCollection(ctx, p.Name)
 	}
@@ -285,12 +307,6 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 	if p.EgressAllowed != nil {
 		egress = *p.EgressAllowed
 	}
-
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback(ctx)
 
 	var colID int
 	if err := tx.QueryRow(ctx, `
@@ -360,6 +376,16 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 		if _, err := tx.Exec(ctx, stmt); err != nil {
 			return nil, fmt.Errorf("provision ddl [%s]: %w", stmt, err)
 		}
+	}
+
+	if err := grantReadOnlyOnTablesTx(ctx, tx,
+		fmt.Sprintf("records_c%d", colID),
+		fmt.Sprintf("passage_sets_c%d", colID),
+		fmt.Sprintf("passages_c%d", colID),
+		fmt.Sprintf("passage_bits_g%d", genID),
+		fmt.Sprintf("passage_vectors_g%d", genID),
+	); err != nil {
+		return nil, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -445,6 +471,10 @@ func (s *Store) DeleteCollection(ctx context.Context, colName string) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('delphi_ddl'))`); err != nil {
+		return fmt.Errorf("acquire ddl advisory lock: %w", err)
+	}
 
 	var colID int
 	err = tx.QueryRow(ctx, `SELECT id FROM collections WHERE name = $1 FOR UPDATE`, colName).Scan(&colID)

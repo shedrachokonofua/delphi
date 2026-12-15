@@ -17,6 +17,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/eval"
 	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
+	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
@@ -135,6 +136,7 @@ type Server struct {
 	batchSem    chan struct{}
 	CORSOrigins []string
 	MCPHandler  http.Handler
+	Metrics     *metrics.Registry
 }
 
 func (s *Server) Handler() (http.Handler, huma.API) {
@@ -259,6 +261,9 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 	}
 	if len(s.CORSOrigins) > 0 {
 		h = auth.CORSMiddleware(s.CORSOrigins)(h)
+	}
+	if s.Metrics != nil {
+		h = s.Metrics.HTTPMiddleware(h)
 	}
 	return h, humaAPI
 }

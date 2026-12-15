@@ -19,6 +19,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/events"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
+	"github.com/shedrachokonofua/delphi/internal/metrics"
 )
 
 // EvalExecutor runs an async eval_runs entry (wired from internal/eval to avoid import cycles).
@@ -179,6 +180,7 @@ type Worker struct {
 	Publisher events.Publisher
 	PollEvery time.Duration
 	Logger    *slog.Logger
+	Metrics   *metrics.Registry
 }
 
 func New(store *db.Store, sched *Scheduler, pollEvery time.Duration, logger *slog.Logger) *Worker {
@@ -237,7 +239,7 @@ type leasedJob struct {
 
 // ProcessOne claims one pending/expired-lease job (embed, tag, or eval), runs inference outside any DB tx,
 // and commits results in a final CAS-fenced transaction.
-func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
+func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	leaseToken := uuid.New()
 	var job leasedJob
 
@@ -284,6 +286,14 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 		_ = tx.Commit(ctx)
 		return true, w.processTagJob(ctx, job)
 	}
+
+	defer func() {
+		if retErr != nil {
+			w.Metrics.IncWorkerJob("embed", "error")
+		} else {
+			w.Metrics.IncWorkerJob("embed", "ok")
+		}
+	}()
 
 	if job.generationID == nil || job.recordID == nil {
 		_, _ = tx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
@@ -465,6 +475,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 func (w *Worker) processEvalJob(ctx context.Context, job leasedJob) error {
 	if w.EvalExec == nil {
 		w.failJob(ctx, job.id, job.leaseToken, "eval executor not configured")
+		w.Metrics.IncWorkerJob("eval", "error")
 		return nil
 	}
 	var p struct {
@@ -474,19 +485,30 @@ func (w *Worker) processEvalJob(ctx context.Context, job leasedJob) error {
 	runID, err := uuid.Parse(p.RunID)
 	if err != nil {
 		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		w.Metrics.IncWorkerJob("eval", "error")
 		return err
 	}
 	if err := w.EvalExec.ExecuteEvalRun(ctx, runID); err != nil {
 		w.failJob(ctx, job.id, job.leaseToken, err.Error())
+		w.Metrics.IncWorkerJob("eval", "error")
 		return err
 	}
 	_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+	w.Metrics.IncWorkerJob("eval", "ok")
 	return nil
 }
 
 // processTagJob executes a declarative derived.* classifier (Choice/Noul) via an authorized Judge
 // and stores provenance strictly inside records.derived[name] without mutating authoritative source fields.
-func (w *Worker) processTagJob(ctx context.Context, job leasedJob) error {
+func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error) {
+	failed := false
+	defer func() {
+		if failed || retErr != nil {
+			w.Metrics.IncWorkerJob("tag", "error")
+		} else {
+			w.Metrics.IncWorkerJob("tag", "ok")
+		}
+	}()
 	if job.recordID == nil {
 		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
 		return nil
@@ -503,15 +525,18 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) error {
 	j := w.Judges[tg.Provider]
 	if j == nil {
 		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("unknown tagger provider %q", tg.Provider))
+		failed = true
 		return nil
 	}
 	if j.RequiresEgress() && !egressAllowed {
 		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("provider %q blocked by egress_allowed=false", tg.Provider))
+		failed = true
 		return nil
 	}
 	cls, ok := j.(judge.Classifier)
 	if !ok {
 		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("provider %q does not implement Classifier", tg.Provider))
+		failed = true
 		return nil
 	}
 

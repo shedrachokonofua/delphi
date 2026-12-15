@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -208,14 +209,23 @@ func (e *Engine) SearchFederated(ctx context.Context, req FederatedRequest) (*Fe
 					Text: txt,
 				})
 			}
-			if jResp, err := j.Score(ctx, judge.ScoreRequest{
+			tJudge := time.Now()
+			jResp, err := j.Score(ctx, judge.ScoreRequest{
 				Query:         req.Query,
 				Criteria:      req.JudgeCriteria,
 				Candidates:    cands,
 				MaxCandidates: 40,
 				MaxTokens:     16000,
 				DeadlineMs:    4000,
-			}); err == nil {
+			})
+			if err != nil {
+				st := "error"
+				if errors.Is(err, context.DeadlineExceeded) {
+					st = "timeout"
+				}
+				e.Metrics.ObserveJudge(j.Name(), st, time.Since(tJudge))
+			} else {
+				e.Metrics.ObserveJudge(j.Name(), "ok", time.Since(tJudge))
 				judged = true
 				for i := range merged {
 					if sc, ok := jResp.Scores[fmt.Sprintf("%d", i)]; ok {

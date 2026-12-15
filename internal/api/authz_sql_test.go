@@ -25,6 +25,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/events"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	delphimcp "github.com/shedrachokonofua/delphi/internal/mcp"
+	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
 )
@@ -313,7 +314,9 @@ CREATE TABLE record_links (
 	authz := &auth.Authorizer{Store: store, Verifier: verifier}
 	ing := ingest.NewService(store, events.Noop())
 	ctxAsm := contextasm.New(store)
+	reg := metrics.NewRegistry(metrics.NewStoreStatsSource(store))
 	sqlExec := sqlquery.NewExecutor(store, stubSQLSearcher{})
+	sqlExec.Metrics = reg
 
 	srv := &api.Server{
 		Store:      store,
@@ -322,6 +325,7 @@ CREATE TABLE record_links (
 		Context:    ctxAsm,
 		SQL:        sqlExec,
 		MCPHandler: delphimcp.NewHandler(store, authz, ing, nil, ctxAsm, sqlExec),
+		Metrics:    reg,
 	}
 	h, _ := srv.Handler()
 	ts := httptest.NewServer(h)
@@ -509,6 +513,51 @@ CREATE TABLE record_links (
 	})
 	if sqlCallResp.StatusCode != 200 || !strings.Contains(sqlCallBody, "doc-acme-1") || strings.Contains(sqlCallBody, "doc-beta-parent") {
 		t.Fatalf("MCP sql_query unexpected response %d: %s", sqlCallResp.StatusCode, sqlCallBody)
+	}
+
+	// 7b. Stateless HA MCP: spin up a completely fresh second pod handler with zero shared session state
+	// and execute tools/call directly without any prior initialize or Mcp-Session-Id!
+	srvPodB := &api.Server{
+		Store:      store,
+		Auth:       authz,
+		Ingest:     ing,
+		Context:    ctxAsm,
+		SQL:        sqlExec,
+		MCPHandler: delphimcp.NewHandler(store, authz, ing, nil, ctxAsm, sqlExec),
+		Metrics:    reg,
+	}
+	hPodB, _ := srvPodB.Handler()
+	tsPodB := httptest.NewServer(hPodB)
+	defer tsPodB.Close()
+
+	podBCallResp, podBCallBody := callMCP(t, tsPodB, acmeReaderTok, "", map[string]any{
+		"jsonrpc": "2.0", "id": 99, "method": "tools/call",
+		"params": map[string]any{
+			"name": "sql_query",
+			"arguments": map[string]any{
+				"collection": "daimyo.notes",
+				"sql":        "SELECT external_id FROM records ORDER BY external_id",
+			},
+		},
+	})
+	if podBCallResp.StatusCode != 200 || !strings.Contains(podBCallBody, "doc-acme-1") || strings.Contains(podBCallBody, "doc-beta-parent") {
+		t.Fatalf("stateless Pod B MCP tools/call failed %d: %s", podBCallResp.StatusCode, podBCallBody)
+	}
+
+	// Verify HTTP & SQL metrics were captured without collection-name cardinality leakage.
+	prom := string(reg.Render(ctx))
+	for _, want := range []string{
+		`delphi_http_requests_total{method="POST",route="/v1/collections/{col}/sql",status_class="2xx"}`,
+		`delphi_http_requests_total{method="POST",route="/mcp",status_class="2xx"}`,
+		`delphi_sql_queries_total{mode="single",status="ok"}`,
+		`delphi_sql_queries_total{mode="cross",status="ok"}`,
+	} {
+		if !strings.Contains(prom, want) {
+			t.Fatalf("missing metric %q in API metrics render:\n%s", want, prom)
+		}
+	}
+	if strings.Contains(prom, "daimyo.notes") || strings.Contains(prom, "doc-acme-1") {
+		t.Fatalf("high-cardinality collection or record ID leaked into HTTP metrics:\n%s", prom)
 	}
 
 	// 8. Delegated admin DELETE /v1/collections/{col} deletes daimyo.temp cleanly!
