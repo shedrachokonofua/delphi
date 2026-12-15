@@ -71,9 +71,11 @@ type Request struct {
 	Limit       int
 	Cursor      *string
 	View        string // compact | full | ids_only
-	FilterExpr  *string
-	Where       *filter.Node
-	Refinements map[string][]string
+	FilterExpr      *string
+	Where           *filter.Node
+	MandatoryFilter *filter.Node // Authz row-level scope filter; unconditionally ANDed with user filter
+	ScopeHash       string       // Deterministic SHA-256 hex digest of MandatoryFilter for cache isolation
+	Refinements     map[string][]string
 	AsOf        *time.Time
 	Sort        []SortSpec
 	Facets      []FacetSpec
@@ -247,8 +249,8 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 	if limit <= 0 {
 		limit = 10
 	}
-	if limit > 100 {
-		limit = 100
+	if limit > 250 {
+		limit = 250
 	}
 	view := req.View
 	if view == "" {
@@ -308,7 +310,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 
 	// Explicit sort browse/lexical mode (supports deterministic keyset pagination for Mnemo inbox!)
 	if len(req.Sort) > 0 && req.SimilarTo == nil && (mode == "lexical" || len(queries) == 0) {
-		return e.searchSortedRecords(ctx, col, req, rootFilter, queries, limit, view, execInfo, tTotal)
+		return e.searchSortedRecords(ctx, col, req, req.MandatoryFilter, rootFilter, queries, limit, view, execInfo, tTotal)
 	}
 
 	effRecencyWeight := prof.RecencyWeight
@@ -342,7 +344,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 		}
 	}
 
-	candLimit := max(40, min(120, max(limit*4, prof.JudgeMaxCand*2)))
+	candLimit := max(40, min(max(120, limit), max(limit*4, prof.JudgeMaxCand*2)))
 
 	// Determine which legs can run speculatively in parallel right now.
 	specLex := len(queries) > 0 && (mode == "hybrid" || mode == "lexical" || (activeRouter != nil && req.Mode == ""))
@@ -356,7 +358,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 		routeWG    sync.WaitGroup
 	)
 	if activeRouter != nil {
-		routeCacheKey := col.Name + "\x00" + strconv.Itoa(col.ProfileVersion) + "\x00" + routerName + "\x00" + col.Description + "\x00" + queries[0]
+		routeCacheKey := ScopedCacheKey(req.ScopeHash, col.Name, strconv.Itoa(col.ProfileVersion), routerName, col.Description, queries[0])
 		if cached, ok := e.routeCache.Get(routeCacheKey); ok {
 			routeDec = cached
 			routeDurMs = 0
@@ -400,7 +402,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 			defer lexWG.Done()
 			tLex := time.Now()
 			for _, q := range queries {
-				ids, err := e.runLexicalLeg(lexCtx, col, target, q, candLimit, rootFilter, req.Refinements, req.AsOf, lexCands)
+				ids, err := e.runLexicalLeg(lexCtx, col, target, q, candLimit, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, lexCands)
 				if err != nil {
 					lexErr = err
 					return
@@ -432,7 +434,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 			tEmb := time.Now()
 			vecs := make([][]float32, 0, len(queries))
 			for _, q := range queries {
-				embKey := litellmModel + "\x00" + prof.QueryInstruct + "\x00" + q
+				embKey := ScopedCacheKey(req.ScopeHash, litellmModel, prof.QueryInstruct, q)
 				if cached, ok := e.embedCache.Get(embKey); ok {
 					vecs = append(vecs, cached)
 					continue
@@ -450,7 +452,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 			if len(vecs) > 0 {
 				tVec := time.Now()
 				for _, qv := range vecs {
-					ids, vp, err := e.runVectorLeg(vecCtx, col, prof, qv, candLimit, nil, rootFilter, req.Refinements, req.AsOf, vecCands)
+					ids, vp, err := e.runVectorLeg(vecCtx, col, prof, qv, candLimit, nil, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, vecCands)
 					if err != nil {
 						vecErr = err
 						return
@@ -560,13 +562,13 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 	if wantVec {
 		if req.SimilarTo != nil {
 			tEmb := time.Now()
-			sv, err := e.loadSimilarVector(ctx, col, req.SimilarTo.RecordExternalID)
+			sv, err := e.loadSimilarVector(ctx, col, req.SimilarTo.RecordExternalID, req.MandatoryFilter)
 			if err != nil {
 				return nil, err
 			}
 			execInfo.TimingEmbedMs = int(time.Since(tEmb).Milliseconds())
 			tVec := time.Now()
-			ids, vp, err := e.runVectorLeg(ctx, col, prof, sv, candLimit, req.SimilarTo, rootFilter, req.Refinements, req.AsOf, cands)
+			ids, vp, err := e.runVectorLeg(ctx, col, prof, sv, candLimit, req.SimilarTo, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, cands)
 			if err != nil {
 				return nil, fmt.Errorf("vector leg: %w", err)
 			}
@@ -655,7 +657,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 	// --- Associative Graph Boost (HippoRAG 2 style 1-2 hop PPR over record_links in <2ms!) ---
 	if effGraph != nil && effGraph.Hops > 0 && len(ordered) > 0 {
 		tGraph := time.Now()
-		if err := e.applyGraphPPR(ctx, col, effGraph, ordered, cands); err == nil {
+		if err := e.applyGraphPPR(ctx, col, effGraph, req.MandatoryFilter, ordered, cands); err == nil {
 			ordered = ordered[:0]
 			for _, c := range cands {
 				ordered = append(ordered, c)
@@ -902,7 +904,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (*
 	// --- Explicit-Domain Facets (with max 2 disjunctive refinements) ---
 	var facets map[string]FacetResult
 	if len(req.Facets) > 0 {
-		facets, err = e.computeFacets(ctx, col, req.Facets, rootFilter, req.Refinements, req.AsOf, mode)
+		facets, err = e.computeFacets(ctx, col, req.Facets, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, mode)
 		if err != nil {
 			return nil, fmt.Errorf("facets: %w", err)
 		}
@@ -925,6 +927,7 @@ func (e *Engine) runLexicalLeg(
 	col *db.Collection,
 	target, query string,
 	candLimit int,
+	mandatoryFilter *filter.Node,
 	rootFilter *filter.Node,
 	refinements map[string][]string,
 	asOf *time.Time,
@@ -938,7 +941,7 @@ func (e *Engine) runLexicalLeg(
 	// M0 proven: prevents pgx prepared statement generic-plan fallback on pg_textsearch!
 	_, _ = tx.Exec(ctx, `SET LOCAL plan_cache_mode = force_custom_plan`)
 
-	compiled, err := filter.Compile(col, rootFilter, refinements, "", asOf, "r", "r", 2)
+	compiled, err := filter.CompileScoped(col, mandatoryFilter, rootFilter, refinements, "", asOf, "r", "r", 2)
 	if err != nil {
 		return nil, err
 	}
@@ -1017,12 +1020,13 @@ func (e *Engine) runVectorLeg(
 	queryVec []float32,
 	candLimit int,
 	sim *SimilarToSpec,
+	mandatoryFilter *filter.Node,
 	rootFilter *filter.Node,
 	refinements map[string][]string,
 	asOf *time.Time,
 	cands map[string]*candItem,
 ) ([]string, string, error) {
-	compiled, err := filter.Compile(col, rootFilter, refinements, "", asOf, "b", "r", 4)
+	compiled, err := filter.CompileScoped(col, mandatoryFilter, rootFilter, refinements, "", asOf, "b", "r", 4)
 	if err != nil {
 		return nil, "none", err
 	}
@@ -1235,17 +1239,22 @@ func (e *Engine) hydrateCandidates(ctx context.Context, col *db.Collection, item
 	return nil
 }
 
-func (e *Engine) loadSimilarVector(ctx context.Context, col *db.Collection, externalID string) ([]float32, error) {
+func (e *Engine) loadSimilarVector(ctx context.Context, col *db.Collection, externalID string, mandatoryFilter *filter.Node) ([]float32, error) {
+	compiled, err := filter.CompilePredicateOnly(col, mandatoryFilter, "r", "r", 3)
+	if err != nil {
+		return nil, err
+	}
+	args := append([]any{externalID, col.ActiveGeneration}, compiled.Args...)
 	var hv pgvector.HalfVector
-	err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+	err = e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
 		SELECT v.embedding
 		FROM %s r
 		JOIN %s p ON p.set_id = r.current_set_id
 		JOIN %s v ON v.generation_id = $2 AND v.passage_id = p.id
-		WHERE r.external_id = $1 AND NOT r.deleted
+		WHERE r.external_id = $1 AND NOT r.deleted AND (%s)
 		ORDER BY p.chunk_index ASC
-		LIMIT 1`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable()),
-		externalID, col.ActiveGeneration,
+		LIMIT 1`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable(), compiled.SQL),
+		args...,
 	).Scan(&hv)
 	if err != nil {
 		return nil, fmt.Errorf("%w: no embedding found for similar_to record %q", ErrBadRequest, externalID)
@@ -1255,7 +1264,7 @@ func (e *Engine) loadSimilarVector(ctx context.Context, col *db.Collection, exte
 
 // applyGraphPPR runs lightweight 1-2 hop Personalized PageRank over record_links in Go (<2ms)
 // to boost and surface multi-hop connected records (HippoRAG 2 style, zero Neo4j!).
-func (e *Engine) applyGraphPPR(ctx context.Context, col *db.Collection, g *GraphSpec, seeds []*candItem, cands map[string]*candItem) error {
+func (e *Engine) applyGraphPPR(ctx context.Context, col *db.Collection, g *GraphSpec, mandatoryFilter *filter.Node, seeds []*candItem, cands map[string]*candItem) error {
 	seedLimit := min(20, len(seeds))
 	alpha := g.PPRAlpha
 	if alpha <= 0 || alpha >= 1 {
@@ -1354,10 +1363,15 @@ func (e *Engine) applyGraphPPR(ctx context.Context, col *db.Collection, g *Graph
 		newExts = newExts[:10]
 	}
 	if len(newExts) > 0 {
+		compiled, cerr := filter.CompilePredicateOnly(col, mandatoryFilter, "r", "r", 2)
+		if cerr != nil {
+			return cerr
+		}
+		args := append([]any{newExts}, compiled.Args...)
 		rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
 			SELECT r.id, r.external_id, r.version, r.title, COALESCE(r.body,''), r.fields, COALESCE(r.group_key,''), r.occurred_at
 			FROM %s r
-			WHERE NOT r.deleted AND r.external_id = ANY($1)`, col.RecordsTable()), newExts)
+			WHERE NOT r.deleted AND r.external_id = ANY($1) AND (%s)`, col.RecordsTable(), compiled.SQL), args...)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -1389,6 +1403,7 @@ func (e *Engine) searchSortedRecords(
 	ctx context.Context,
 	col *db.Collection,
 	req Request,
+	mandatoryFilter *filter.Node,
 	rootFilter *filter.Node,
 	queries []string,
 	limit int,
@@ -1409,7 +1424,7 @@ func (e *Engine) searchSortedRecords(
 		cmp = ">"
 	}
 
-	compiled, err := filter.Compile(col, rootFilter, req.Refinements, "", req.AsOf, "r", "r", 1)
+	compiled, err := filter.CompileScoped(col, mandatoryFilter, rootFilter, req.Refinements, "", req.AsOf, "r", "r", 1)
 	if err != nil {
 		return nil, err
 	}
@@ -1523,7 +1538,7 @@ func (e *Engine) searchSortedRecords(
 	}
 	var facets map[string]FacetResult
 	if len(req.Facets) > 0 {
-		facets, err = e.computeFacets(ctx, col, req.Facets, rootFilter, req.Refinements, req.AsOf, "lexical")
+		facets, err = e.computeFacets(ctx, col, req.Facets, mandatoryFilter, rootFilter, req.Refinements, req.AsOf, "lexical")
 		if err != nil {
 			return nil, err
 		}
@@ -1544,6 +1559,7 @@ func (e *Engine) computeFacets(
 	ctx context.Context,
 	col *db.Collection,
 	specs []FacetSpec,
+	mandatoryFilter *filter.Node,
 	rootFilter *filter.Node,
 	refinements map[string][]string,
 	asOf *time.Time,
@@ -1579,7 +1595,7 @@ func (e *Engine) computeFacets(
 		if lim <= 0 {
 			lim = 10
 		}
-		compiled, err := filter.Compile(col, rootFilter, refinements, skipField, asOf, "r", "r", 1)
+		compiled, err := filter.CompileScoped(col, mandatoryFilter, rootFilter, refinements, skipField, asOf, "r", "r", 1)
 		if err != nil {
 			return nil, err
 		}

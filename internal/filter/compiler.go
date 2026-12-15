@@ -1,6 +1,7 @@
 package filter
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -50,10 +51,289 @@ var bitsSlots = map[string]bool{
 	"tags":        true,
 }
 
+// Intersect returns the logical AND of two optional filter ASTs.
+func Intersect(a, b *Node) *Node {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	return &Node{And: []Node{*a, *b}}
+}
+
+type nodeJSON struct {
+	And         []nodeJSON `json:"and,omitempty"`
+	Or          []nodeJSON `json:"or,omitempty"`
+	Not         *nodeJSON  `json:"not,omitempty"`
+	Field       string     `json:"field,omitempty"`
+	Op          string     `json:"op,omitempty"`
+	StringValue *string    `json:"string_value,omitempty"`
+	BoolValue   *bool      `json:"bool_value,omitempty"`
+	IntValue    any        `json:"int_value,omitempty"`
+	TimeValue   *time.Time `json:"time_value,omitempty"`
+	Strings     []string   `json:"strings,omitempty"`
+	Ints        []any      `json:"ints,omitempty"`
+}
+
+func parseFlexibleInt64(v any) (int64, error) {
+	switch x := v.(type) {
+	case string:
+		return strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+	case float64:
+		if x != float64(int64(x)) {
+			return 0, fmt.Errorf("%w: non-integer int_value %v", ErrInvalidFilter, x)
+		}
+		return int64(x), nil
+	case json.Number:
+		return x.Int64()
+	case int64:
+		return x, nil
+	default:
+		return 0, fmt.Errorf("%w: unsupported int_value type %T", ErrInvalidFilter, v)
+	}
+}
+
+func (nj *nodeJSON) toNode() (*Node, error) {
+	if nj == nil {
+		return nil, nil
+	}
+	n := &Node{
+		Field:       nj.Field,
+		Op:          nj.Op,
+		StringValue: nj.StringValue,
+		BoolValue:   nj.BoolValue,
+		TimeValue:   nj.TimeValue,
+	}
+	if len(nj.Strings) > 0 {
+		n.Strings = append([]string(nil), nj.Strings...)
+	}
+	if nj.IntValue != nil {
+		v, err := parseFlexibleInt64(nj.IntValue)
+		if err != nil {
+			return nil, err
+		}
+		n.IntValue = &v
+	}
+	if len(nj.Ints) > 0 {
+		n.Ints = make([]int64, 0, len(nj.Ints))
+		for _, iv := range nj.Ints {
+			v, err := parseFlexibleInt64(iv)
+			if err != nil {
+				return nil, err
+			}
+			n.Ints = append(n.Ints, v)
+		}
+	}
+	if len(nj.And) > 0 {
+		n.And = make([]Node, 0, len(nj.And))
+		for i := range nj.And {
+			ch, err := nj.And[i].toNode()
+			if err != nil {
+				return nil, err
+			}
+			n.And = append(n.And, *ch)
+		}
+	}
+	if len(nj.Or) > 0 {
+		n.Or = make([]Node, 0, len(nj.Or))
+		for i := range nj.Or {
+			ch, err := nj.Or[i].toNode()
+			if err != nil {
+				return nil, err
+			}
+			n.Or = append(n.Or, *ch)
+		}
+	}
+	if nj.Not != nil {
+		ch, err := nj.Not.toNode()
+		if err != nil {
+			return nil, err
+		}
+		n.Not = ch
+	}
+	return n, nil
+}
+
+type canonicalNodeJSON struct {
+	And         []canonicalNodeJSON `json:"and,omitempty"`
+	Or          []canonicalNodeJSON `json:"or,omitempty"`
+	Not         *canonicalNodeJSON  `json:"not,omitempty"`
+	Field       string              `json:"field,omitempty"`
+	Op          string              `json:"op,omitempty"`
+	StringValue *string             `json:"string_value,omitempty"`
+	BoolValue   *bool               `json:"bool_value,omitempty"`
+	IntValue    *string             `json:"int_value,omitempty"`
+	TimeValue   *string             `json:"time_value,omitempty"`
+	Strings     []string            `json:"strings,omitempty"`
+	Ints        []string            `json:"ints,omitempty"`
+}
+
+func toCanonicalJSON(n *Node) *canonicalNodeJSON {
+	if n == nil {
+		return nil
+	}
+	c := &canonicalNodeJSON{
+		Field:       n.Field,
+		Op:          n.Op,
+		StringValue: n.StringValue,
+		BoolValue:   n.BoolValue,
+	}
+	if n.IntValue != nil {
+		s := strconv.FormatInt(*n.IntValue, 10)
+		c.IntValue = &s
+	}
+	if n.TimeValue != nil {
+		s := n.TimeValue.UTC().Format(time.RFC3339Nano)
+		c.TimeValue = &s
+	}
+	if len(n.Strings) > 0 {
+		c.Strings = append([]string(nil), n.Strings...)
+	}
+	if len(n.Ints) > 0 {
+		c.Ints = make([]string, len(n.Ints))
+		for i, v := range n.Ints {
+			c.Ints[i] = strconv.FormatInt(v, 10)
+		}
+	}
+	if len(n.And) > 0 {
+		c.And = make([]canonicalNodeJSON, len(n.And))
+		for i := range n.And {
+			c.And[i] = *toCanonicalJSON(&n.And[i])
+		}
+	}
+	if len(n.Or) > 0 {
+		c.Or = make([]canonicalNodeJSON, len(n.Or))
+		for i := range n.Or {
+			c.Or[i] = *toCanonicalJSON(&n.Or[i])
+		}
+	}
+	if n.Not != nil {
+		c.Not = toCanonicalJSON(n.Not)
+	}
+	return c
+}
+
+// UnmarshalNodeJSON decodes a canonical JSON filter AST (matching api.FilterNode).
+func UnmarshalNodeJSON(raw []byte) (*Node, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var nj nodeJSON
+	if err := dec.Decode(&nj); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidFilter, err)
+	}
+	return nj.toNode()
+}
+
+// MarshalNodeJSON encodes a filter.Node into deterministic canonical JSON matching api.FilterNode.
+func MarshalNodeJSON(n *Node) ([]byte, error) {
+	if n == nil {
+		return nil, nil
+	}
+	return json.Marshal(toCanonicalJSON(n))
+}
+
+// ValidateStructure checks AST shape, operator allowlist, depth, leaf count, and list caps
+// without requiring a specific collection FieldSchema.
+func ValidateStructure(root *Node) error {
+	if root == nil {
+		return nil
+	}
+	c := &compiler{}
+	if err := c.validate(root, 1); err != nil {
+		return err
+	}
+	return validateOps(root)
+}
+
+var validOps = map[string]bool{
+	"eq": true, "neq": true, "in": true, "not_in": true,
+	"gt": true, "gte": true, "lt": true, "lte": true,
+	"contains_any": true, "contains_all": true,
+	"prefix": true, "fuzzy": true, "exists": true,
+}
+
+func validateOps(n *Node) error {
+	for i := range n.And {
+		if err := validateOps(&n.And[i]); err != nil {
+			return err
+		}
+	}
+	for i := range n.Or {
+		if err := validateOps(&n.Or[i]); err != nil {
+			return err
+		}
+	}
+	if n.Not != nil {
+		return validateOps(n.Not)
+	}
+	if n.Field != "" && !validOps[n.Op] {
+		return fmt.Errorf("%w: unsupported operator %q", ErrInvalidFilter, n.Op)
+	}
+	return nil
+}
+
+// CompilePredicateOnly compiles a single filter AST without applying valid_time_default or refinements.
+// Ideal for authz scope_filter enforcement in record lookup, context assembly, graph PPR, and SQL base CTEs.
+func CompilePredicateOnly(
+	col *db.Collection,
+	root *Node,
+	alias string,
+	recAlias string,
+	startArg int,
+) (CompiledSQL, error) {
+	if root == nil {
+		return CompiledSQL{SQL: "TRUE"}, nil
+	}
+	c := &compiler{
+		col:      col,
+		alias:    alias,
+		recAlias: recAlias,
+		nextArg:  startArg,
+	}
+	if err := c.validate(root, 1); err != nil {
+		return CompiledSQL{}, err
+	}
+	sql, err := c.emit(root)
+	if err != nil {
+		return CompiledSQL{}, err
+	}
+	if sql == "" {
+		return CompiledSQL{SQL: "TRUE", Args: c.args, NeedsRecordsJoin: c.needsRecJoin}, nil
+	}
+	return CompiledSQL{
+		SQL:              "(" + sql + ")",
+		Args:             c.args,
+		NeedsRecordsJoin: c.needsRecJoin,
+	}, nil
+}
+
 // Compile compiles an optional filter AST + refinements + valid-time as_of into parameterized SQL.
 // `alias` is the table alias ('r' for records, 'b' for passage_bits); `recAlias` is 'r' when a join is needed.
 func Compile(
 	col *db.Collection,
+	root *Node,
+	refinements map[string][]string,
+	skipRefinementField string,
+	asOf *time.Time,
+	alias string,
+	recAlias string,
+	startArg int,
+) (CompiledSQL, error) {
+	return CompileScoped(col, nil, root, refinements, skipRefinementField, asOf, alias, recAlias, startArg)
+}
+
+// CompileScoped unconditionally intersects an optional mandatory authz scope filter with
+// the caller's optional filter AST, refinements, and valid-time as_of predicate.
+// Both mandatory and user filters are validated independently so user filters can never
+// widen, bypass, or overflow the mandatory scope predicate.
+func CompileScoped(
+	col *db.Collection,
+	mandatory *Node,
 	root *Node,
 	refinements map[string][]string,
 	skipRefinementField string,
@@ -70,7 +350,20 @@ func Compile(
 	}
 
 	var parts []string
+	if mandatory != nil {
+		if err := c.validate(mandatory, 1); err != nil {
+			return CompiledSQL{}, err
+		}
+		sql, err := c.emit(mandatory)
+		if err != nil {
+			return CompiledSQL{}, err
+		}
+		if sql != "" {
+			parts = append(parts, "("+sql+")")
+		}
+	}
 	if root != nil {
+		c.leaves = 0
 		if err := c.validate(root, 1); err != nil {
 			return CompiledSQL{}, err
 		}

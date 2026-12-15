@@ -23,6 +23,7 @@ import (
 	delphimcp "github.com/shedrachokonofua/delphi/internal/mcp"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
+	"github.com/shedrachokonofua/delphi/internal/sqlquery"
 	"github.com/shedrachokonofua/delphi/internal/worker"
 )
 
@@ -79,6 +80,14 @@ func main() {
 	}
 	defer store.Close()
 
+	if cfg.ReadOnlyDatabaseURL != "" {
+		if err := store.OpenReadOnly(ctx, cfg.ReadOnlyDatabaseURL, cfg.DBMaxConns); err != nil {
+			logger.Error("open readonly postgres", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("dedicated readonly postgres pool enabled for analytical SQL")
+	}
+
 	pub, err := events.ConnectNATS(cfg.NATSURL, cfg.NATSTLSCert, cfg.NATSTLSKey, cfg.NATSTLSCACert, logger)
 	if err != nil {
 		logger.Error("connect nats", "err", err)
@@ -86,7 +95,7 @@ func main() {
 	}
 	defer pub.Close()
 
-	verifier, err := auth.NewMultiIssuerVerifier(ctx, cfg.OIDCIssuers, cfg.AdminSubjects, cfg.AllowInsecureDev)
+	verifier, err := auth.NewMultiIssuerVerifierWithPatterns(ctx, cfg.OIDCIssuers, cfg.OIDCIssuerPatterns, cfg.AdminSubjects, cfg.AllowInsecureDev)
 	if err != nil {
 		logger.Error("init oidc verifiers", "err", err)
 		os.Exit(1)
@@ -107,6 +116,7 @@ func main() {
 	ctxAsm := contextasm.New(store)
 	evalSvc := eval.NewService(store, eng)
 	recEng := recommend.NewEngine(store, localJudge, decisionJudge, geminiJudge, jevJudge)
+	sqlExec := sqlquery.NewExecutor(store, eng)
 
 	if cfg.WorkerEnabled {
 		w := worker.New(store, sched, cfg.WorkerPollEvery, logger)
@@ -122,7 +132,7 @@ func main() {
 		logger.Info("async CAS-leased worker started (embed + derived.* tag + eval)", "poll", cfg.WorkerPollEvery)
 	}
 
-	mcpHandler := delphimcp.NewHandler(store, authz, ing, eng, ctxAsm)
+	mcpHandler := delphimcp.NewHandler(store, authz, ing, eng, ctxAsm, sqlExec)
 	apiSrv := &api.Server{
 		Store:       store,
 		Auth:        authz,
@@ -131,6 +141,7 @@ func main() {
 		Context:     ctxAsm,
 		Eval:        evalSvc,
 		Recommend:   recEng,
+		SQL:         sqlExec,
 		EmbedModel:  cfg.EmbedModelID,
 		LiteLLMMod:  cfg.EmbedModel,
 		MaxBatchB:   cfg.MaxBatchBytes,

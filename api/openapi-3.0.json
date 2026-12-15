@@ -411,6 +411,29 @@
         },
         "type": "object"
       },
+      "DeleteCollectionResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/DeleteCollectionResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "collection",
+          "deleted"
+        ],
+        "type": "object"
+      },
       "DeleteGenerationResult": {
         "additionalProperties": false,
         "properties": {
@@ -431,6 +454,141 @@
         "required": [
           "generation_id",
           "retired"
+        ],
+        "type": "object"
+      },
+      "DeleteGrantRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/DeleteGrantRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "issuer": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "permission": {
+            "enum": [
+              "read",
+              "write",
+              "admin"
+            ],
+            "type": "string"
+          },
+          "principal_type": {
+            "enum": [
+              "subject",
+              "role"
+            ],
+            "type": "string"
+          },
+          "principal_value": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "issuer",
+          "principal_type",
+          "principal_value",
+          "permission"
+        ],
+        "type": "object"
+      },
+      "DeleteGrantResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/DeleteGrantResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "collection",
+          "deleted"
+        ],
+        "type": "object"
+      },
+      "DeleteNamespaceGrantRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/DeleteNamespaceGrantRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "issuer": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "permission": {
+            "enum": [
+              "read",
+              "write",
+              "admin"
+            ],
+            "type": "string"
+          },
+          "prefix": {
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,61}[._-]$",
+            "type": "string"
+          },
+          "principal_type": {
+            "enum": [
+              "subject",
+              "role"
+            ],
+            "type": "string"
+          },
+          "principal_value": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "prefix",
+          "issuer",
+          "principal_type",
+          "principal_value",
+          "permission"
+        ],
+        "type": "object"
+      },
+      "DeleteNamespaceGrantResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/DeleteNamespaceGrantResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "prefix": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "prefix",
+          "deleted"
         ],
         "type": "object"
       },
@@ -1346,6 +1504,10 @@
           "principal_value": {
             "minLength": 1,
             "type": "string"
+          },
+          "scope_filter": {
+            "$ref": "#/components/schemas/FilterNode",
+            "description": "Optional row-level scope filter AST supporting ${jwt.*} and ${iss.*} claim templates."
           }
         },
         "required": [
@@ -1380,6 +1542,9 @@
           },
           "principal_value": {
             "type": "string"
+          },
+          "scope_filter": {
+            "$ref": "#/components/schemas/FilterNode"
           }
         },
         "required": [
@@ -1618,6 +1783,28 @@
         ],
         "type": "object"
       },
+      "ListNamespaceGrantsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ListNamespaceGrantsResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/NamespaceGrantDTO"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "grants"
+        ],
+        "type": "object"
+      },
       "MediaAttachment": {
         "additionalProperties": false,
         "properties": {
@@ -1639,6 +1826,60 @@
         "required": [
           "uri",
           "mime_type"
+        ],
+        "type": "object"
+      },
+      "NamespaceGrantDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/NamespaceGrantDTO.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "issuer": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "max_egress_allowed": {
+            "type": "boolean"
+          },
+          "permission": {
+            "enum": [
+              "read",
+              "write",
+              "admin"
+            ],
+            "type": "string"
+          },
+          "prefix": {
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,61}[._-]$",
+            "type": "string"
+          },
+          "principal_type": {
+            "enum": [
+              "subject",
+              "role"
+            ],
+            "type": "string"
+          },
+          "principal_value": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "scope_filter": {
+            "$ref": "#/components/schemas/FilterNode"
+          }
+        },
+        "required": [
+          "prefix",
+          "issuer",
+          "principal_type",
+          "principal_value",
+          "permission",
+          "max_egress_allowed"
         ],
         "type": "object"
       },
@@ -2351,6 +2592,244 @@
         ],
         "type": "object"
       },
+      "SQLCell": {
+        "additionalProperties": false,
+        "properties": {
+          "bool_value": {
+            "type": "boolean"
+          },
+          "float_value": {
+            "format": "double",
+            "type": "number"
+          },
+          "int_value": {
+            "description": "64-bit integer encoded as decimal string.",
+            "type": "string"
+          },
+          "json_value": {
+            "description": "JSON-encoded object/array value for json/jsonb columns.",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "null",
+              "string",
+              "int",
+              "float",
+              "bool",
+              "timestamp",
+              "strings",
+              "json"
+            ],
+            "type": "string"
+          },
+          "string_value": {
+            "type": "string"
+          },
+          "strings": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "time_value": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "SQLColumn": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type"
+        ],
+        "type": "object"
+      },
+      "SQLQueryRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/SQLQueryRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "max_rows": {
+            "description": "Max rows to return (default 500, max 2000).",
+            "format": "int64",
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sql": {
+            "description": "Read-only PostgreSQL SELECT/WITH query (supports delphi_score(...) hybrid search macros).",
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "Statement timeout in milliseconds (default 2000, max 5000).",
+            "format": "int64",
+            "maximum": 5000,
+            "minimum": 100,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sql"
+        ],
+        "type": "object"
+      },
+      "SQLQueryResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/SQLQueryResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/SQLColumn"
+            },
+            "type": "array"
+          },
+          "row_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/SQLRow"
+            },
+            "type": "array"
+          },
+          "timing_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "columns",
+          "rows",
+          "row_count",
+          "truncated",
+          "timing_ms"
+        ],
+        "type": "object"
+      },
+      "SQLRow": {
+        "additionalProperties": false,
+        "properties": {
+          "values": {
+            "items": {
+              "$ref": "#/components/schemas/SQLCell"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "values"
+        ],
+        "type": "object"
+      },
+      "SQLSchemaColumn": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type"
+        ],
+        "type": "object"
+      },
+      "SQLSchemaResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/SQLSchemaResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "examples": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/SQLSchemaTable"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tables",
+          "examples"
+        ],
+        "type": "object"
+      },
+      "SQLSchemaTable": {
+        "additionalProperties": false,
+        "properties": {
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/SQLSchemaColumn"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "columns"
+        ],
+        "type": "object"
+      },
       "SearchHit": {
         "additionalProperties": false,
         "properties": {
@@ -2802,6 +3281,63 @@
         ],
         "type": "object"
       },
+      "UpsertNamespaceGrantRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/UpsertNamespaceGrantRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "issuer": {
+            "description": "Concrete OIDC issuer URL or configured issuer pattern template.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "max_egress_allowed": {
+            "description": "Allows delegated namespace admins to set egress_allowed=true on collections under this prefix.",
+            "type": "boolean"
+          },
+          "permission": {
+            "enum": [
+              "read",
+              "write",
+              "admin"
+            ],
+            "type": "string"
+          },
+          "prefix": {
+            "description": "Collection name prefix ending in '.', '_', or '-' (e.g. 'daimyo.').",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,61}[._-]$",
+            "type": "string"
+          },
+          "principal_type": {
+            "enum": [
+              "subject",
+              "role"
+            ],
+            "type": "string"
+          },
+          "principal_value": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "scope_filter": {
+            "$ref": "#/components/schemas/FilterNode",
+            "description": "Optional row-level scope filter AST supporting ${jwt.*} and ${iss.*} claim templates."
+          }
+        },
+        "required": [
+          "prefix",
+          "issuer",
+          "principal_type",
+          "principal_value",
+          "permission"
+        ],
+        "type": "object"
+      },
       "UpsertResult": {
         "additionalProperties": false,
         "properties": {
@@ -2915,6 +3451,57 @@
       }
     },
     "/v1/collections/{col}": {
+      "delete": {
+        "description": "Drop a collection, its leaf partitions, embedding generations, and metadata (global admin or delegated collection/namespace admin).",
+        "operationId": "deleteCollection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteCollectionResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Delete collection",
+        "tags": [
+          "Collections"
+        ]
+      },
       "put": {
         "description": "Create or update a collection schema, query profiles, and admin egress settings.",
         "operationId": "upsertCollection",
@@ -3589,8 +4176,69 @@
       }
     },
     "/v1/collections/{col}/grants": {
+      "delete": {
+        "description": "Delete a collection grant for an OIDC subject or role.",
+        "operationId": "deleteCollectionGrant",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteGrantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteGrantResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Revoke collection grant",
+        "tags": [
+          "Collections"
+        ]
+      },
       "post": {
-        "description": "Grant read, write, or admin permission on a collection to an OIDC subject or role.",
+        "description": "Grant read, write, or admin permission (with optional row-level scope_filter) on a collection to an OIDC subject or role.",
         "operationId": "upsertCollectionGrant",
         "parameters": [
           {
@@ -3646,6 +4294,67 @@
           }
         },
         "summary": "Grant access",
+        "tags": [
+          "Collections"
+        ]
+      },
+      "put": {
+        "description": "Create or update a collection grant (including optional row-level scope_filter).",
+        "operationId": "putCollectionGrant",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrantResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Put collection grant",
         "tags": [
           "Collections"
         ]
@@ -4426,6 +5135,122 @@
         ]
       }
     },
+    "/v1/collections/{col}/sql": {
+      "post": {
+        "description": "Execute a safe read-only analytical PostgreSQL SELECT/WITH query over a collection's logical records \u0026 links views (supports delphi_score(...) hybrid search macros).",
+        "operationId": "queryCollectionSQL",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SQLQueryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SQLQueryResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Query collection SQL",
+        "tags": [
+          "SQL"
+        ]
+      }
+    },
+    "/v1/collections/{col}/sql/schema": {
+      "get": {
+        "description": "Inspect declared virtual tables, columns, types, and example analytical SQL queries for a collection.",
+        "operationId": "getCollectionSQLSchema",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SQLSchemaResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get collection SQL schema",
+        "tags": [
+          "SQL"
+        ]
+      }
+    },
     "/v1/collections/{col}/taggers": {
       "put": {
         "description": "Configure declarative async derived.* auto-taggers for a collection (admin only).",
@@ -4541,6 +5366,158 @@
         ]
       }
     },
+    "/v1/namespace-grants": {
+      "delete": {
+        "description": "Revoke a delegated collection-prefix namespace grant (global admin only).",
+        "operationId": "deleteNamespaceGrant",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteNamespaceGrantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteNamespaceGrantResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Delete namespace grant",
+        "tags": [
+          "Admin"
+        ]
+      },
+      "get": {
+        "description": "List delegated collection-prefix namespace grants (global admin only).",
+        "operationId": "listNamespaceGrants",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "query",
+            "name": "prefix",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListNamespaceGrantsResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List namespace grants",
+        "tags": [
+          "Admin"
+        ]
+      },
+      "put": {
+        "description": "Create or update a delegated collection-prefix namespace grant (global admin only).",
+        "operationId": "upsertNamespaceGrant",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertNamespaceGrantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NamespaceGrantDTO"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Upsert namespace grant",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
     "/v1/search/federated": {
       "post": {
         "description": "Search across multiple authorized collections with per-collection reserves and egress intersection.",
@@ -4590,6 +5567,58 @@
         "summary": "Federated search",
         "tags": [
           "Search"
+        ]
+      }
+    },
+    "/v1/sql": {
+      "post": {
+        "description": "Execute a safe read-only analytical PostgreSQL SELECT/WITH query across all collections the authenticated caller is authorized to read.",
+        "operationId": "queryCrossCollectionSQL",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SQLQueryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SQLQueryResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Query cross-collection SQL",
+        "tags": [
+          "SQL"
         ]
       }
     },

@@ -51,6 +51,10 @@ spec:
             - name: {{ $k }}
               value: {{ $v | quote }}
             {{- end }}
+            {{- if .Values.oidcIssuerPatterns }}
+            - name: DELPHI_OIDC_ISSUER_PATTERNS
+              value: {{ .Values.oidcIssuerPatterns | quote }}
+            {{- end }}
           {{- if .Values.envFromSecrets }}
           envFrom:
             {{- range .Values.envFromSecrets }}

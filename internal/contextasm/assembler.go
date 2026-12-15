@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/filter"
 )
 
 var ErrNotFound = errors.New("record not found")
@@ -16,10 +17,11 @@ var ErrNotFound = errors.New("record not found")
 type Request struct {
 	RecordExternalID string
 	ChunkID          *string
-	ExpandNeighbors  int  // adjacent chunks ±k (0..5)
-	IncludeParent    bool // walk parent_external_id ancestors (cycle-safe, max depth 4)
-	MaxParentDepth   int  // default 2, max 4
-	MaxTokens        int  // token budget fitted using persisted passages.token_count (default 2000)
+	ExpandNeighbors  int          // adjacent chunks ±k (0..5)
+	IncludeParent    bool         // walk parent_external_id ancestors (cycle-safe, max depth 4)
+	MaxParentDepth   int          // default 2, max 4
+	MaxTokens        int          // token budget fitted using persisted passages.token_count (default 2000)
+	MandatoryFilter  *filter.Node // Authz row-level scope filter enforced on target & expanded parents
 }
 
 type AncestorItem struct {
@@ -78,13 +80,19 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 		maxTokens = 2000
 	}
 
+	compiledScope, err := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 2)
+	if err != nil {
+		return nil, err
+	}
+
 	var recID int64
 	var setID *int64
 	var title, parentExt *string
-	err := a.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
-		SELECT id, current_set_id, title, parent_external_id
-		FROM %s WHERE external_id = $1 AND NOT deleted`, col.RecordsTable()),
-		req.RecordExternalID,
+	targetArgs := append([]any{req.RecordExternalID}, compiledScope.Args...)
+	err = a.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT r.id, r.current_set_id, r.title, r.parent_external_id
+		FROM %s r WHERE r.external_id = $1 AND NOT r.deleted AND (%s)`, col.RecordsTable(), compiledScope.SQL),
+		targetArgs...,
 	).Scan(&recID, &setID, &title, &parentExt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -107,9 +115,10 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 			}
 			visited[cur] = true
 			var pTitle, pBody, nextParent *string
+			parentArgs := append([]any{cur}, compiledScope.Args...)
 			err := a.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
-				SELECT title, body, parent_external_id
-				FROM %s WHERE external_id = $1 AND NOT deleted`, col.RecordsTable()), cur,
+				SELECT r.title, r.body, r.parent_external_id
+				FROM %s r WHERE r.external_id = $1 AND NOT r.deleted AND (%s)`, col.RecordsTable(), compiledScope.SQL), parentArgs...,
 			).Scan(&pTitle, &pBody, &nextParent)
 			if err != nil {
 				break

@@ -15,12 +15,14 @@ import (
 
 // FederatedTarget specifies one collection slice inside a federated multi-collection search.
 type FederatedTarget struct {
-	Collection *db.Collection
-	Profile    string
-	Weight     float64
-	Reserve    int // per-collection candidate reserve so huge corpora can't starve small ones
-	FilterExpr *string
-	Where      *filter.Node
+	Collection      *db.Collection
+	Profile         string
+	Weight          float64
+	Reserve         int // per-collection candidate reserve so huge corpora can't starve small ones
+	FilterExpr      *string
+	Where           *filter.Node
+	MandatoryFilter *filter.Node
+	ScopeHash       string
 }
 
 type FederatedRequest struct {
@@ -110,13 +112,15 @@ func (e *Engine) SearchFederated(ctx context.Context, req FederatedRequest) (*Fe
 			}
 			q := req.Query
 			resp, err := e.Search(ctx, t.Collection, Request{
-				Profile:    t.Profile,
-				Query:      &q,
-				Limit:      reserve,
-				View:       view,
-				FilterExpr: t.FilterExpr,
-				Where:      t.Where,
-				Explain:    req.Explain,
+				Profile:         t.Profile,
+				Query:           &q,
+				Limit:           reserve,
+				View:            view,
+				FilterExpr:      t.FilterExpr,
+				Where:           t.Where,
+				MandatoryFilter: t.MandatoryFilter,
+				ScopeHash:       t.ScopeHash,
+				Explain:         req.Explain,
 			})
 			lat := int(time.Since(tc).Milliseconds())
 			if err != nil {

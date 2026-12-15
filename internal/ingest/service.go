@@ -14,6 +14,7 @@ import (
 	pgvector "github.com/pgvector/pgvector-go"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/events"
+	"github.com/shedrachokonofua/delphi/internal/filter"
 )
 
 var (
@@ -889,13 +890,25 @@ func (s *Service) tombstoneRecordTx(ctx context.Context, tx pgx.Tx, col *db.Coll
 }
 
 func (s *Service) GetRecord(ctx context.Context, col *db.Collection, externalID string) (*RecordDetails, error) {
+	return s.GetRecordScoped(ctx, col, externalID, nil)
+}
+
+// GetRecordScoped fetches a record only if it satisfies the optional mandatory authz scope filter.
+// Returns ErrNotFound when the record does not exist or falls outside mandatory scope (prevents existence leaks).
+func (s *Service) GetRecordScoped(ctx context.Context, col *db.Collection, externalID string, mandatory *filter.Node) (*RecordDetails, error) {
+	compiled, err := filter.CompilePredicateOnly(col, mandatory, "r", "r", 2)
+	if err != nil {
+		return nil, err
+	}
+	args := append([]any{externalID}, compiled.Args...)
+
 	var d RecordDetails
 	var recID int64
 	var fieldsRaw []byte
-	err := s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
-		SELECT id, external_id, parent_external_id, epoch_seq, version, write_seq,
-		       content_hash, meta_hash, deleted, title, body, fields, tags, updated_at
-		FROM %s WHERE external_id = $1`, col.RecordsTable()), externalID,
+	err = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT r.id, r.external_id, r.parent_external_id, r.epoch_seq, r.version, r.write_seq,
+		       r.content_hash, r.meta_hash, r.deleted, r.title, r.body, r.fields, r.tags, r.updated_at
+		FROM %s r WHERE r.external_id = $1 AND (%s)`, col.RecordsTable(), compiled.SQL), args...,
 	).Scan(
 		&recID, &d.ExternalID, &d.ParentExternalID, &d.EpochSeq, &d.Version, &d.WriteSeq,
 		&d.ContentHash, &d.MetaHash, &d.Deleted, &d.Title, &d.Text, &fieldsRaw, &d.Tags, &d.UpdatedAt,

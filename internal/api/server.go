@@ -19,6 +19,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
+	"github.com/shedrachokonofua/delphi/internal/sqlquery"
 	"github.com/shedrachokonofua/delphi/internal/ui"
 )
 
@@ -55,18 +56,37 @@ type UpsertCollectionRequest struct {
 }
 
 type GrantRequest struct {
+	Issuer         string      `json:"issuer" minLength:"1"`
+	PrincipalType  string      `json:"principal_type" enum:"subject,role"`
+	PrincipalValue string      `json:"principal_value" minLength:"1"`
+	Permission     string      `json:"permission" enum:"read,write,admin"`
+	ScopeFilter    *FilterNode `json:"scope_filter,omitempty" doc:"Optional row-level scope filter AST supporting ${jwt.*} and ${iss.*} claim templates."`
+}
+
+type GrantResult struct {
+	Collection     string      `json:"collection"`
+	Issuer         string      `json:"issuer"`
+	PrincipalType  string      `json:"principal_type"`
+	PrincipalValue string      `json:"principal_value"`
+	Permission     string      `json:"permission"`
+	ScopeFilter    *FilterNode `json:"scope_filter,omitempty"`
+}
+
+type DeleteGrantRequest struct {
 	Issuer         string `json:"issuer" minLength:"1"`
 	PrincipalType  string `json:"principal_type" enum:"subject,role"`
 	PrincipalValue string `json:"principal_value" minLength:"1"`
 	Permission     string `json:"permission" enum:"read,write,admin"`
 }
 
-type GrantResult struct {
-	Collection     string `json:"collection"`
-	Issuer         string `json:"issuer"`
-	PrincipalType  string `json:"principal_type"`
-	PrincipalValue string `json:"principal_value"`
-	Permission     string `json:"permission"`
+type DeleteGrantResult struct {
+	Collection string `json:"collection"`
+	Deleted    bool   `json:"deleted"`
+}
+
+type DeleteCollectionResult struct {
+	Collection string `json:"collection"`
+	Deleted    bool   `json:"deleted"`
 }
 
 type RotateEpochRequest struct {
@@ -107,6 +127,7 @@ type Server struct {
 	Context     *contextasm.Assembler
 	Eval        *eval.Service
 	Recommend   *recommend.Engine
+	SQL         *sqlquery.Executor
 	EmbedModel  string
 	LiteLLMMod  string
 	MaxBatchB   int64
@@ -117,6 +138,9 @@ type Server struct {
 }
 
 func (s *Server) Handler() (http.Handler, huma.API) {
+	if s.SQL == nil && s.Store != nil {
+		s.SQL = sqlquery.NewExecutor(s.Store, s.Search)
+	}
 	if s.batchSem == nil {
 		n := s.BatchConc
 		if n <= 0 {
@@ -278,23 +302,69 @@ func NormalizeOpenAPI30(raw []byte) ([]byte, error) {
 	return json.MarshalIndent(doc, "", "  ")
 }
 
-func (s *Server) requireCollectionPerm(ctx context.Context, colName, perm string) (*db.Collection, error) {
+func (s *Server) requireGlobalAdmin(ctx context.Context) error {
+	if s.Auth == nil {
+		return nil
+	}
+	if _, err := s.Auth.RequireGlobalAdmin(ctx); err != nil {
+		if errors.Is(err, auth.ErrUnauthenticated) {
+			return huma.Error401Unauthorized(err.Error())
+		}
+		return huma.Error403Forbidden(err.Error())
+	}
+	return nil
+}
+
+func (s *Server) resolveCollectionAccess(ctx context.Context, colName, perm string) (*db.Collection, *auth.AccessDecision, error) {
 	col, err := s.Store.GetCollection(ctx, colName)
 	if errors.Is(err, db.ErrNotFound) {
-		return nil, huma.Error404NotFound("collection not found")
+		return nil, nil, huma.Error404NotFound("collection not found")
 	}
 	if err != nil {
-		return nil, huma.Error500InternalServerError(err.Error())
+		return nil, nil, huma.Error500InternalServerError(err.Error())
 	}
 	if s.Auth != nil {
-		if err := s.Auth.RequireCollection(ctx, col, perm); err != nil {
+		dec, err := s.Auth.ResolveCollectionAccess(ctx, col, perm)
+		if err != nil {
 			if errors.Is(err, auth.ErrUnauthenticated) {
-				return nil, huma.Error401Unauthorized(err.Error())
+				return nil, nil, huma.Error401Unauthorized(err.Error())
 			}
-			return nil, huma.Error403Forbidden(err.Error())
+			return nil, nil, huma.Error403Forbidden(err.Error())
+		}
+		return col, dec, nil
+	}
+	return col, &auth.AccessDecision{MaxEgressAllowed: true}, nil
+}
+
+func (s *Server) requireCollectionPerm(ctx context.Context, colName, perm string) (*db.Collection, error) {
+	col, _, err := s.resolveCollectionAccess(ctx, colName, perm)
+	return col, err
+}
+
+func (s *Server) listAuthorizedCollections(ctx context.Context) ([]sqlquery.AuthorizedCollection, error) {
+	all, err := s.Store.ListCollections(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]sqlquery.AuthorizedCollection, 0, len(all))
+	for i := range all {
+		c := all[i]
+		colCopy := c
+		if s.Auth != nil {
+			dec, err := s.Auth.ResolveCollectionAccess(ctx, &colCopy, "read")
+			if err != nil {
+				continue
+			}
+			out = append(out, sqlquery.AuthorizedCollection{
+				Collection:      &colCopy,
+				MandatoryFilter: dec.MandatoryFilter,
+				ScopeHash:       dec.ScopeHash,
+			})
+		} else {
+			out = append(out, sqlquery.AuthorizedCollection{Collection: &colCopy})
 		}
 	}
-	return col, nil
+	return out, nil
 }
 
 func (s *Server) registerRoutes(humaAPI huma.API) {
@@ -335,23 +405,27 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		Col  string                  `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body UpsertCollectionRequest `json:"body"`
 	}) (*struct{ Body CollectionSummary }, error) {
-		p, hasP := auth.PrincipalFromContext(ctx)
 		existing, err := s.Store.GetCollection(ctx, in.Col)
 		if err != nil && !errors.Is(err, db.ErrNotFound) {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
-		// Creating a collection or mutating egress_allowed strictly requires global admin or collection admin!
 		if existing == nil {
-			if s.Auth != nil && (!hasP || !p.IsAdmin) {
-				return nil, huma.Error403Forbidden("creating a collection requires global admin privileges")
+			if s.Auth != nil {
+				reqEgress := in.Body.EgressAllowed != nil && *in.Body.EgressAllowed
+				if _, err := s.Auth.RequireCreateCollection(ctx, in.Col, reqEgress); err != nil {
+					if errors.Is(err, auth.ErrUnauthenticated) {
+						return nil, huma.Error401Unauthorized(err.Error())
+					}
+					return nil, huma.Error403Forbidden(err.Error())
+				}
 			}
 		} else {
 			if s.Auth != nil {
-				if err := s.Auth.RequireCollection(ctx, existing, "admin"); err != nil {
+				if _, err := s.Auth.RequireCollectionAdmin(ctx, existing, in.Body.EgressAllowed); err != nil {
+					if errors.Is(err, auth.ErrUnauthenticated) {
+						return nil, huma.Error401Unauthorized(err.Error())
+					}
 					return nil, huma.Error403Forbidden(err.Error())
-				}
-				if in.Body.EgressAllowed != nil && *in.Body.EgressAllowed != existing.EgressAllowed && (!hasP || !p.IsAdmin) {
-					return nil, huma.Error403Forbidden("changing egress_allowed requires global admin privileges")
 				}
 			}
 		}
@@ -376,26 +450,72 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 	})
 
 	huma.Register(humaAPI, huma.Operation{
-		OperationID: "upsertCollectionGrant",
-		Method:      http.MethodPost,
-		Path:        "/v1/collections/{col}/grants",
-		Summary:     "Grant access",
-		Description: "Grant read, write, or admin permission on a collection to an OIDC subject or role.",
+		OperationID: "deleteCollection",
+		Method:      http.MethodDelete,
+		Path:        "/v1/collections/{col}",
+		Summary:     "Delete collection",
+		Description: "Drop a collection, its leaf partitions, embedding generations, and metadata (global admin or delegated collection/namespace admin).",
 		Tags:        []string{"Collections"},
 	}, func(ctx context.Context, in *struct {
+		Col string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+	}) (*struct{ Body DeleteCollectionResult }, error) {
+		existing, err := s.Store.GetCollection(ctx, in.Col)
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, huma.Error404NotFound("collection not found")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		if s.Auth != nil {
+			if _, err := s.Auth.RequireCollectionAdmin(ctx, existing, nil); err != nil {
+				if errors.Is(err, auth.ErrUnauthenticated) {
+					return nil, huma.Error401Unauthorized(err.Error())
+				}
+				return nil, huma.Error403Forbidden(err.Error())
+			}
+		}
+		if err := s.Store.DeleteCollection(ctx, existing.Name); err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				return nil, huma.Error404NotFound("collection not found")
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body DeleteCollectionResult }{Body: DeleteCollectionResult{Collection: existing.Name, Deleted: true}}, nil
+	})
+
+	upsertGrantHandler := func(ctx context.Context, in *struct {
 		Col  string       `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body GrantRequest `json:"body"`
 	}) (*struct{ Body GrantResult }, error) {
-		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		col, err := s.Store.GetCollection(ctx, in.Col)
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, huma.Error404NotFound("collection not found")
+		}
 		if err != nil {
-			return nil, err
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		if s.Auth != nil {
+			if _, err := s.Auth.RequireCollectionAdmin(ctx, col, nil); err != nil {
+				if errors.Is(err, auth.ErrUnauthenticated) {
+					return nil, huma.Error401Unauthorized(err.Error())
+				}
+				return nil, huma.Error403Forbidden(err.Error())
+			}
+		}
+		scopeJSON, err := encodeScopeFilter(in.Body.ScopeFilter)
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity(err.Error())
 		}
 		if err := s.Store.UpsertGrant(ctx, col.ID, db.Grant{
 			Issuer:         in.Body.Issuer,
 			PrincipalType:  in.Body.PrincipalType,
 			PrincipalValue: in.Body.PrincipalValue,
 			Permission:     in.Body.Permission,
+			ScopeFilter:    scopeJSON,
 		}); err != nil {
+			if errors.Is(err, db.ErrBadRequest) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
 		return &struct{ Body GrantResult }{
@@ -405,8 +525,65 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 				PrincipalType:  in.Body.PrincipalType,
 				PrincipalValue: in.Body.PrincipalValue,
 				Permission:     in.Body.Permission,
+				ScopeFilter:    in.Body.ScopeFilter,
 			},
 		}, nil
+	}
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "upsertCollectionGrant",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/grants",
+		Summary:     "Grant access",
+		Description: "Grant read, write, or admin permission (with optional row-level scope_filter) on a collection to an OIDC subject or role.",
+		Tags:        []string{"Collections"},
+	}, upsertGrantHandler)
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "putCollectionGrant",
+		Method:      http.MethodPut,
+		Path:        "/v1/collections/{col}/grants",
+		Summary:     "Put collection grant",
+		Description: "Create or update a collection grant (including optional row-level scope_filter).",
+		Tags:        []string{"Collections"},
+	}, upsertGrantHandler)
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "deleteCollectionGrant",
+		Method:      http.MethodDelete,
+		Path:        "/v1/collections/{col}/grants",
+		Summary:     "Revoke collection grant",
+		Description: "Delete a collection grant for an OIDC subject or role.",
+		Tags:        []string{"Collections"},
+	}, func(ctx context.Context, in *struct {
+		Col  string             `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body DeleteGrantRequest `json:"body"`
+	}) (*struct{ Body DeleteGrantResult }, error) {
+		col, err := s.Store.GetCollection(ctx, in.Col)
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, huma.Error404NotFound("collection not found")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		if s.Auth != nil {
+			if _, err := s.Auth.RequireCollectionAdmin(ctx, col, nil); err != nil {
+				if errors.Is(err, auth.ErrUnauthenticated) {
+					return nil, huma.Error401Unauthorized(err.Error())
+				}
+				return nil, huma.Error403Forbidden(err.Error())
+			}
+		}
+		deleted, err := s.Store.DeleteGrant(ctx, col.ID, db.Grant{
+			Issuer:         in.Body.Issuer,
+			PrincipalType:  in.Body.PrincipalType,
+			PrincipalValue: in.Body.PrincipalValue,
+			Permission:     in.Body.Permission,
+		})
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body DeleteGrantResult }{Body: DeleteGrantResult{Collection: col.Name, Deleted: deleted}}, nil
 	})
 
 	huma.Register(humaAPI, huma.Operation{
@@ -561,11 +738,11 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		Col  string           `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body RecordKeyRequest `json:"body"`
 	}) (*struct{ Body RecordResult }, error) {
-		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
 		if err != nil {
 			return nil, err
 		}
-		d, err := s.Ingest.GetRecord(ctx, col, in.Body.ExternalID)
+		d, err := s.Ingest.GetRecordScoped(ctx, col, in.Body.ExternalID, dec.MandatoryFilter)
 		if errors.Is(err, ingest.ErrNotFound) {
 			return nil, huma.Error404NotFound("record not found")
 		}
@@ -586,11 +763,11 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		Col        string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		ExternalID string `path:"external_id" pattern:"^[A-Za-z0-9._~-]{1,256}$"`
 	}) (*struct{ Body RecordResult }, error) {
-		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
 		if err != nil {
 			return nil, err
 		}
-		d, err := s.Ingest.GetRecord(ctx, col, in.ExternalID)
+		d, err := s.Ingest.GetRecordScoped(ctx, col, in.ExternalID, dec.MandatoryFilter)
 		if errors.Is(err, ingest.ErrNotFound) {
 			return nil, huma.Error404NotFound("record not found")
 		}
@@ -766,7 +943,7 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		Col  string        `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body SearchRequest `json:"body"`
 	}) (*struct{ Body SearchResult }, error) {
-		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
 		if err != nil {
 			return nil, err
 		}
@@ -774,6 +951,8 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		if err != nil {
 			return nil, huma.Error422UnprocessableEntity(err.Error())
 		}
+		sreq.MandatoryFilter = dec.MandatoryFilter
+		sreq.ScopeHash = dec.ScopeHash
 		resp, err := s.Search.Search(ctx, col, sreq)
 		if err != nil {
 			if errors.Is(err, search.ErrBadRequest) || errors.Is(err, filter.ErrInvalidFilter) {
@@ -985,6 +1164,77 @@ func convertFilterNode(in *FilterNode) (*filter.Node, error) {
 		out.Not = ch
 	}
 	return out, nil
+}
+
+func encodeScopeFilter(in *FilterNode) (json.RawMessage, error) {
+	if in == nil {
+		return nil, nil
+	}
+	node, err := convertFilterNode(in)
+	if err != nil {
+		return nil, err
+	}
+	if err := filter.ValidateStructure(node); err != nil {
+		return nil, err
+	}
+	raw, err := filter.MarshalNodeJSON(node)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(raw), nil
+}
+
+func decodeScopeFilterDTO(raw json.RawMessage) *FilterNode {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	node, err := filter.UnmarshalNodeJSON(raw)
+	if err != nil || node == nil {
+		return nil
+	}
+	return filterNodeToDTO(node)
+}
+
+func filterNodeToDTO(n *filter.Node) *FilterNode {
+	if n == nil {
+		return nil
+	}
+	out := &FilterNode{
+		Field:       n.Field,
+		Op:          FilterOp(n.Op),
+		StringValue: n.StringValue,
+		BoolValue:   n.BoolValue,
+		TimeValue:   n.TimeValue,
+	}
+	if n.IntValue != nil {
+		s := strconv.FormatInt(*n.IntValue, 10)
+		out.IntValue = &s
+	}
+	if len(n.Strings) > 0 {
+		out.Strings = append([]string(nil), n.Strings...)
+	}
+	if len(n.Ints) > 0 {
+		out.Ints = make([]string, len(n.Ints))
+		for i, v := range n.Ints {
+			out.Ints[i] = strconv.FormatInt(v, 10)
+		}
+	}
+	if len(n.And) > 0 {
+		out.And = make([]FilterNode, len(n.And))
+		for i := range n.And {
+			out.And[i] = *filterNodeToDTO(&n.And[i])
+		}
+	}
+	if len(n.Or) > 0 {
+		out.Or = make([]FilterNode, len(n.Or))
+		for i := range n.Or {
+			out.Or[i] = *filterNodeToDTO(&n.Or[i])
+		}
+	}
+	if n.Not != nil {
+		out.Not = filterNodeToDTO(n.Not)
+	}
+	return out
 }
 
 func convertSearchRequest(b SearchRequest) (search.Request, error) {

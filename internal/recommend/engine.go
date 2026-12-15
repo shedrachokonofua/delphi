@@ -28,6 +28,7 @@ type Request struct {
 	Subject             string
 	FilterExpr          *string
 	Where               *filter.Node
+	MandatoryFilter     *filter.Node // Authz row-level scope filter enforced on both seeds and candidate retrieval
 	Limit               int
 	MMRDiversity        float64 // 0.0 = pure relevance, 0.5 = balanced, 1.0 = max diversity
 	Novelty             float64 // 0.0..1.0 exploration boost for less-obvious neighbors
@@ -116,15 +117,15 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		return nil, fmt.Errorf("%w: at least one positive seed (or prior positive feedback) is required", ErrBadRequest)
 	}
 
-	// Fetch stored FP16 vectors for positive & negative seeds
-	posVecs, err := e.loadRecordVectors(ctx, col, posIDs)
+	// Fetch stored FP16 vectors for positive & negative seeds (scoped by MandatoryFilter so caller cannot probe out-of-scope seeds)
+	posVecs, err := e.loadRecordVectors(ctx, col, posIDs, req.MandatoryFilter)
 	if err != nil {
 		return nil, err
 	}
 	if len(posVecs) == 0 {
 		return nil, fmt.Errorf("%w: none of the positive seed records have embeddings yet", ErrBadRequest)
 	}
-	negVecs, _ := e.loadRecordVectors(ctx, col, negIDs)
+	negVecs, _ := e.loadRecordVectors(ctx, col, negIDs, req.MandatoryFilter)
 
 	// Build Rocchio-style taste query vector: norm(mean(pos) - 0.5 * mean(neg))
 	targetVec := make([]float32, 1024)
@@ -151,7 +152,7 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		}
 		rootFilter = parsed
 	}
-	compiled, err := filter.Compile(col, rootFilter, nil, "", nil, "b", "r", 4)
+	compiled, err := filter.CompileScoped(col, req.MandatoryFilter, rootFilter, nil, "", nil, "b", "r", 4)
 	if err != nil {
 		return nil, err
 	}
@@ -346,18 +347,23 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 	}, nil
 }
 
-func (e *Engine) loadRecordVectors(ctx context.Context, col *db.Collection, extIDs []string) ([][]float32, error) {
+func (e *Engine) loadRecordVectors(ctx context.Context, col *db.Collection, extIDs []string, mandatory *filter.Node) ([][]float32, error) {
 	if len(extIDs) == 0 {
 		return nil, nil
 	}
+	compiled, err := filter.CompilePredicateOnly(col, mandatory, "r", "r", 3)
+	if err != nil {
+		return nil, err
+	}
+	args := append([]any{extIDs, col.ActiveGeneration}, compiled.Args...)
 	rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
 		SELECT DISTINCT ON (r.external_id) v.embedding
 		FROM %s r
 		JOIN %s p ON p.set_id = r.current_set_id
 		JOIN %s v ON v.generation_id = $2 AND v.passage_id = p.id
-		WHERE r.external_id = ANY($1) AND NOT r.deleted
-		ORDER BY r.external_id, p.chunk_index ASC`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable()),
-		extIDs, col.ActiveGeneration)
+		WHERE r.external_id = ANY($1) AND NOT r.deleted AND (%s)
+		ORDER BY r.external_id, p.chunk_index ASC`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable(), compiled.SQL),
+		args...)
 	if err != nil {
 		return nil, err
 	}

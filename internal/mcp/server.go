@@ -12,11 +12,48 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/search"
+	"github.com/shedrachokonofua/delphi/internal/sqlquery"
 )
 
 // NewHandler creates the read-only Streamable HTTP MCP handler registered at /mcp.
-// Never exposes write or admin tools to agents; enforces per-caller OIDC collection grants.
-func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, eng *search.Engine, ctxAsm *contextasm.Assembler) http.Handler {
+// Never exposes write or admin tools to agents; enforces per-caller OIDC collection grants
+// and row-level scope_filter predicates on every tool.
+func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, eng *search.Engine, ctxAsm *contextasm.Assembler, optSQL ...*sqlquery.Executor) http.Handler {
+	var sqlExec *sqlquery.Executor
+	if len(optSQL) > 0 && optSQL[0] != nil {
+		sqlExec = optSQL[0]
+	} else {
+		sqlExec = sqlquery.NewExecutor(store, eng)
+	}
+
+	resolveRead := func(ctx context.Context, col *db.Collection) (*auth.AccessDecision, error) {
+		if authz == nil {
+			return &auth.AccessDecision{MaxEgressAllowed: true}, nil
+		}
+		return authz.ResolveCollectionAccess(ctx, col, "read")
+	}
+
+	listReadable := func(ctx context.Context) ([]sqlquery.AuthorizedCollection, error) {
+		cols, err := store.ListCollections(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]sqlquery.AuthorizedCollection, 0, len(cols))
+		for i := range cols {
+			colCopy := cols[i]
+			dec, err := resolveRead(ctx, &colCopy)
+			if err != nil {
+				continue
+			}
+			out = append(out, sqlquery.AuthorizedCollection{
+				Collection:      &colCopy,
+				MandatoryFilter: dec.MandatoryFilter,
+				ScopeHash:       dec.ScopeHash,
+			})
+		}
+		return out, nil
+	}
+
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "delphi",
 		Version: "0.1.0",
@@ -27,7 +64,7 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		Name:        "list_collections",
 		Description: "List Delphi search collections the caller is authorized to read, with field schemas, profiles, and write watermarks.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ listInput) (*mcp.CallToolResult, any, error) {
-		cols, err := store.ListCollections(ctx)
+		readable, err := listReadable(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -38,14 +75,9 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 			Fields      map[string]db.FieldDef `json:"field_schema"`
 			WriteSeq    int64                  `json:"write_seq"`
 		}
-		var out []item
-		for i := range cols {
-			c := &cols[i]
-			if authz != nil {
-				if err := authz.RequireCollection(ctx, c, "read"); err != nil {
-					continue
-				}
-			}
+		out := make([]item, 0, len(readable))
+		for _, ac := range readable {
+			c := ac.Collection
 			var profs []string
 			for k := range c.Profiles {
 				profs = append(profs, k)
@@ -87,10 +119,9 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 				if err != nil {
 					return nil, nil, fmt.Errorf("collection %q: %w", cname, err)
 				}
-				if authz != nil {
-					if err := authz.RequireCollection(ctx, col, "read"); err != nil {
-						return nil, nil, err
-					}
+				dec, err := resolveRead(ctx, col)
+				if err != nil {
+					return nil, nil, err
 				}
 				var flt *string
 				if in.Filter != "" {
@@ -98,10 +129,12 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 					flt = &f
 				}
 				targets = append(targets, search.FederatedTarget{
-					Collection: col,
-					Profile:    in.Profile,
-					Reserve:    25,
-					FilterExpr: flt,
+					Collection:      col,
+					Profile:         in.Profile,
+					Reserve:         25,
+					FilterExpr:      flt,
+					MandatoryFilter: dec.MandatoryFilter,
+					ScopeHash:       dec.ScopeHash,
 				})
 			}
 			resp, err := eng.SearchFederated(ctx, search.FederatedRequest{
@@ -129,17 +162,18 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		if err != nil {
 			return nil, nil, fmt.Errorf("collection %q: %w", colName, err)
 		}
-		if authz != nil {
-			if err := authz.RequireCollection(ctx, col, "read"); err != nil {
-				return nil, nil, err
-			}
+		dec, err := resolveRead(ctx, col)
+		if err != nil {
+			return nil, nil, err
 		}
 		q := in.Query
 		sreq := search.Request{
-			Profile: in.Profile,
-			Query:   &q,
-			Limit:   lim,
-			View:    "compact",
+			Profile:         in.Profile,
+			Query:           &q,
+			Limit:           lim,
+			View:            "compact",
+			MandatoryFilter: dec.MandatoryFilter,
+			ScopeHash:       dec.ScopeHash,
 		}
 		if in.Filter != "" {
 			f := in.Filter
@@ -170,12 +204,11 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		if err != nil {
 			return nil, nil, fmt.Errorf("collection %q: %w", in.Collection, err)
 		}
-		if authz != nil {
-			if err := authz.RequireCollection(ctx, col, "read"); err != nil {
-				return nil, nil, err
-			}
+		dec, err := resolveRead(ctx, col)
+		if err != nil {
+			return nil, nil, err
 		}
-		rec, err := ing.GetRecord(ctx, col, in.ExternalID)
+		rec, err := ing.GetRecordScoped(ctx, col, in.ExternalID, dec.MandatoryFilter)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -201,10 +234,9 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		if err != nil {
 			return nil, nil, fmt.Errorf("collection %q: %w", in.Collection, err)
 		}
-		if authz != nil {
-			if err := authz.RequireCollection(ctx, col, "read"); err != nil {
-				return nil, nil, err
-			}
+		dec, err := resolveRead(ctx, col)
+		if err != nil {
+			return nil, nil, err
 		}
 		var cid *string
 		if in.ChunkID != "" {
@@ -217,11 +249,105 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 			ExpandNeighbors:  max(1, in.ExpandNeighbors),
 			IncludeParent:    in.IncludeParent,
 			MaxTokens:        in.MaxTokens,
+			MandatoryFilter:  dec.MandatoryFilter,
 		})
 		if err != nil {
 			return nil, nil, err
 		}
 		b, _ := json.MarshalIndent(res, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	type sqlSchemaInput struct {
+		Collection string `json:"collection,omitempty" jsonschema:"Optional collection name for single-collection SQL schema; omit to inspect cross-collection SQL schema across all readable collections."`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "sql_schema",
+		Description: "Inspect virtual SQL tables, columns, types, and example queries (including delphi_score(...) hybrid search macros) available to the caller.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sqlSchemaInput) (*mcp.CallToolResult, any, error) {
+		var info sqlquery.SchemaInfo
+		if in.Collection != "" {
+			col, err := store.GetCollection(ctx, in.Collection)
+			if err != nil {
+				return nil, nil, fmt.Errorf("collection %q: %w", in.Collection, err)
+			}
+			dec, err := resolveRead(ctx, col)
+			if err != nil {
+				return nil, nil, err
+			}
+			ac := sqlquery.AuthorizedCollection{
+				Collection:      col,
+				MandatoryFilter: dec.MandatoryFilter,
+				ScopeHash:       dec.ScopeHash,
+			}
+			info = sqlquery.BuildSingleCollectionCatalog(ac, []sqlquery.AuthorizedCollection{ac}).Schema()
+		} else {
+			readable, err := listReadable(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			info = sqlquery.BuildCrossCollectionCatalog(readable).Schema()
+		}
+		b, _ := json.MarshalIndent(info, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	type sqlQueryInput struct {
+		Collection string `json:"collection,omitempty" jsonschema:"Optional collection name for single-collection SQL (exposes 'records' and 'links'). Omit for cross-collection SQL across all readable collections."`
+		SQL        string `json:"sql" jsonschema:"Read-only PostgreSQL SELECT/WITH query (supports delphi_score(...) hybrid search macros)."`
+		MaxRows    int    `json:"max_rows,omitempty" jsonschema:"Max rows to return (default 500, max 2000)."`
+		TimeoutMs  int    `json:"timeout_ms,omitempty" jsonschema:"Statement timeout in milliseconds (default 2000, max 5000)."`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "sql_query",
+		Description: "Run safe read-only analytical PostgreSQL SELECT/WITH queries over authorized Delphi collections (with aggregations, window functions, CTEs, JOINs, and delphi_score(...) hybrid search macros).",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sqlQueryInput) (*mcp.CallToolResult, any, error) {
+		readable, err := listReadable(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		qreq := sqlquery.QueryRequest{
+			SQL:       in.SQL,
+			MaxRows:   in.MaxRows,
+			TimeoutMs: in.TimeoutMs,
+		}
+		var res *sqlquery.Result
+		if in.Collection != "" {
+			col, err := store.GetCollection(ctx, in.Collection)
+			if err != nil {
+				return nil, nil, fmt.Errorf("collection %q: %w", in.Collection, err)
+			}
+			dec, err := resolveRead(ctx, col)
+			if err != nil {
+				return nil, nil, err
+			}
+			ac := sqlquery.AuthorizedCollection{
+				Collection:      col,
+				MandatoryFilter: dec.MandatoryFilter,
+				ScopeHash:       dec.ScopeHash,
+			}
+			res, err = sqlExec.QueryCollection(ctx, ac, readable, qreq)
+			if err != nil {
+				return nil, nil, err
+			}
+		} else {
+			res, err = sqlExec.QueryCrossCollection(ctx, readable, qreq)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		payload := map[string]any{
+			"columns":   res.Columns,
+			"rows":      res.ToMapRows(),
+			"row_count": res.RowCount,
+			"truncated": res.Truncated,
+			"timing_ms": res.TimingMs,
+		}
+		b, _ := json.MarshalIndent(payload, "", "  ")
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
 		}, nil, nil

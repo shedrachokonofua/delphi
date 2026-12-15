@@ -21,6 +21,7 @@ type freshnessCacheEntry struct {
 // Store wraps pgxpool and serializes partition DDL lifecycle operations cleanly.
 type Store struct {
 	Pool          *pgxpool.Pool
+	roPool        *pgxpool.Pool
 	ddlMu         sync.Mutex
 	freshMu       sync.RWMutex
 	freshCache    map[string]freshnessCacheEntry
@@ -73,9 +74,52 @@ func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 }
 
 func (s *Store) Close() {
-	if s != nil && s.Pool != nil {
+	if s == nil {
+		return
+	}
+	if s.roPool != nil {
+		s.roPool.Close()
+	}
+	if s.Pool != nil {
 		s.Pool.Close()
 	}
+}
+
+// OpenReadOnly configures a dedicated read-only pgxpool (e.g. from DELPHI_READONLY_DATABASE_URL)
+// used for analytical SQL queries. Safe to skip when no separate read-only DSN is set.
+func (s *Store) OpenReadOnly(ctx context.Context, dsn string, maxConns int32) error {
+	if dsn == "" {
+		return nil
+	}
+	if maxConns <= 0 {
+		maxConns = 8
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return fmt.Errorf("parse readonly dsn: %w", err)
+	}
+	cfg.MaxConns = maxConns
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("open readonly pool: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return fmt.Errorf("ping readonly db: %w", err)
+	}
+	s.roPool = pool
+	return nil
+}
+
+// ReadOnlyPool returns the dedicated read-only pool when configured, otherwise the primary pool.
+func (s *Store) ReadOnlyPool() *pgxpool.Pool {
+	if s == nil {
+		return nil
+	}
+	if s.roPool != nil {
+		return s.roPool
+	}
+	return s.Pool
 }
 
 func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
@@ -112,6 +156,18 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return fmt.Errorf("0003_parallel_writes.sql: %w", err)
 		}
 		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0003_parallel_writes') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
+	var m4 bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0004_authz_and_sql')`).Scan(&m4); err != nil {
+		return err
+	}
+	if !m4 {
+		if _, err := pool.Exec(ctx, sqlschema.Migration0004SQL); err != nil {
+			return fmt.Errorf("0004_authz_and_sql.sql: %w", err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0004_authz_and_sql') ON CONFLICT DO NOTHING`); err != nil {
 			return err
 		}
 	}

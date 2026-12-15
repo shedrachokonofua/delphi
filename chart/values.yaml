@@ -34,6 +34,10 @@ env:
 # Secret references injected via ExternalSecrets / CNPG credentials in tofu/k8s-apps/delphi.tf
 envFromSecrets: []
 
+# Optional comma-separated dynamic OIDC issuer patterns (<template>|<audience>),
+# e.g. "https://daimyo.home.shdr.ch/orgs/{org}|delphi".
+oidcIssuerPatterns: ""
+
 # Optional step-ca mTLS secret for aether-nats JetStream event publishing.
 natsTLS:
   secretName: ""

@@ -13,10 +13,33 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("conflict")
-	validColRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+	ErrNotFound   = errors.New("not found")
+	ErrConflict   = errors.New("conflict")
+	ErrBadRequest = errors.New("bad request")
+	validColRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+	validPrefixRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,61}[._-]$`)
 )
+
+// ValidNamespacePrefix validates delegated namespace prefix format (must end with '.', '_', or '-').
+func ValidNamespacePrefix(prefix string) bool {
+	return validPrefixRe.MatchString(prefix)
+}
+
+// PrefixMatchesCollection reports whether a namespace grant prefix applies to colName.
+// Exact match or prefix ending with '.', '-', '_', or '/' prevents "daimyo." matching "daimyo2".
+func PrefixMatchesCollection(prefix, colName string) bool {
+	if prefix == "" || colName == "" {
+		return false
+	}
+	if colName == prefix {
+		return true
+	}
+	last := prefix[len(prefix)-1]
+	if last != '.' && last != '-' && last != '_' && last != '/' {
+		return false
+	}
+	return strings.HasPrefix(colName, prefix)
+}
 
 // FieldDef declares one typed filterable/facetable/sortable field and its optional promoted slot.
 type FieldDef struct {
@@ -70,12 +93,32 @@ type Collection struct {
 	UpdatedAt        time.Time               `json:"updated_at"`
 }
 
-// Grant defines a principal's permission on a collection.
+// Grant defines a principal's permission on a collection, optionally restricted by a row-level scope_filter.
 type Grant struct {
-	Issuer         string `json:"issuer"`
-	PrincipalType  string `json:"principal_type"`  // subject | role
-	PrincipalValue string `json:"principal_value"`
-	Permission     string `json:"permission"`      // read | write | admin
+	Issuer         string          `json:"issuer"`
+	PrincipalType  string          `json:"principal_type"`  // subject | role
+	PrincipalValue string          `json:"principal_value"`
+	Permission     string          `json:"permission"`      // read | write | admin
+	ScopeFilter    json.RawMessage `json:"scope_filter,omitempty"`
+}
+
+// NamespaceGrant delegates permission (and optional egress ceiling / scope_filter) over a collection prefix.
+type NamespaceGrant struct {
+	Prefix           string          `json:"prefix"`
+	Issuer           string          `json:"issuer"`
+	PrincipalType    string          `json:"principal_type"`  // subject | role
+	PrincipalValue   string          `json:"principal_value"`
+	Permission       string          `json:"permission"`      // read | write | admin
+	MaxEgressAllowed bool            `json:"max_egress_allowed"`
+	ScopeFilter      json.RawMessage `json:"scope_filter,omitempty"`
+}
+
+// MatchedGrant describes one grant matched for a principal on a collection or namespace prefix.
+type MatchedGrant struct {
+	Source           string          // "collection" | "namespace"
+	Permission       string          // read | write | admin
+	MaxEgressAllowed bool            // meaningful for namespace admin grants
+	ScopeFilter      json.RawMessage // nil/empty => unscoped full collection access
 }
 
 // UpsertCollectionParams configures or updates a collection.
@@ -392,26 +435,318 @@ func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
 	return out, rows.Err()
 }
 
-// SetGrants replaces or adds collection grants for principals.
+// DeleteCollection atomically drops all collection leaf partitions, generation partitions, and collection metadata.
+func (s *Store) DeleteCollection(ctx context.Context, colName string) error {
+	s.ddlMu.Lock()
+	defer s.ddlMu.Unlock()
+
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var colID int
+	err = tx.QueryRow(ctx, `SELECT id FROM collections WHERE name = $1 FOR UPDATE`, colName).Scan(&colID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	genRows, err := tx.Query(ctx, `SELECT id FROM embedding_generations WHERE collection_id = $1`, colID)
+	if err != nil {
+		return err
+	}
+	var genIDs []int64
+	for genRows.Next() {
+		var gid int64
+		if err := genRows.Scan(&gid); err != nil {
+			genRows.Close()
+			return err
+		}
+		genIDs = append(genIDs, gid)
+	}
+	genRows.Close()
+	if err := genRows.Err(); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE collections SET active_generation = NULL WHERE id = $1`, colID); err != nil {
+		return fmt.Errorf("clear active_generation: %w", err)
+	}
+
+	for _, gid := range genIDs {
+		stmt := fmt.Sprintf(`DROP TABLE IF EXISTS passage_bits_g%d, passage_vectors_g%d`, gid, gid)
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("drop generation %d partitions: %w", gid, err)
+		}
+	}
+
+	dropCol := fmt.Sprintf(`DROP TABLE IF EXISTS passages_c%d, passage_sets_c%d, records_c%d`, colID, colID, colID)
+	if _, err := tx.Exec(ctx, dropCol); err != nil {
+		return fmt.Errorf("drop collection partitions: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM collections WHERE id = $1`, colID); err != nil {
+		return fmt.Errorf("delete collection row: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit delete collection: %w", err)
+	}
+
+	s.InvalidateFreshness(colID)
+	s.genModelMu.Lock()
+	for _, gid := range genIDs {
+		delete(s.genModelCache, gid)
+	}
+	s.genModelMu.Unlock()
+	return nil
+}
+
+func nullableJSONB(raw json.RawMessage) any {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	return []byte(trimmed)
+}
+
+func allowedPerms(perm string) []string {
+	switch perm {
+	case "read":
+		return []string{"read", "write", "admin"}
+	case "write":
+		return []string{"write", "admin"}
+	default:
+		return []string{perm}
+	}
+}
+
+// UpsertGrant adds or updates a collection grant (including optional row-level scope_filter).
 func (s *Store) UpsertGrant(ctx context.Context, colID int, g Grant) error {
+	iss := strings.TrimRight(strings.TrimSpace(g.Issuer), "/")
+	if iss == "" || g.PrincipalValue == "" {
+		return fmt.Errorf("%w: issuer and principal_value required", ErrBadRequest)
+	}
 	_, err := s.Pool.Exec(ctx, `
-		INSERT INTO collection_grants (collection_id, issuer, principal_type, principal_value, permission)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT DO NOTHING`,
-		colID, g.Issuer, g.PrincipalType, g.PrincipalValue, g.Permission)
+		INSERT INTO collection_grants (collection_id, issuer, principal_type, principal_value, permission, scope_filter)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (collection_id, issuer, principal_type, principal_value, permission)
+		DO UPDATE SET scope_filter = EXCLUDED.scope_filter`,
+		colID, iss, g.PrincipalType, g.PrincipalValue, g.Permission, nullableJSONB(g.ScopeFilter))
 	return err
+}
+
+// DeleteGrant removes a specific collection grant.
+func (s *Store) DeleteGrant(ctx context.Context, colID int, g Grant) (bool, error) {
+	iss := strings.TrimRight(strings.TrimSpace(g.Issuer), "/")
+	tag, err := s.Pool.Exec(ctx, `
+		DELETE FROM collection_grants
+		WHERE collection_id = $1 AND issuer = $2 AND principal_type = $3 AND principal_value = $4 AND permission = $5`,
+		colID, iss, g.PrincipalType, g.PrincipalValue, g.Permission)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// UpsertNamespaceGrant creates or updates a delegated namespace prefix grant.
+func (s *Store) UpsertNamespaceGrant(ctx context.Context, g NamespaceGrant) error {
+	if !ValidNamespacePrefix(g.Prefix) {
+		return fmt.Errorf("%w: invalid namespace prefix %q (must match ^[a-z0-9][a-z0-9._-]{0,61}[._-]$)", ErrBadRequest, g.Prefix)
+	}
+	iss := strings.TrimRight(strings.TrimSpace(g.Issuer), "/")
+	if iss == "" || g.PrincipalValue == "" {
+		return fmt.Errorf("%w: issuer and principal_value required", ErrBadRequest)
+	}
+	if g.PrincipalType != "subject" && g.PrincipalType != "role" {
+		return fmt.Errorf("%w: invalid principal_type %q", ErrBadRequest, g.PrincipalType)
+	}
+	if g.Permission != "read" && g.Permission != "write" && g.Permission != "admin" {
+		return fmt.Errorf("%w: invalid permission %q", ErrBadRequest, g.Permission)
+	}
+	_, err := s.Pool.Exec(ctx, `
+		INSERT INTO namespace_grants (prefix, issuer, principal_type, principal_value, permission, max_egress_allowed, scope_filter)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (prefix, issuer, principal_type, principal_value, permission)
+		DO UPDATE SET max_egress_allowed = EXCLUDED.max_egress_allowed,
+		              scope_filter = EXCLUDED.scope_filter`,
+		g.Prefix, iss, g.PrincipalType, g.PrincipalValue, g.Permission, g.MaxEgressAllowed, nullableJSONB(g.ScopeFilter))
+	return err
+}
+
+// DeleteNamespaceGrant deletes a delegated namespace prefix grant.
+func (s *Store) DeleteNamespaceGrant(ctx context.Context, g NamespaceGrant) (bool, error) {
+	iss := strings.TrimRight(strings.TrimSpace(g.Issuer), "/")
+	tag, err := s.Pool.Exec(ctx, `
+		DELETE FROM namespace_grants
+		WHERE prefix = $1 AND issuer = $2 AND principal_type = $3 AND principal_value = $4 AND permission = $5`,
+		g.Prefix, iss, g.PrincipalType, g.PrincipalValue, g.Permission)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// ListNamespaceGrants lists namespace grants, optionally filtered by exact prefix.
+func (s *Store) ListNamespaceGrants(ctx context.Context, prefixFilter string) ([]NamespaceGrant, error) {
+	var rows pgx.Rows
+	var err error
+	if prefixFilter != "" {
+		rows, err = s.Pool.Query(ctx, `
+			SELECT prefix, issuer, principal_type, principal_value, permission, max_egress_allowed, scope_filter
+			FROM namespace_grants
+			WHERE prefix = $1
+			ORDER BY prefix, issuer, principal_type, principal_value, permission`, prefixFilter)
+	} else {
+		rows, err = s.Pool.Query(ctx, `
+			SELECT prefix, issuer, principal_type, principal_value, permission, max_egress_allowed, scope_filter
+			FROM namespace_grants
+			ORDER BY prefix, issuer, principal_type, principal_value, permission`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []NamespaceGrant{}
+	for rows.Next() {
+		var g NamespaceGrant
+		var raw []byte
+		if err := rows.Scan(&g.Prefix, &g.Issuer, &g.PrincipalType, &g.PrincipalValue, &g.Permission, &g.MaxEgressAllowed, &raw); err != nil {
+			return nil, err
+		}
+		if len(raw) > 0 && string(raw) != "null" {
+			g.ScopeFilter = append(json.RawMessage(nil), raw...)
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+func normalizeIssuers(issuers []string) []string {
+	seen := make(map[string]struct{}, len(issuers))
+	out := make([]string, 0, len(issuers))
+	for _, raw := range issuers {
+		iss := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if iss == "" {
+			continue
+		}
+		if _, ok := seen[iss]; !ok {
+			seen[iss] = struct{}{}
+			out = append(out, iss)
+		}
+	}
+	return out
+}
+
+// MatchingNamespaceGrants returns all namespace grants matching colName and the principal for perm.
+// issuers typically contains the verified concrete issuer and, when authenticated via an issuer
+// template pattern, that configured template string as well.
+func (s *Store) MatchingNamespaceGrants(ctx context.Context, colName string, issuers []string, subject string, roles []string, perm string) ([]MatchedGrant, error) {
+	normIssuers := normalizeIssuers(issuers)
+	if len(normIssuers) == 0 {
+		return nil, nil
+	}
+	if roles == nil {
+		roles = []string{}
+	}
+	allowed := allowedPerms(perm)
+
+	rows, err := s.Pool.Query(ctx, `
+		SELECT permission, max_egress_allowed, scope_filter
+		FROM namespace_grants
+		WHERE issuer = ANY($2)
+		  AND permission = ANY($5)
+		  AND (
+		    (principal_type = 'subject' AND principal_value = $3)
+		    OR (principal_type = 'role' AND principal_value = ANY($4))
+		  )
+		  AND (
+		    $1 = prefix
+		    OR (RIGHT(prefix, 1) IN ('.', '-', '_', '/') AND starts_with($1, prefix))
+		  )`, colName, normIssuers, subject, roles, allowed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []MatchedGrant
+	for rows.Next() {
+		var mg MatchedGrant
+		var raw []byte
+		mg.Source = "namespace"
+		if err := rows.Scan(&mg.Permission, &mg.MaxEgressAllowed, &raw); err != nil {
+			return nil, err
+		}
+		if len(raw) > 0 && string(raw) != "null" {
+			mg.ScopeFilter = append(json.RawMessage(nil), raw...)
+		}
+		out = append(out, mg)
+	}
+	return out, rows.Err()
+}
+
+// MatchingGrantsForCollection returns all matching collection_grants AND namespace_grants for a principal.
+func (s *Store) MatchingGrantsForCollection(ctx context.Context, colID int, colName string, issuers []string, subject string, roles []string, perm string) ([]MatchedGrant, error) {
+	normIssuers := normalizeIssuers(issuers)
+	if len(normIssuers) == 0 {
+		return nil, nil
+	}
+	if roles == nil {
+		roles = []string{}
+	}
+	allowed := allowedPerms(perm)
+
+	var out []MatchedGrant
+	if colID > 0 {
+		rows, err := s.Pool.Query(ctx, `
+			SELECT permission, scope_filter
+			FROM collection_grants
+			WHERE collection_id = $1
+			  AND issuer = ANY($2)
+			  AND permission = ANY($5)
+			  AND (
+			    (principal_type = 'subject' AND principal_value = $3)
+			    OR (principal_type = 'role' AND principal_value = ANY($4))
+			  )`, colID, normIssuers, subject, roles, allowed)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var mg MatchedGrant
+			var raw []byte
+			mg.Source = "collection"
+			if err := rows.Scan(&mg.Permission, &raw); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if len(raw) > 0 && string(raw) != "null" {
+				mg.ScopeFilter = append(json.RawMessage(nil), raw...)
+			}
+			out = append(out, mg)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	ng, err := s.MatchingNamespaceGrants(ctx, colName, normIssuers, subject, roles, perm)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, ng...)
+	return out, nil
 }
 
 // HasPermission checks whether the principal (subject or any of its roles) holds the required permission.
 // 'admin' implies 'write' and 'read'; 'write' implies 'read'.
 func (s *Store) HasPermission(ctx context.Context, colID int, issuer, subject string, roles []string, perm string) (bool, error) {
-	allowed := []string{perm}
-	switch perm {
-	case "read":
-		allowed = []string{"read", "write", "admin"}
-	case "write":
-		allowed = []string{"write", "admin"}
-	}
+	allowed := allowedPerms(perm)
 	if roles == nil {
 		roles = []string{}
 	}
@@ -426,7 +761,7 @@ func (s *Store) HasPermission(ctx context.Context, colID int, issuer, subject st
 			    (principal_type = 'subject' AND principal_value = $3)
 			    OR (principal_type = 'role' AND principal_value = ANY($4))
 			  )
-		)`, colID, issuer, subject, roles, allowed).Scan(&ok)
+		)`, colID, strings.TrimRight(strings.TrimSpace(issuer), "/"), subject, roles, allowed).Scan(&ok)
 	return ok, err
 }
 

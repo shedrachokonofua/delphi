@@ -25,3 +25,12 @@ func TestTTLLRUEvictionAndExpiry(t *testing.T) {
 		t.Fatalf("expected a to expire after TTL")
 	}
 }
+
+func TestScopedCacheKeyIsolation(t *testing.T) {
+	kUnscoped := ScopedCacheKey("", "model", "instruct", "hello")
+	kTenantA := ScopedCacheKey("sha256-tenant-a", "model", "instruct", "hello")
+	kTenantB := ScopedCacheKey("sha256-tenant-b", "model", "instruct", "hello")
+	if kUnscoped == kTenantA || kTenantA == kTenantB || kUnscoped == kTenantB {
+		t.Fatalf("expected distinct scoped cache keys, got %q, %q, %q", kUnscoped, kTenantA, kTenantB)
+	}
+}

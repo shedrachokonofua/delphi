@@ -18,6 +18,7 @@ import (
 
 	"github.com/shedrachokonofua/delphi/internal/api"
 	"github.com/shedrachokonofua/delphi/internal/auth"
+	"github.com/shedrachokonofua/delphi/internal/config"
 	"github.com/shedrachokonofua/delphi/internal/contextasm"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/eval"
@@ -27,6 +28,7 @@ import (
 	delphimcp "github.com/shedrachokonofua/delphi/internal/mcp"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
+	"github.com/shedrachokonofua/delphi/internal/sqlquery"
 	"github.com/shedrachokonofua/delphi/internal/worker"
 )
 
@@ -838,5 +840,225 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 	mixRows := mixRes["results"].([]any)
 	if mixRows[0].(map[string]any)["status"] != "accepted" || int(mixRows[1].(map[string]any)["http_status"].(float64)) != 409 {
 		t.Fatalf("unexpected mixed batch isolation: %v", mixRows)
+	}
+}
+
+func TestDelphiAuthzAndAnalyticalSQL(t *testing.T) {
+	dsn := os.Getenv("DELPHI_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set DELPHI_TEST_DSN to run live PG 18 integration tests")
+	}
+	ctx := context.Background()
+
+	store, err := db.Open(ctx, dsn, 6)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	if _, err := store.Pool.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`); err != nil {
+		t.Fatalf("reset schema: %v", err)
+	}
+	store.Close()
+
+	store, err = db.Open(ctx, dsn, 6)
+	if err != nil {
+		t.Fatalf("re-open db: %v", err)
+	}
+	defer store.Close()
+
+	verifier, err := auth.NewMultiIssuerVerifierWithPatterns(
+		ctx,
+		nil,
+		[]config.OIDCProviderConfig{{Issuer: "https://daimyo.home.shdr.ch/orgs/{org}", Audience: "delphi"}},
+		map[string]bool{"https://auth.example.com/realms/main|admin-sub": true},
+		true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authz := &auth.Authorizer{Store: store, Verifier: verifier}
+	emb := &deterministicEmbedder{}
+	sched := worker.NewScheduler(emb)
+	ing := ingest.NewService(store, events.Noop())
+	mj := &mockJudge{}
+	eng := search.NewEngine(store, sched, mj)
+	ctxAsm := contextasm.New(store)
+	evalSvc := eval.NewService(store, eng)
+	recEng := recommend.NewEngine(store, mj)
+	sqlExec := sqlquery.NewExecutor(store, eng)
+	w := worker.New(store, sched, 0, nil)
+	w.Judges = map[string]judge.Judge{mj.Name(): mj}
+
+	srv := &api.Server{
+		Store:      store,
+		Auth:       authz,
+		Ingest:     ing,
+		Search:     eng,
+		Context:    ctxAsm,
+		Eval:       evalSvc,
+		Recommend:  recEng,
+		SQL:        sqlExec,
+		MCPHandler: delphimcp.NewHandler(store, authz, ing, eng, ctxAsm, sqlExec),
+	}
+	h, _ := srv.Handler()
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	adminTok := "dev:https://auth.example.com/realms/main|admin-sub|admin"
+	daimyoAdminTok := "dev:https://daimyo.home.shdr.ch/orgs/acme|daimyo-ctrl|provisioner"
+	acmeUserTok := `dev:https://daimyo.home.shdr.ch/orgs/acme|alice|member|{"team":"core"}`
+	betaUserTok := `dev:https://daimyo.home.shdr.ch/orgs/beta|bob|member|{"team":"beta"}`
+
+	// 1. Global admin grants delegated namespace admin (max_egress_allowed=false) on "daimyo."
+	resp, _ := doJSON(t, ts, http.MethodPut, "/v1/namespace-grants", adminTok, map[string]any{
+		"prefix":             "daimyo.",
+		"issuer":             "https://daimyo.home.shdr.ch/orgs/acme",
+		"principal_type":     "role",
+		"principal_value":    "provisioner",
+		"permission":         "admin",
+		"max_egress_allowed": false,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("upsert namespace grant failed: %d", resp.StatusCode)
+	}
+
+	// Delegated admin cannot create with egress_allowed=true (403) or outside prefix daimyo2.bad (403)
+	egTrue := true
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/collections/daimyo.memory", daimyoAdminTok, map[string]any{
+		"egress_allowed": &egTrue,
+	})
+	if resp.StatusCode != 403 {
+		t.Fatalf("expected 403 for delegated egress_allowed=true without max_egress_allowed, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/collections/daimyo2.memory", daimyoAdminTok, map[string]any{
+		"description": "outside prefix",
+	})
+	if resp.StatusCode != 403 {
+		t.Fatalf("expected 403 for daimyo2.memory outside daimyo. prefix, got %d", resp.StatusCode)
+	}
+
+	// Delegated admin creates daimyo.memory with egress_allowed=false!
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/collections/daimyo.memory", daimyoAdminTok, map[string]any{
+		"trust_domain": "tenant",
+		"description":  "Multi-tenant Daimyo memory",
+		"source_epoch": "e1",
+		"field_schema": map[string]any{
+			"org":  map[string]any{"type": "keyword", "slot": "slot_k1", "filterable": true, "facetable": true},
+			"team": map[string]any{"type": "keyword", "slot": "slot_k2", "filterable": true},
+		},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("delegated create daimyo.memory failed: %d", resp.StatusCode)
+	}
+
+	// Delegated admin grants scoped read via template issuer + ${iss.org}
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/collections/daimyo.memory/grants", daimyoAdminTok, map[string]any{
+		"issuer":          "https://daimyo.home.shdr.ch/orgs/{org}",
+		"principal_type":  "role",
+		"principal_value": "member",
+		"permission":      "read",
+		"scope_filter":    map[string]any{"field": "org", "op": "eq", "string_value": "${iss.org}"},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("delegated grant failed: %d", resp.StatusCode)
+	}
+
+	// Ingest records for acme and beta + cross-tenant graph link
+	for _, rec := range []map[string]any{
+		{
+			"external_id": "acme-1", "source_epoch": "e1", "version": "1", "content_hash": "a1", "meta_hash": "am1",
+			"title": "Acme Postgres Storage", "text": "Acme uses Postgres 18 pg_textsearch for fast hybrid search.",
+			"fields": map[string]string{"org": "acme", "team": "core"},
+			"tags":   []string{"postgres", "acme"},
+			"links":  []map[string]any{{"target_collection": "daimyo.memory", "target_external_id": "beta-1", "relation": "cross_tenant", "weight": 1.0}},
+		},
+		{
+			"external_id": "acme-2", "source_epoch": "e1", "version": "1", "content_hash": "a2", "meta_hash": "am2",
+			"title": "Acme Backup Runbook", "text": "Barman PITR backups for Postgres 18 cluster.",
+			"fields": map[string]string{"org": "acme", "team": "core"},
+			"tags":   []string{"postgres", "backup"},
+		},
+		{
+			"external_id": "beta-1", "source_epoch": "e1", "version": "1", "content_hash": "b1", "meta_hash": "bm1",
+			"title": "Beta Postgres Secret", "text": "Beta secret Postgres 18 architecture notes.",
+			"fields": map[string]string{"org": "beta", "team": "beta"},
+			"tags":   []string{"postgres", "secret"},
+		},
+	} {
+		resp, body := doJSON(t, ts, http.MethodPost, "/v1/collections/daimyo.memory/records/upsert", daimyoAdminTok, rec)
+		if resp.StatusCode != 200 {
+			t.Fatalf("upsert failed %d: %v", resp.StatusCode, body)
+		}
+	}
+	for {
+		worked, err := w.ProcessOne(ctx)
+		if err != nil {
+			t.Fatalf("worker drain: %v", err)
+		}
+		if !worked {
+			break
+		}
+	}
+
+	// 2. Hybrid Search + Graph PPR + Facets MUST isolate acme vs beta (no cross-tenant graph leak!)
+	resp, acmeSearch := doJSON(t, ts, http.MethodPost, "/v1/collections/daimyo.memory/search", acmeUserTok, map[string]any{
+		"query":  "Postgres 18",
+		"graph":  map[string]any{"hops": 1},
+		"facets": []map[string]any{{"field": "org", "limit": 10}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("acme search failed %d: %v", resp.StatusCode, acmeSearch)
+	}
+	for _, raw := range acmeSearch["hits"].([]any) {
+		id := raw.(map[string]any)["record_external_id"].(string)
+		if strings.HasPrefix(id, "beta") {
+			t.Fatalf("cross-tenant leak in search/graph PPR: acme saw %s", id)
+		}
+	}
+
+	// 3. Federated Search + Recommend + GetRecord MUST enforce scope_filter!
+	resp, fedRes := doJSON(t, ts, http.MethodPost, "/v1/search/federated", betaUserTok, map[string]any{
+		"query":       "Postgres 18",
+		"collections": []map[string]any{{"name": "daimyo.memory", "reserve": 10}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("beta federated search failed %d: %v", resp.StatusCode, fedRes)
+	}
+	for _, raw := range fedRes["hits"].([]any) {
+		id := raw.(map[string]any)["record_external_id"].(string)
+		if id != "beta-1" {
+			t.Fatalf("expected only beta-1 in federated search, got %s", id)
+		}
+	}
+
+	// Recommend cannot probe another tenant's seed ID
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/daimyo.memory/recommend", betaUserTok, map[string]any{
+		"positive_external_ids": []string{"acme-1"},
+	})
+	if resp.StatusCode != 422 {
+		t.Fatalf("expected 422 when beta probes acme seed in recommend, got %d", resp.StatusCode)
+	}
+
+	// 4. Live Analytical SQL + delphi_score(...) over real BM25 + pgvector!
+	resp, sqlRes := doJSON(t, ts, http.MethodPost, "/v1/collections/daimyo.memory/sql", acmeUserTok, map[string]any{
+		"sql": `SELECT external_id, org, delphi_score('Postgres 18 hybrid search') AS score
+		        FROM records
+		        WHERE delphi_score('Postgres 18 hybrid search') > 0
+		        ORDER BY score DESC`,
+	})
+	if resp.StatusCode != 200 || int(sqlRes["row_count"].(float64)) == 0 {
+		t.Fatalf("live SQL + delphi_score failed %d: %v", resp.StatusCode, sqlRes)
+	}
+	for _, rawRow := range sqlRes["rows"].([]any) {
+		vals := rawRow.(map[string]any)["values"].([]any)
+		extID := vals[0].(map[string]any)["string_value"].(string)
+		if strings.HasPrefix(extID, "beta") {
+			t.Fatalf("SQL leaked beta record %s to acme caller!", extID)
+		}
+	}
+
+	// 5. Delegated admin DELETE /v1/collections/{col} cleanly removes collection & leaf partitions!
+	resp, delRes := doJSON(t, ts, http.MethodDelete, "/v1/collections/daimyo.memory", daimyoAdminTok, nil)
+	if resp.StatusCode != 200 || delRes["deleted"] != true {
+		t.Fatalf("delegated DELETE collection failed %d: %v", resp.StatusCode, delRes)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/eval"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
+	"github.com/shedrachokonofua/delphi/internal/sqlquery"
 )
 
 // --- Context Assembly DTOs ---
@@ -193,6 +194,99 @@ type DeleteGenerationResult struct {
 	Retired      bool   `json:"retired"`
 }
 
+// --- Delegated Namespace Grants DTOs (OpenAPI 3.0.3-safe) ---
+
+type NamespaceGrantDTO struct {
+	Prefix           string      `json:"prefix" pattern:"^[a-z0-9][a-z0-9._-]{0,61}[._-]$"`
+	Issuer           string      `json:"issuer" minLength:"1"`
+	PrincipalType    string      `json:"principal_type" enum:"subject,role"`
+	PrincipalValue   string      `json:"principal_value" minLength:"1"`
+	Permission       string      `json:"permission" enum:"read,write,admin"`
+	MaxEgressAllowed bool        `json:"max_egress_allowed"`
+	ScopeFilter      *FilterNode `json:"scope_filter,omitempty"`
+}
+
+type ListNamespaceGrantsResult struct {
+	Grants []NamespaceGrantDTO `json:"grants" nullable:"false"`
+}
+
+type UpsertNamespaceGrantRequest struct {
+	Prefix           string      `json:"prefix" pattern:"^[a-z0-9][a-z0-9._-]{0,61}[._-]$" doc:"Collection name prefix ending in '.', '_', or '-' (e.g. 'daimyo.')."`
+	Issuer           string      `json:"issuer" minLength:"1" doc:"Concrete OIDC issuer URL or configured issuer pattern template."`
+	PrincipalType    string      `json:"principal_type" enum:"subject,role"`
+	PrincipalValue   string      `json:"principal_value" minLength:"1"`
+	Permission       string      `json:"permission" enum:"read,write,admin"`
+	MaxEgressAllowed bool        `json:"max_egress_allowed,omitempty" required:"false" doc:"Allows delegated namespace admins to set egress_allowed=true on collections under this prefix."`
+	ScopeFilter      *FilterNode `json:"scope_filter,omitempty" doc:"Optional row-level scope filter AST supporting ${jwt.*} and ${iss.*} claim templates."`
+}
+
+type DeleteNamespaceGrantRequest struct {
+	Prefix         string `json:"prefix" pattern:"^[a-z0-9][a-z0-9._-]{0,61}[._-]$"`
+	Issuer         string `json:"issuer" minLength:"1"`
+	PrincipalType  string `json:"principal_type" enum:"subject,role"`
+	PrincipalValue string `json:"principal_value" minLength:"1"`
+	Permission     string `json:"permission" enum:"read,write,admin"`
+}
+
+type DeleteNamespaceGrantResult struct {
+	Prefix  string `json:"prefix"`
+	Deleted bool   `json:"deleted"`
+}
+
+// --- Safe Analytical SQL DTOs (OpenAPI 3.0.3-safe: zero oneOf/prefixItems/any) ---
+
+type SQLQueryRequest struct {
+	SQL       string `json:"sql" minLength:"1" maxLength:"16384" doc:"Read-only PostgreSQL SELECT/WITH query (supports delphi_score(...) hybrid search macros)."`
+	MaxRows   int    `json:"max_rows,omitempty" minimum:"1" maximum:"2000" required:"false" doc:"Max rows to return (default 500, max 2000)."`
+	TimeoutMs int    `json:"timeout_ms,omitempty" minimum:"100" maximum:"5000" required:"false" doc:"Statement timeout in milliseconds (default 2000, max 5000)."`
+}
+
+type SQLColumn struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+type SQLCell struct {
+	Kind        string     `json:"kind" enum:"null,string,int,float,bool,timestamp,strings,json"`
+	StringValue *string    `json:"string_value,omitempty"`
+	IntValue    *string    `json:"int_value,omitempty" doc:"64-bit integer encoded as decimal string."`
+	FloatValue  *float64   `json:"float_value,omitempty"`
+	BoolValue   *bool      `json:"bool_value,omitempty"`
+	TimeValue   *time.Time `json:"time_value,omitempty"`
+	Strings     []string   `json:"strings,omitempty"`
+	JSONValue   *string    `json:"json_value,omitempty" doc:"JSON-encoded object/array value for json/jsonb columns."`
+}
+
+type SQLRow struct {
+	Values []SQLCell `json:"values" nullable:"false"`
+}
+
+type SQLQueryResult struct {
+	Columns   []SQLColumn `json:"columns" nullable:"false"`
+	Rows      []SQLRow    `json:"rows" nullable:"false"`
+	RowCount  int         `json:"row_count"`
+	Truncated bool        `json:"truncated"`
+	TimingMs  int         `json:"timing_ms"`
+}
+
+type SQLSchemaColumn struct {
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	Description string `json:"description,omitempty"`
+}
+
+type SQLSchemaTable struct {
+	Name    string            `json:"name"`
+	Aliases []string          `json:"aliases,omitempty"`
+	Columns []SQLSchemaColumn `json:"columns" nullable:"false"`
+}
+
+type SQLSchemaResult struct {
+	Collection string           `json:"collection,omitempty"`
+	Tables     []SQLSchemaTable `json:"tables" nullable:"false"`
+	Examples   []string         `json:"examples" nullable:"false"`
+}
+
 func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 	// 1. Tree-Aware Context Assembly
 	huma.Register(humaAPI, huma.Operation{
@@ -206,7 +300,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		Col  string         `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body ContextRequest `json:"body"`
 	}) (*struct{ Body contextasm.ContextResult }, error) {
-		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
 		if err != nil {
 			return nil, err
 		}
@@ -217,6 +311,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			IncludeParent:    in.Body.IncludeParent,
 			MaxParentDepth:   in.Body.MaxParentDepth,
 			MaxTokens:        in.Body.MaxTokens,
+			MandatoryFilter:  dec.MandatoryFilter,
 		})
 		if errors.Is(err, contextasm.ErrNotFound) {
 			return nil, huma.Error404NotFound("record not found")
@@ -518,7 +613,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 	}) (*struct{ Body FederatedSearchResult }, error) {
 		targets := make([]search.FederatedTarget, 0, len(in.Body.Collections))
 		for _, tc := range in.Body.Collections {
-			col, err := s.requireCollectionPerm(ctx, tc.Name, "read")
+			col, dec, err := s.resolveCollectionAccess(ctx, tc.Name, "read")
 			if err != nil {
 				return nil, err
 			}
@@ -527,12 +622,14 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 				return nil, huma.Error422UnprocessableEntity(err.Error())
 			}
 			targets = append(targets, search.FederatedTarget{
-				Collection: col,
-				Profile:    tc.Profile,
-				Weight:     tc.Weight,
-				Reserve:    tc.Reserve,
-				FilterExpr: tc.Filter,
-				Where:      wn,
+				Collection:      col,
+				Profile:         tc.Profile,
+				Weight:          tc.Weight,
+				Reserve:         tc.Reserve,
+				FilterExpr:      tc.Filter,
+				Where:           wn,
+				MandatoryFilter: dec.MandatoryFilter,
+				ScopeHash:       dec.ScopeHash,
 			})
 		}
 		resp, err := s.Search.SearchFederated(ctx, search.FederatedRequest{
@@ -603,7 +700,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		Col  string           `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body RecommendRequest `json:"body"`
 	}) (*struct{ Body recommend.RecommendResult }, error) {
-		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
 		if err != nil {
 			return nil, err
 		}
@@ -623,6 +720,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			Subject:             sub,
 			FilterExpr:          in.Body.Filter,
 			Where:               wn,
+			MandatoryFilter:     dec.MandatoryFilter,
 			Limit:               in.Body.Limit,
 			MMRDiversity:        in.Body.MMRDiversity,
 			Novelty:             in.Body.Novelty,
@@ -638,6 +736,263 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		}
 		return &struct{ Body recommend.RecommendResult }{Body: *res}, nil
 	})
+
+	// 7. Delegated Namespace Grants (Global Admin Only)
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "listNamespaceGrants",
+		Method:      http.MethodGet,
+		Path:        "/v1/namespace-grants",
+		Summary:     "List namespace grants",
+		Description: "List delegated collection-prefix namespace grants (global admin only).",
+		Tags:        []string{"Admin"},
+	}, func(ctx context.Context, in *struct {
+		Prefix string `query:"prefix" required:"false"`
+	}) (*struct{ Body ListNamespaceGrantsResult }, error) {
+		if err := s.requireGlobalAdmin(ctx); err != nil {
+			return nil, err
+		}
+		grants, err := s.Store.ListNamespaceGrants(ctx, in.Prefix)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		out := make([]NamespaceGrantDTO, 0, len(grants))
+		for _, g := range grants {
+			out = append(out, NamespaceGrantDTO{
+				Prefix:           g.Prefix,
+				Issuer:           g.Issuer,
+				PrincipalType:    g.PrincipalType,
+				PrincipalValue:   g.PrincipalValue,
+				Permission:       g.Permission,
+				MaxEgressAllowed: g.MaxEgressAllowed,
+				ScopeFilter:      decodeScopeFilterDTO(g.ScopeFilter),
+			})
+		}
+		return &struct{ Body ListNamespaceGrantsResult }{Body: ListNamespaceGrantsResult{Grants: out}}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "upsertNamespaceGrant",
+		Method:      http.MethodPut,
+		Path:        "/v1/namespace-grants",
+		Summary:     "Upsert namespace grant",
+		Description: "Create or update a delegated collection-prefix namespace grant (global admin only).",
+		Tags:        []string{"Admin"},
+	}, func(ctx context.Context, in *struct {
+		Body UpsertNamespaceGrantRequest `json:"body"`
+	}) (*struct{ Body NamespaceGrantDTO }, error) {
+		if err := s.requireGlobalAdmin(ctx); err != nil {
+			return nil, err
+		}
+		scopeJSON, err := encodeScopeFilter(in.Body.ScopeFilter)
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity(err.Error())
+		}
+		if err := s.Store.UpsertNamespaceGrant(ctx, db.NamespaceGrant{
+			Prefix:           in.Body.Prefix,
+			Issuer:           in.Body.Issuer,
+			PrincipalType:    in.Body.PrincipalType,
+			PrincipalValue:   in.Body.PrincipalValue,
+			Permission:       in.Body.Permission,
+			MaxEgressAllowed: in.Body.MaxEgressAllowed,
+			ScopeFilter:      scopeJSON,
+		}); err != nil {
+			if errors.Is(err, db.ErrBadRequest) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body NamespaceGrantDTO }{
+			Body: NamespaceGrantDTO{
+				Prefix:           in.Body.Prefix,
+				Issuer:           in.Body.Issuer,
+				PrincipalType:    in.Body.PrincipalType,
+				PrincipalValue:   in.Body.PrincipalValue,
+				Permission:       in.Body.Permission,
+				MaxEgressAllowed: in.Body.MaxEgressAllowed,
+				ScopeFilter:      in.Body.ScopeFilter,
+			},
+		}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "deleteNamespaceGrant",
+		Method:      http.MethodDelete,
+		Path:        "/v1/namespace-grants",
+		Summary:     "Delete namespace grant",
+		Description: "Revoke a delegated collection-prefix namespace grant (global admin only).",
+		Tags:        []string{"Admin"},
+	}, func(ctx context.Context, in *struct {
+		Body DeleteNamespaceGrantRequest `json:"body"`
+	}) (*struct{ Body DeleteNamespaceGrantResult }, error) {
+		if err := s.requireGlobalAdmin(ctx); err != nil {
+			return nil, err
+		}
+		deleted, err := s.Store.DeleteNamespaceGrant(ctx, db.NamespaceGrant{
+			Prefix:         in.Body.Prefix,
+			Issuer:         in.Body.Issuer,
+			PrincipalType:  in.Body.PrincipalType,
+			PrincipalValue: in.Body.PrincipalValue,
+			Permission:     in.Body.Permission,
+		})
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body DeleteNamespaceGrantResult }{
+			Body: DeleteNamespaceGrantResult{Prefix: in.Body.Prefix, Deleted: deleted},
+		}, nil
+	})
+
+	// 8. Safe Analytical SQL + Hybrid Search Macros
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "queryCollectionSQL",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/sql",
+		Summary:     "Query collection SQL",
+		Description: "Execute a safe read-only analytical PostgreSQL SELECT/WITH query over a collection's logical records & links views (supports delphi_score(...) hybrid search macros).",
+		Tags:        []string{"SQL"},
+	}, func(ctx context.Context, in *struct {
+		Col  string          `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body SQLQueryRequest `json:"body"`
+	}) (*struct{ Body SQLQueryResult }, error) {
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		readable, err := s.listAuthorizedCollections(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		ac := sqlquery.AuthorizedCollection{
+			Collection:      col,
+			MandatoryFilter: dec.MandatoryFilter,
+			ScopeHash:       dec.ScopeHash,
+		}
+		res, err := s.SQL.QueryCollection(ctx, ac, readable, sqlquery.QueryRequest{
+			SQL:       in.Body.SQL,
+			MaxRows:   in.Body.MaxRows,
+			TimeoutMs: in.Body.TimeoutMs,
+		})
+		if err != nil {
+			return nil, mapSQLErr(err)
+		}
+		return &struct{ Body SQLQueryResult }{Body: toSQLQueryResult(res)}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "getCollectionSQLSchema",
+		Method:      http.MethodGet,
+		Path:        "/v1/collections/{col}/sql/schema",
+		Summary:     "Get collection SQL schema",
+		Description: "Inspect declared virtual tables, columns, types, and example analytical SQL queries for a collection.",
+		Tags:        []string{"SQL"},
+	}, func(ctx context.Context, in *struct {
+		Col string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+	}) (*struct{ Body SQLSchemaResult }, error) {
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		ac := sqlquery.AuthorizedCollection{
+			Collection:      col,
+			MandatoryFilter: dec.MandatoryFilter,
+			ScopeHash:       dec.ScopeHash,
+		}
+		cat := sqlquery.BuildSingleCollectionCatalog(ac, []sqlquery.AuthorizedCollection{ac})
+		return &struct{ Body SQLSchemaResult }{Body: toSQLSchemaResult(cat.Schema())}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "queryCrossCollectionSQL",
+		Method:      http.MethodPost,
+		Path:        "/v1/sql",
+		Summary:     "Query cross-collection SQL",
+		Description: "Execute a safe read-only analytical PostgreSQL SELECT/WITH query across all collections the authenticated caller is authorized to read.",
+		Tags:        []string{"SQL"},
+	}, func(ctx context.Context, in *struct {
+		Body SQLQueryRequest `json:"body"`
+	}) (*struct{ Body SQLQueryResult }, error) {
+		readable, err := s.listAuthorizedCollections(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		res, err := s.SQL.QueryCrossCollection(ctx, readable, sqlquery.QueryRequest{
+			SQL:       in.Body.SQL,
+			MaxRows:   in.Body.MaxRows,
+			TimeoutMs: in.Body.TimeoutMs,
+		})
+		if err != nil {
+			return nil, mapSQLErr(err)
+		}
+		return &struct{ Body SQLQueryResult }{Body: toSQLQueryResult(res)}, nil
+	})
+}
+
+func mapSQLErr(err error) error {
+	switch {
+	case errors.Is(err, sqlquery.ErrInvalid):
+		return huma.Error422UnprocessableEntity(err.Error())
+	case errors.Is(err, sqlquery.ErrForbidden):
+		return huma.Error403Forbidden(err.Error())
+	case errors.Is(err, sqlquery.ErrTimeout):
+		return huma.Error504GatewayTimeout(err.Error())
+	default:
+		return huma.Error500InternalServerError(err.Error())
+	}
+}
+
+func toSQLQueryResult(r *sqlquery.Result) SQLQueryResult {
+	cols := make([]SQLColumn, len(r.Columns))
+	for i, c := range r.Columns {
+		cols[i] = SQLColumn{Name: c.Name, Type: c.Type}
+	}
+	rows := make([]SQLRow, len(r.Rows))
+	for i, row := range r.Rows {
+		cells := make([]SQLCell, len(row))
+		for j, c := range row {
+			cells[j] = SQLCell{
+				Kind:        c.Kind,
+				StringValue: c.StringValue,
+				IntValue:    c.IntValue,
+				FloatValue:  c.FloatValue,
+				BoolValue:   c.BoolValue,
+				TimeValue:   c.TimeValue,
+				Strings:     c.Strings,
+				JSONValue:   c.JSONValue,
+			}
+		}
+		rows[i] = SQLRow{Values: cells}
+	}
+	return SQLQueryResult{
+		Columns:   cols,
+		Rows:      rows,
+		RowCount:  r.RowCount,
+		Truncated: r.Truncated,
+		TimingMs:  r.TimingMs,
+	}
+}
+
+func toSQLSchemaResult(info sqlquery.SchemaInfo) SQLSchemaResult {
+	tables := make([]SQLSchemaTable, len(info.Tables))
+	for i, t := range info.Tables {
+		cols := make([]SQLSchemaColumn, len(t.Columns))
+		for j, c := range t.Columns {
+			cols[j] = SQLSchemaColumn{Name: c.Name, Type: c.Type, Description: c.Description}
+		}
+		tables[i] = SQLSchemaTable{
+			Name:    t.Name,
+			Aliases: t.Aliases,
+			Columns: cols,
+		}
+	}
+	examples := info.Examples
+	if examples == nil {
+		examples = []string{}
+	}
+	return SQLSchemaResult{
+		Collection: info.Collection,
+		Tables:     tables,
+		Examples:   examples,
+	}
 }
 
 func toEvalRunResult(r *eval.EvalRun) EvalRunResult {

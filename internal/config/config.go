@@ -15,9 +15,10 @@ type OIDCProviderConfig struct {
 
 // Config holds all runtime settings for the delphi server.
 type Config struct {
-	ListenAddr       string
-	DatabaseURL      string
-	DBMaxConns       int32
+	ListenAddr          string
+	DatabaseURL         string
+	ReadOnlyDatabaseURL string
+	DBMaxConns          int32
 	LiteLLMBaseURL   string
 	LiteLLMAPIKey    string
 	EmbedModel          string
@@ -34,8 +35,9 @@ type Config struct {
 	NATSTLSCert      string
 	NATSTLSKey       string
 	NATSTLSCACert    string
-	OIDCIssuers      []OIDCProviderConfig
-	AdminSubjects    map[string]bool // "iss|sub" or "role:<name>"
+	OIDCIssuers        []OIDCProviderConfig
+	OIDCIssuerPatterns []OIDCProviderConfig
+	AdminSubjects      map[string]bool // "iss|sub" or "role:<name>"
 	AllowedOrigins   []string        // CORS origins for direct browser OIDC search
 	AllowInsecureDev bool            // explicit opt-in for local dev/tests without live OIDC JWKS
 	WorkerEnabled    bool
@@ -46,9 +48,10 @@ type Config struct {
 
 func LoadFromEnv() Config {
 	cfg := Config{
-		ListenAddr:       envOr("DELPHI_LISTEN_ADDR", ":8080"),
-		DatabaseURL:      envOr("DELPHI_DATABASE_URL", "postgres://delphi:delphi@127.0.0.1:5432/delphi?sslmode=disable"),
-		DBMaxConns:       int32(envInt("DELPHI_DB_MAX_CONNS", 16)),
+		ListenAddr:          envOr("DELPHI_LISTEN_ADDR", ":8080"),
+		DatabaseURL:         envOr("DELPHI_DATABASE_URL", "postgres://delphi:delphi@127.0.0.1:5432/delphi?sslmode=disable"),
+		ReadOnlyDatabaseURL: strings.TrimSpace(os.Getenv("DELPHI_READONLY_DATABASE_URL")),
+		DBMaxConns:          int32(envInt("DELPHI_DB_MAX_CONNS", 16)),
 		LiteLLMBaseURL:   strings.TrimRight(envOr("DELPHI_LITELLM_BASE_URL", "http://localhost:4000"), "/"),
 		LiteLLMAPIKey:    os.Getenv("DELPHI_LITELLM_API_KEY"),
 		EmbedModel:       envOr("DELPHI_EMBED_MODEL", "qwen3-embedding:0.6b"),
@@ -71,19 +74,10 @@ func LoadFromEnv() Config {
 	}
 
 	// Parse comma-separated DELPHI_OIDC_ISSUERS="https://auth.example.com/realms/main|delphi,..."
-	if raw := strings.TrimSpace(os.Getenv("DELPHI_OIDC_ISSUERS")); raw != "" {
-		for _, part := range strings.Split(raw, ",") {
-			part = strings.TrimSpace(part)
-			if part == "" {
-				continue
-			}
-			iss, aud, _ := strings.Cut(part, "|")
-			cfg.OIDCIssuers = append(cfg.OIDCIssuers, OIDCProviderConfig{
-				Issuer:   strings.TrimSpace(iss),
-				Audience: strings.TrimSpace(aud),
-			})
-		}
-	}
+	cfg.OIDCIssuers = parseOIDCProviderList(os.Getenv("DELPHI_OIDC_ISSUERS"))
+
+	// Parse comma-separated DELPHI_OIDC_ISSUER_PATTERNS="https://daimyo.home.shdr.ch/orgs/{org}|delphi,..."
+	cfg.OIDCIssuerPatterns = parseOIDCProviderList(os.Getenv("DELPHI_OIDC_ISSUER_PATTERNS"))
 
 	if raw := strings.TrimSpace(os.Getenv("DELPHI_ADMIN_PRINCIPALS")); raw != "" {
 		for _, p := range strings.Split(raw, ",") {
@@ -104,6 +98,30 @@ func LoadFromEnv() Config {
 	}
 
 	return cfg
+}
+
+func parseOIDCProviderList(raw string) []OIDCProviderConfig {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out []OIDCProviderConfig
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		iss, aud, _ := strings.Cut(part, "|")
+		iss = strings.TrimSpace(iss)
+		if iss == "" {
+			continue
+		}
+		out = append(out, OIDCProviderConfig{
+			Issuer:   iss,
+			Audience: strings.TrimSpace(aud),
+		})
+	}
+	return out
 }
 
 func envOr(k, def string) string {

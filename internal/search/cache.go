@@ -2,9 +2,18 @@ package search
 
 import (
 	"container/list"
+	"strings"
 	"sync"
 	"time"
 )
+
+// ScopedCacheKey builds a null-delimited cache key that isolates entries per authz scopeHash.
+func ScopedCacheKey(scopeHash string, parts ...string) string {
+	all := make([]string, 0, len(parts)+1)
+	all = append(all, scopeHash)
+	all = append(all, parts...)
+	return strings.Join(all, "\x00")
+}
 
 type cacheEntry[K comparable, V any] struct {
 	key       K
