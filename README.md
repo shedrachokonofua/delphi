@@ -1,6 +1,6 @@
 # delphi
 
-**Self-hosted hybrid search, agent retrieval, associative graph, Decision-Model Judge, and recommendations — in one Go binary and PostgreSQL 18.**
+**Self-hosted hybrid search, agent retrieval, analytical SQL, associative graph, Decision-Model Judge, and recommendations — in one Go binary and PostgreSQL 18.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Go 1.26+](https://img.shields.io/badge/go-1.26%2B-00ADD8)](https://go.dev)
@@ -14,7 +14,7 @@
 
 **Self-hosted hybrid search and agent retrieval in one Go binary, backed by PostgreSQL 18. Search immediately with BM25 while embeddings build asynchronously.**
 
-Delphi combines `pg_textsearch` BM25, physically split binary-quantized `pgvector` retrieval, associative graph traversal, pluggable local reranking or Decision-Model judging, personalized recommendations, and Streamable HTTP MCP behind one typed HTTP API.
+Delphi combines `pg_textsearch` BM25, physically split binary-quantized `pgvector` retrieval, associative graph traversal, pluggable local reranking or Decision-Model judging, personalized recommendations, safe AST-compiled analytical SQL, multi-tenant delegated authz, and Streamable HTTP MCP behind one typed HTTP API.
 
 ---
 
@@ -98,7 +98,8 @@ Most teams end up gluing together a separate search cluster, a vector database, 
 - **Observable retrieval via `execution`.** Every search response reports which vector path ran, whether fallback/degradation occurred, freshness (`indexed_write_seq`), calibration state, router decisions, and judge counts. No silent degradation.
 - **Associative graph retrieval.** Records declare typed directed edges (`links: [{target_collection, target_external_id, relation}]`). Queries can opt into 2-hop Personalized PageRank (`graph: {hops: 2, ppr_alpha: 0.15}`) fused with BM25 and dense vectors.
 - **Decision-Model Pre-Retrieval Routing & Pluggable Judge.** Split collection profiles into zero-egress `fast` UI typeahead vs `rag` agent retrieval. Rerank locally (`local_rerank` with query-embedded `Instruct:` steering), or opt specific collections into single-pass Decision Models via LiteLLM's native `POST /v1/decisions` (`gemini/gemini-decision-1`, TypeSafe Jev, or any `/v1/decisions` model) for both **pre-retrieval query routing** (dynamically choosing lexical/hybrid/semantic, recency, 2-hop graph, and judge gating) and **calibrated passage judging**, strictly gated behind admin-only `egress_allowed = true`.
-- **Multi-issuer OIDC + Streamable HTTP MCP.** Verifies JWTs across multiple OIDC issuers with per-collection `read`/`write`/`admin` grants, CORS for direct browser instant-search without static API keys, and a read-only `/mcp` endpoint (`list_collections`, `search`, `get_record`, `get_context`) that accepts standard OIDC Bearer tokens (including externally exchanged RFC 8693 tokens).
+- **Multi-issuer OIDC, delegated namespaces, row-level `scope_filter`, & Streamable HTTP MCP.** Verifies JWTs across static issuers (`DELPHI_OIDC_ISSUERS`) and dynamic issuer templates (`DELPHI_OIDC_ISSUER_PATTERNS`, e.g. `https://app.example.com/orgs/{org}|delphi`), supports per-collection and prefix-delegated grants (`namespace_grants` with `max_egress_allowed` caps so multi-tenant services lazily provision/delete isolated collections without global admin), enforces fail-closed row-level `scope_filter` JSONB predicates bound to verified `${jwt.*}` / `${iss.*}` claims across every read/SQL/cache path, enables CORS for direct browser instant-search, and serves read-only `/mcp` (`list_collections`, `search`, `get_record`, `get_context`, `sql_schema`, `sql_query`).
+- **Safe analytical SQL + `delphi_score()` macros (zero CGO).** A pure-Go AST-allowlist PostgreSQL `SELECT`/`WITH` compiler exposes each collection's logical `field_schema` + `links` (never raw `records_cN` / `passage_bits_gN` partitions) on `POST /v1/collections/{col}/sql` and cross-collection `POST /v1/sql`, baking in `deleted = false` and mandatory `scope_filter` predicates, executing inside read-only transactions with `statement_timeout` + row/byte caps, and letting queries invoke `delphi_score(...)` backed by Delphi's own hybrid + Judge engine via `MATERIALIZED unnest()` CTEs.
 
 ---
 
@@ -231,17 +232,75 @@ Delphi integrates with any LiteLLM-hosted Decision Model (`gemini/gemini-decisio
 - **Declarative async `derived.*` auto-taggers:** `PUT /v1/collections/{col}/taggers` classifies newly indexed records in the background (`choice` or `predicate` questions), writing strictly into `records.derived` with rubric/model provenance without ever mutating source fields.
 - **Strict egress boundary:** collections default to `egress_allowed = false`. External routers or judges on non-egress collections — and federated searches requesting an external `global_judge` when any contributing collection has `egress_allowed = false` — are rejected with `422`.
 
+### Multi-Tenant Authz: Delegated Prefixes, Row-Level `scope_filter`, & Issuer Patterns
+
+Delphi supports three composable authorization layers beyond static collection grants:
+
+- **Delegated prefix grants (`PUT /v1/namespace-grants`):** Grant `read`, `write`, or `admin` (plus a `max_egress_allowed` cap) on a delimiter-terminated collection prefix (e.g. `daimyo.`). A delegated `admin` service can lazily provision (`PUT /v1/collections/daimyo.<org>.memory`) and tear down (`DELETE /v1/collections/daimyo.<org>.memory`) per-tenant collections with physical partition and BM25 IDF isolation — without global admin privileges or manual Terraform per tenant.
+- **Fail-closed row-level `scope_filter`:** Attach an optional `scope_filter` (`FilterNode` AST) to any collection or namespace grant using verified JWT claim placeholders (`${jwt.sub}`, `${jwt.iss}`, `${jwt.roles}`, `${jwt.<claim>}`, `${iss.<param>}`). Missing or mismatched claims fail closed (`403`). Delphi unconditionally intersects `AND(scope_filter, req.Where)` across `search`, `federated`, `get_record` (`404` out-of-scope), `context`, `recommend`, `sql`, and MCP, and hashes the resolved scope into search/routing caches.
+- **Dynamic OIDC issuer patterns (`DELPHI_OIDC_ISSUER_PATTERNS`):** Match per-tenant issuers such as `https://daimyo.home.shdr.ch/orgs/{org}|delphi` with single-segment path validation, lazy cached OIDC discovery, and `${iss.org}` claim binding.
+
+```bash
+# Delegate the `daimyo.` prefix (with per-org egress allowed) to a Kubernetes ServiceAccount:
+curl --fail-with-body -sS -X PUT "$DELPHI_URL/v1/namespace-grants" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prefix": "daimyo.",
+    "issuer": "https://oidc.k8s.home.shdr.ch",
+    "principal_type": "subject",
+    "principal_value": "system:serviceaccount:daimyo:daimyo",
+    "permission": "admin",
+    "max_egress_allowed": true
+  }'
+
+# Grant direct scoped reads where callers only see their own records:
+curl --fail-with-body -sS -X PUT "$DELPHI_URL/v1/collections/daimyo.personal.recall/grants" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "issuer": "https://auth.example.com/realms/main",
+    "principal_type": "role",
+    "principal_value": "member",
+    "permission": "read",
+    "scope_filter": {"field": "owner", "op": "eq", "string_value": "${jwt.sub}"}
+  }'
+```
+
+### Safe Analytical SQL + `delphi_score()`
+
+Run single-collection (`POST /v1/collections/{col}/sql`) or cross-collection (`POST /v1/sql`) read-only analytical SQL with `GROUP BY`, `DATE_TRUNC`, `JOIN`, CTEs, window functions, and hybrid search macros — compiled by a zero-CGO pure-Go AST allowlist over declared logical `field_schema` columns and `links` (never raw physical partitions):
+
+```bash
+# Inspect virtual tables, mapped field_schema columns, and example queries:
+curl -sS "$DELPHI_URL/v1/collections/notes/sql/schema" \
+  -H "Authorization: Bearer $OIDC_TOKEN"
+
+# Single-collection aggregation combined with Delphi's hybrid/Judge search engine:
+curl --fail-with-body -sS -X POST "$DELPHI_URL/v1/collections/notes/sql" \
+  -H "Authorization: Bearer $OIDC_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sql": "SELECT category, COUNT(*) AS hits, ROUND(AVG(delphi_score('\''binary vector selectivity'\''))::numeric, 3) AS avg_score FROM records WHERE delphi_score('\''binary vector selectivity'\'') > 0.4 GROUP BY category ORDER BY hits DESC LIMIT 10"
+  }'
+```
+
+Every SQL query runs inside a `READ ONLY` PostgreSQL transaction (optionally routed to `DELPHI_READONLY_DATABASE_URL`) with mandatory `collection_id` + `deleted = false` + resolved `scope_filter` CTEs, `SET LOCAL statement_timeout` (default `2000ms`, max `5000ms`), strict AST/join/CTE/macro caps (max 3 distinct `delphi_score(...)` calls per query), and `max_rows` (cap `2000`) / `240 KiB` truncation.
+
 ### Agent RAG, Recommendations, Evals, and Generations
 
 | Surface | Endpoint | What it does |
 |---|---|---|
+| **Namespace Grants** | `GET/PUT/DELETE /v1/namespace-grants` | Admin-managed prefix delegation (`daimyo.`) with `max_egress_allowed` caps and optional row-level `scope_filter`. |
+| **Collection Lifecycle** | `PUT/DELETE /v1/collections/{col}` | Provision or cleanly drop partitioned collections (global admin or delegated prefix/collection `admin`). |
+| **Analytical SQL** | `POST /v1/collections/{col}/sql`, `GET .../sql/schema`, `POST /v1/sql` | Zero-CGO AST-compiled read-only SQL over logical `field_schema` + `links` with `delphi_score(...)` macros and mandatory `scope_filter`. |
 | **Federated Search** | `POST /v1/search/federated` | Cross-collection weighted RRF with per-collection reserves, `max_per_collection` diversity, and `egress_allowed` intersection on external `global_judge`. |
 | **Tree-Aware Context** | `POST /v1/collections/{col}/context` | Expands hit chunks with neighboring chunks and parent records (`parent_external_id`, cycle-safe up to depth 4), fitted to `max_tokens`. |
 | **Recommendations** | `POST /v1/collections/{col}/recommend` | Stateless seeds (`positive_external_ids`/`negative_external_ids`) or durable `feedback_events` Rocchio profiles + MMR diversity + novelty + optional `taste_rubric` Judge. |
 | **Feedback & Evals** | `POST /v1/feedback`, `POST /v1/collections/{col}/eval` | Deduplicated interaction signals and server-side golden-set evaluation (`Recall@10`, `Recall@120`, `nDCG@10`, `MRR`, `zero_hit_rate`, `p50`/`p95`). |
 | **Blue/Green Generations** | `POST /v1/collections/{col}/generations` | Dual-writes new embedding models into separate partitions, backfills at `P2`, atomically flips `/promote` (retaining the prior generation for rollback until `DELETE`), and retires old partitions via `DETACH CONCURRENTLY`. |
 | **Sync Reconcile** | `POST /v1/collections/{col}/reconcile/sessions` | Write-sequence fenced, `COLLATE C` paged range-diff with `expected_count` and mass-delete guard. |
-| **Streamable HTTP MCP** | `POST /mcp` | Read-only `list_collections`, `search`, `get_record`, and `get_context` for MCP-compatible AI agents. |
+| **Streamable HTTP MCP** | `POST /mcp` | Read-only `list_collections`, `search`, `get_record`, `get_context`, `sql_schema`, and `sql_query` for MCP-compatible AI agents. |
 
 ---
 
@@ -274,8 +333,9 @@ flowchart LR
   subgraph Server["Delphi — Single Go Binary"]
     API["Huma HTTP/OpenAPI + Embedded UI (/)"]
     MCP["Streamable HTTP /mcp"]
-    Auth["Multi-Issuer OIDC + Collection Grants"]
+    Auth["Multi-Issuer OIDC + Namespace Grants + Row scope_filter"]
     Search["Hybrid BM25 + Split-Bits + 2-Hop PPR + Recommend"]
+    SQL["Pure-Go AST-Allowlist SQL + delphi_score() Macros"]
     Judge["Pre-Retrieval Router & Judge (local_rerank | LiteLLM /v1/decisions)"]
     Worker["CAS-Leased Worker (P0/P1/P2 Embed · Taggers · Eval)"]
   end
@@ -302,16 +362,18 @@ flowchart LR
 |---|---|---|
 | `DELPHI_LISTEN_ADDR` | `:8080` | HTTP listen address |
 | `DELPHI_DATABASE_URL` | `postgres://delphi:delphi@127.0.0.1:5432/delphi?sslmode=disable` | PostgreSQL 18 DSN |
+| `DELPHI_READONLY_DATABASE_URL` | *(empty — uses primary pool in `READ ONLY` tx)* | Optional dedicated read-only PostgreSQL pool for analytical SQL queries |
 | `DELPHI_LITELLM_BASE_URL` | `http://localhost:4000` | OpenAI/LiteLLM-compatible gateway URL (`docker-compose.yml` defaults to `http://host.docker.internal:4000`) |
 | `DELPHI_LITELLM_API_KEY` | *(empty)* | Scoped gateway key for embeddings, reranking, and `/v1/decisions` |
 | `DELPHI_EMBED_MODEL` | `qwen3-embedding:0.6b` | 1024-d embedding model name on gateway |
 | `DELPHI_RERANK_MODEL` | `qwen3-reranker-4b` | Local reranker model name on gateway |
 | `DELPHI_DECISION_MODEL` | `gemini/gemini-decision-1` | Default Decision Model name for `POST /v1/decisions` |
 | `DELPHI_OIDC_ISSUERS` | *(empty)* | Comma-separated `issuer\|audience` pairs for JWT verification |
+| `DELPHI_OIDC_ISSUER_PATTERNS` | *(empty)* | Comma-separated `<issuer-template>\|<audience>` patterns (e.g. `https://daimyo.home.shdr.ch/orgs/{org}\|delphi`) for dynamic OIDC discovery |
 | `DELPHI_ADMIN_PRINCIPALS` | *(empty)* | Comma-separated `issuer\|sub` or `role:<name>` admin principals |
 | `DELPHI_CORS_ORIGINS` | *(empty)* | Comma-separated browser origins allowed for direct OIDC search |
 | `DELPHI_NATS_URL` | *(empty)* | Optional NATS URL (`tls://...`) + `DELPHI_NATS_TLS_{CERT,KEY,CA}` |
-| `DELPHI_INSECURE_DEV_AUTH` | `false` | Local dev only (`true` in `docker-compose.yml`); accepts `dev:<iss>\|<sub>\|<roles>` tokens |
+| `DELPHI_INSECURE_DEV_AUTH` | `false` | Local dev only (`true` in `docker-compose.yml`); accepts `dev:<iss>\|<sub>\|<roles>[\|<json-claims>]` tokens |
 
 </details>
 
@@ -335,7 +397,7 @@ nix develop --command task m0:codegen
 nix develop --command task m0:bench
 ```
 
-The live PostgreSQL 18 integration suite ([`internal/e2e/delphi_test.go`](internal/e2e/delphi_test.go)) runs in CI (GitHub Actions + GitLab CI) and verifies OIDC authz (`401`/`403`), collection grants, partitions, slash-path IDs, version fencing, metadata-only zero-embed reuse, hybrid + 2-hop PPR graph + facets + Judge, keyset pagination, concurrent-write-safe reconcile, embedded UI, `/context`, `/feedback` + `/eval`, blue/green `/generations`, LiteLLM `/v1/decisions` + `derived.*` taggers, `/search/federated` + `egress_allowed` intersection (`422`), `/recommend`, `/docs` + OpenAPI endpoints, and Streamable HTTP `/mcp`.
+The live PostgreSQL 18 integration suite ([`internal/e2e/delphi_test.go`](internal/e2e/delphi_test.go)) runs in CI (GitHub Actions + GitLab CI) and verifies OIDC authz (`401`/`403`), collection & delegated `namespace_grants`, fail-closed row-level `scope_filter` + `${jwt.*}` / `${iss.*}` claim binding, dynamic issuer patterns, partitions & `DELETE /v1/collections/{col}`, slash-path IDs, version fencing, metadata-only zero-embed reuse, hybrid + 2-hop PPR graph + facets + Judge, keyset pagination, concurrent-write-safe reconcile, embedded UI, `/context`, `/feedback` + `/eval`, blue/green `/generations`, LiteLLM `/v1/decisions` + `derived.*` taggers, `/search/federated` + `egress_allowed` intersection (`422`), `/recommend`, single-collection and cross-collection analytical `/sql` + `delphi_score(...)` + security rejections, `/docs` + OpenAPI endpoints, and Streamable HTTP `/mcp` (including `sql_schema` and `sql_query`).
 
 ---
 
