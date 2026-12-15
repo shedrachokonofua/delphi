@@ -1,6 +1,6 @@
 # Local M0 / CI test Postgres 18 matching production extensions:
 # pgvector + pg_textsearch 1.6.1 on Debian Trixie.
-FROM docker.io/library/postgres:18-trixie
+FROM docker.io/library/postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
 
 ARG TARGETARCH
 ARG PG_TEXTSEARCH_VERSION=1.6.1
