@@ -1,6 +1,6 @@
 image:
   repository: registry.gitlab.home.shdr.ch/so/delphi/delphi
-  tag: latest
+  tag: latest@sha256:0dc2b85d2a2578cc72f6d4a9ebe5724e854bf1290f110b917653bd3237a16a88
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
