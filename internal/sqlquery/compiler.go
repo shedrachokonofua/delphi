@@ -117,7 +117,9 @@ func (p *Plan) Finalize(macroScores [][]ScoredRecord, maxRows int) (*CompiledQue
 		ctes = append(ctes, cteSQL)
 	}
 
-	// 2. Emit MATERIALIZED search macro CTEs bound via unnest($N::text[], $M::double precision[]).
+	// 2. Emit MATERIALIZED search macro CTEs bound via unnest($N::text[], $M::double precision[])
+	// plus a single-row JSONB map CTE so score lookups evaluate as a single InitPlan (O(log K), parallel-safe)
+	// instead of an O(N*K) correlated nested-loop SubPlan across large collections.
 	for idx, recs := range macroScores {
 		extIDs := make([]string, len(recs))
 		scores := make([]float64, len(recs))
@@ -127,9 +129,15 @@ func (p *Plan) Finalize(macroScores [][]ScoredRecord, maxRows int) (*CompiledQue
 		}
 		pIDs := addArg(extIDs)
 		pScores := addArg(scores)
+		semName := quoteIdent(fmt.Sprintf("%ssem_%d", internalPrefix, idx))
+		semMapName := quoteIdent(fmt.Sprintf("%ssem_%d_map", internalPrefix, idx))
 		ctes = append(ctes, fmt.Sprintf(
 			`%s AS MATERIALIZED (SELECT external_id, score FROM unnest(%s::text[], %s::double precision[]) AS t(external_id, score))`,
-			quoteIdent(fmt.Sprintf("%ssem_%d", internalPrefix, idx)), pIDs, pScores,
+			semName, pIDs, pScores,
+		))
+		ctes = append(ctes, fmt.Sprintf(
+			`%s AS MATERIALIZED (SELECT COALESCE(jsonb_object_agg(external_id, score), '{}'::jsonb) AS scores FROM %s)`,
+			semMapName, semName,
 		))
 	}
 
@@ -203,7 +211,7 @@ func buildRecordsCTESQL(vt *VirtualTable, args *[]any) (string, error) {
 		where += " AND " + compiled.SQL
 	}
 
-	return fmt.Sprintf(`%s AS (SELECT %s FROM records r WHERE %s)`,
+	return fmt.Sprintf(`%s AS NOT MATERIALIZED (SELECT %s FROM records r WHERE %s)`,
 		quoteIdent(vt.CTEName), strings.Join(proj, ", "), where), nil
 }
 
@@ -252,7 +260,7 @@ func buildLinksCTESQL(cat *Catalog, vt *VirtualTable, args *[]any) (string, erro
 			return "", err
 		}
 		return fmt.Sprintf(
-			`%s AS (SELECT rl.src_external_id AS "source_external_id", tc.name AS "target_collection", rl.dst_external_id AS "target_external_id", rl.relation AS "relation", rl.weight::double precision AS "weight" FROM record_links rl JOIN collections tc ON tc.id = rl.dst_collection_id WHERE %s AND %s)`,
+			`%s AS NOT MATERIALIZED (SELECT rl.src_external_id AS "source_external_id", tc.name AS "target_collection", rl.dst_external_id AS "target_external_id", rl.relation AS "relation", rl.weight::double precision AS "weight" FROM record_links rl JOIN collections tc ON tc.id = rl.dst_collection_id WHERE %s AND %s)`,
 			quoteIdent(vt.CTEName), srcGuard, dstGuard,
 		), nil
 	}
@@ -266,7 +274,7 @@ func buildLinksCTESQL(cat *Catalog, vt *VirtualTable, args *[]any) (string, erro
 		return "", err
 	}
 	return fmt.Sprintf(
-		`%s AS (SELECT sc.name AS "source_collection", rl.src_external_id AS "source_external_id", tc.name AS "target_collection", rl.dst_external_id AS "target_external_id", rl.relation AS "relation", rl.weight::double precision AS "weight" FROM record_links rl JOIN collections sc ON sc.id = rl.src_collection_id JOIN collections tc ON tc.id = rl.dst_collection_id WHERE %s AND %s)`,
+		`%s AS NOT MATERIALIZED (SELECT sc.name AS "source_collection", rl.src_external_id AS "source_external_id", tc.name AS "target_collection", rl.dst_external_id AS "target_external_id", rl.relation AS "relation", rl.weight::double precision AS "weight" FROM record_links rl JOIN collections sc ON sc.id = rl.src_collection_id JOIN collections tc ON tc.id = rl.dst_collection_id WHERE %s AND %s)`,
 		quoteIdent(vt.CTEName), srcGuard, dstGuard,
 	), nil
 }
@@ -1253,6 +1261,19 @@ func (c *compiler) compileBinary(e *BinaryExpr, scope *selectScope) (string, err
 	}
 
 	isCmp := e.Op == "=" || e.Op == "!=" || e.Op == "<>" || e.Op == "<" || e.Op == "<=" || e.Op == ">" || e.Op == ">="
+	// Index-scan pushdown for positive delphi_score() threshold comparisons:
+	// Because records outside __delphi_sem_N always score 0.0, (delphi_score(...) > t) for t >= 0
+	// and (delphi_score(...) >= t) for t > 0 are 100% logically equivalent to
+	// (external_id = ANY(SELECT external_id FROM __delphi_sem_N) AND score_expr op t),
+	// enabling PostgreSQL to use the unique (collection_id, external_id) index instead of a full seq scan!
+	if isCmp {
+		if pushed, ok, err := c.tryCompileDelphiScorePushdown(e, scope); err != nil {
+			return "", err
+		} else if ok {
+			return pushed, nil
+		}
+	}
+
 	lhsTS := isCmp && scope.isTimestampColumn(e.Left)
 	rhsTS := isCmp && scope.isTimestampColumn(e.Right)
 
@@ -1396,9 +1417,79 @@ func (c *compiler) compileFuncCall(fc *FuncCallExpr, scope *selectScope) (string
 	return out, nil
 }
 
+func isDelphiScoreCall(e Expr) (*FuncCallExpr, bool) {
+	fc, ok := e.(*FuncCallExpr)
+	if !ok {
+		return nil, false
+	}
+	return fc, strings.ToLower(fc.Name) == "delphi_score"
+}
+
+func extractNumericLiteral(e Expr) (float64, bool) {
+	switch v := e.(type) {
+	case *IntLit:
+		return float64(v.Val), true
+	case *FloatLit:
+		return v.Val, true
+	case *UnaryExpr:
+		if v.Op == "+" {
+			return extractNumericLiteral(v.Expr)
+		}
+		if v.Op == "-" {
+			if n, ok := extractNumericLiteral(v.Expr); ok {
+				return -n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func (c *compiler) tryCompileDelphiScorePushdown(e *BinaryExpr, scope *selectScope) (string, bool, error) {
+	// Case 1: delphi_score(...) > t (t >= 0) OR delphi_score(...) >= t (t > 0)
+	if fc, ok := isDelphiScoreCall(e.Left); ok {
+		if num, okNum := extractNumericLiteral(e.Right); okNum {
+			if (e.Op == ">" && num >= 0) || (e.Op == ">=" && num > 0) {
+				slot, idSQL, scoreSQL, err := c.compileDelphiScoreMacroParts(fc, scope)
+				if err != nil {
+					return "", false, err
+				}
+				rhs, err := c.compileExpr(e.Right, scope)
+				if err != nil {
+					return "", false, err
+				}
+				semCTE := quoteIdent(fmt.Sprintf("%ssem_%d", internalPrefix, slot))
+				return fmt.Sprintf("(%s = ANY(SELECT external_id FROM %s) AND (%s %s %s))", idSQL, semCTE, scoreSQL, e.Op, rhs), true, nil
+			}
+		}
+	}
+	// Case 2: t < delphi_score(...) (t >= 0) OR t <= delphi_score(...) (t > 0)
+	if fc, ok := isDelphiScoreCall(e.Right); ok {
+		if num, okNum := extractNumericLiteral(e.Left); okNum {
+			if (e.Op == "<" && num >= 0) || (e.Op == "<=" && num > 0) {
+				lhs, err := c.compileExpr(e.Left, scope)
+				if err != nil {
+					return "", false, err
+				}
+				slot, idSQL, scoreSQL, err := c.compileDelphiScoreMacroParts(fc, scope)
+				if err != nil {
+					return "", false, err
+				}
+				semCTE := quoteIdent(fmt.Sprintf("%ssem_%d", internalPrefix, slot))
+				return fmt.Sprintf("(%s = ANY(SELECT external_id FROM %s) AND (%s %s %s))", idSQL, semCTE, lhs, e.Op, scoreSQL), true, nil
+			}
+		}
+	}
+	return "", false, nil
+}
+
 func (c *compiler) compileDelphiScoreMacro(fc *FuncCallExpr, scope *selectScope) (string, error) {
+	_, _, scoreSQL, err := c.compileDelphiScoreMacroParts(fc, scope)
+	return scoreSQL, err
+}
+
+func (c *compiler) compileDelphiScoreMacroParts(fc *FuncCallExpr, scope *selectScope) (int, string, string, error) {
 	if fc.Filter != nil || fc.Over != nil || fc.Distinct || fc.Star || len(fc.OrderBy) > 0 {
-		return "", fmt.Errorf("%w: delphi_score() does not accept DISTINCT, *, ORDER BY, FILTER, or OVER", ErrInvalid)
+		return 0, "", "", fmt.Errorf("%w: delphi_score() does not accept DISTINCT, *, ORDER BY, FILTER, or OVER", ErrInvalid)
 	}
 
 	var (
@@ -1416,34 +1507,34 @@ func (c *compiler) compileDelphiScoreMacro(fc *FuncCallExpr, scope *selectScope)
 			// delphi_score('query')
 			ql, ok := fc.Args[0].(*StringLit)
 			if !ok {
-				return "", fmt.Errorf("%w: delphi_score('query') requires a string literal query", ErrInvalid)
+				return 0, "", "", fmt.Errorf("%w: delphi_score('query') requires a string literal query", ErrInvalid)
 			}
 			queryStr = ql.Val
 			idSQL, err = inferExternalIDExpr(scope, targetCol.Collection.ID)
 			if err != nil {
-				return "", err
+				return 0, "", "", err
 			}
 		case 2:
 			// delphi_score('query', 'profile') OR delphi_score(external_id_expr, 'query')
 			if ql, ok0 := fc.Args[0].(*StringLit); ok0 {
 				pl, ok1 := fc.Args[1].(*StringLit)
 				if !ok1 {
-					return "", fmt.Errorf("%w: delphi_score('query', 'profile') requires a string literal profile", ErrInvalid)
+					return 0, "", "", fmt.Errorf("%w: delphi_score('query', 'profile') requires a string literal profile", ErrInvalid)
 				}
 				queryStr = ql.Val
 				profStr = pl.Val
 				idSQL, err = inferExternalIDExpr(scope, targetCol.Collection.ID)
 				if err != nil {
-					return "", err
+					return 0, "", "", err
 				}
 			} else {
 				ql, ok1 := fc.Args[1].(*StringLit)
 				if !ok1 {
-					return "", fmt.Errorf("%w: delphi_score(external_id, 'query') requires a string literal query", ErrInvalid)
+					return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'query') requires a string literal query", ErrInvalid)
 				}
 				idSQL, err = c.compileExpr(fc.Args[0], scope)
 				if err != nil {
-					return "", err
+					return 0, "", "", err
 				}
 				queryStr = ql.Val
 			}
@@ -1452,16 +1543,16 @@ func (c *compiler) compileDelphiScoreMacro(fc *FuncCallExpr, scope *selectScope)
 			ql, ok1 := fc.Args[1].(*StringLit)
 			pl, ok2 := fc.Args[2].(*StringLit)
 			if !ok1 || !ok2 {
-				return "", fmt.Errorf("%w: delphi_score(external_id, 'query', 'profile') requires string literal query and profile", ErrInvalid)
+				return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'query', 'profile') requires string literal query and profile", ErrInvalid)
 			}
 			idSQL, err = c.compileExpr(fc.Args[0], scope)
 			if err != nil {
-				return "", err
+				return 0, "", "", err
 			}
 			queryStr = ql.Val
 			profStr = pl.Val
 		default:
-			return "", fmt.Errorf("%w: delphi_score() takes 1 to 3 arguments in single-collection SQL: delphi_score([external_id,] 'query' [, 'profile'])", ErrInvalid)
+			return 0, "", "", fmt.Errorf("%w: delphi_score() takes 1 to 3 arguments in single-collection SQL: delphi_score([external_id,] 'query' [, 'profile'])", ErrInvalid)
 		}
 	} else {
 		// Cross-collection mode:
@@ -1479,16 +1570,16 @@ func (c *compiler) compileDelphiScoreMacro(fc *FuncCallExpr, scope *selectScope)
 			cl, ok0 := fc.Args[0].(*StringLit)
 			ql, ok1 := fc.Args[1].(*StringLit)
 			if !ok0 || !ok1 {
-				return "", fmt.Errorf("%w: 2-arg delphi_score('collection', 'query') requires string literals", ErrInvalid)
+				return 0, "", "", fmt.Errorf("%w: 2-arg delphi_score('collection', 'query') requires string literals", ErrInvalid)
 			}
 			targetCol, err = resolveCrossCol(cl.Val)
 			if err != nil {
-				return "", err
+				return 0, "", "", err
 			}
 			queryStr = ql.Val
 			idSQL, err = inferExternalIDExpr(scope, targetCol.Collection.ID)
 			if err != nil {
-				return "", err
+				return 0, "", "", err
 			}
 		case 3:
 			if cl, ok0 := fc.Args[0].(*StringLit); ok0 {
@@ -1496,32 +1587,32 @@ func (c *compiler) compileDelphiScoreMacro(fc *FuncCallExpr, scope *selectScope)
 				ql, ok1 := fc.Args[1].(*StringLit)
 				pl, ok2 := fc.Args[2].(*StringLit)
 				if !ok1 || !ok2 {
-					return "", fmt.Errorf("%w: delphi_score('collection', 'query', 'profile') requires string literals", ErrInvalid)
+					return 0, "", "", fmt.Errorf("%w: delphi_score('collection', 'query', 'profile') requires string literals", ErrInvalid)
 				}
 				targetCol, err = resolveCrossCol(cl.Val)
 				if err != nil {
-					return "", err
+					return 0, "", "", err
 				}
 				queryStr = ql.Val
 				profStr = pl.Val
 				idSQL, err = inferExternalIDExpr(scope, targetCol.Collection.ID)
 				if err != nil {
-					return "", err
+					return 0, "", "", err
 				}
 			} else {
 				// delphi_score(alias.external_id, 'collection', 'query')
 				cl, ok1 := fc.Args[1].(*StringLit)
 				ql, ok2 := fc.Args[2].(*StringLit)
 				if !ok1 || !ok2 {
-					return "", fmt.Errorf("%w: delphi_score(external_id, 'collection', 'query') requires string literal collection and query", ErrInvalid)
+					return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'collection', 'query') requires string literal collection and query", ErrInvalid)
 				}
 				targetCol, err = resolveCrossCol(cl.Val)
 				if err != nil {
-					return "", err
+					return 0, "", "", err
 				}
 				idSQL, err = c.compileExpr(fc.Args[0], scope)
 				if err != nil {
-					return "", err
+					return 0, "", "", err
 				}
 				queryStr = ql.Val
 			}
@@ -1531,29 +1622,30 @@ func (c *compiler) compileDelphiScoreMacro(fc *FuncCallExpr, scope *selectScope)
 			ql, ok2 := fc.Args[2].(*StringLit)
 			pl, ok3 := fc.Args[3].(*StringLit)
 			if !ok1 || !ok2 || !ok3 {
-				return "", fmt.Errorf("%w: delphi_score(external_id, 'collection', 'query', 'profile') requires string literal collection, query, and profile", ErrInvalid)
+				return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'collection', 'query', 'profile') requires string literal collection, query, and profile", ErrInvalid)
 			}
 			targetCol, err = resolveCrossCol(cl.Val)
 			if err != nil {
-				return "", err
+				return 0, "", "", err
 			}
 			idSQL, err = c.compileExpr(fc.Args[0], scope)
 			if err != nil {
-				return "", err
+				return 0, "", "", err
 			}
 			queryStr = ql.Val
 			profStr = pl.Val
 		default:
-			return "", fmt.Errorf("%w: delphi_score() takes 2 to 4 arguments in cross-collection SQL: delphi_score([alias.external_id,] 'collection', 'query' [, 'profile'])", ErrInvalid)
+			return 0, "", "", fmt.Errorf("%w: delphi_score() takes 2 to 4 arguments in cross-collection SQL: delphi_score([alias.external_id,] 'collection', 'query' [, 'profile'])", ErrInvalid)
 		}
 	}
 
 	slot, err := c.registerMacro(targetCol, queryStr, profStr)
 	if err != nil {
-		return "", err
+		return 0, "", "", err
 	}
-	semCTE := quoteIdent(fmt.Sprintf("%ssem_%d", internalPrefix, slot))
-	return fmt.Sprintf(`COALESCE((SELECT score FROM %s WHERE external_id = %s), 0.0)::double precision`, semCTE, idSQL), nil
+	semMapCTE := quoteIdent(fmt.Sprintf("%ssem_%d_map", internalPrefix, slot))
+	scoreSQL := fmt.Sprintf(`COALESCE(((SELECT scores FROM %s) ->> %s)::double precision, 0.0)`, semMapCTE, idSQL)
+	return slot, idSQL, scoreSQL, nil
 }
 
 func inferExternalIDExpr(scope *selectScope, colID int) (string, error) {

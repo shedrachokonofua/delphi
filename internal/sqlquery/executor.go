@@ -33,8 +33,8 @@ type QueryRequest struct {
 
 // Column describes one result column returned by Postgres.
 type Column struct {
-	Name string
-	Type string
+	Name string `json:"name"`
+	Type string `json:"type"`
 }
 
 // Cell is a strongly-typed, OpenAPI 3.0.3-safe value cell (zero oneOf / untyped any).

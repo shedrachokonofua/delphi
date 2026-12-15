@@ -238,3 +238,52 @@ func TestSecurityAllowlistRejections(t *testing.T) {
 		t.Fatalf("expected unauthorized delphi_score collection rejected, got %v", err)
 	}
 }
+
+func TestDelphiScoreIndexPushdownAndInitPlan(t *testing.T) {
+	cat := testSingleCatalog(nil)
+
+	// 1. Positive threshold pushes down `= ANY(SELECT external_id FROM "__delphi_sem_0")` AND uses NOT MATERIALIZED + _map InitPlan.
+	plan, err := Compile(cat, `SELECT source_kind, COUNT(*) AS hits, ROUND(AVG(delphi_score('k8s sandbox'))::numeric, 3) AS avg_sc FROM records WHERE delphi_score('k8s sandbox') > 0.5 GROUP BY source_kind ORDER BY avg_sc DESC LIMIT 8`)
+	if err != nil {
+		t.Fatalf("compile failed: %v", err)
+	}
+	compiled, err := plan.Finalize([][]ScoredRecord{{{ExternalID: "r1", Score: 0.9}}}, 500)
+	if err != nil {
+		t.Fatalf("finalize failed: %v", err)
+	}
+	if !strings.Contains(compiled.SQL, `AS NOT MATERIALIZED`) {
+		t.Fatalf("expected NOT MATERIALIZED base CTE, got:\n%s", compiled.SQL)
+	}
+	if !strings.Contains(compiled.SQL, `"__delphi_sem_0_map" AS MATERIALIZED`) {
+		t.Fatalf("expected JSONB map InitPlan CTE, got:\n%s", compiled.SQL)
+	}
+	if !strings.Contains(compiled.SQL, `= ANY(SELECT external_id FROM "__delphi_sem_0")`) {
+		t.Fatalf("expected index-scan ANY pushdown for delphi_score() > 0.5, got:\n%s", compiled.SQL)
+	}
+
+	// 2. Non-positive threshold (`>= 0`) must NOT push down ANY filter (0.0 >= 0 is TRUE for unmatched rows!).
+	planZero, err := Compile(cat, `SELECT external_id FROM records WHERE delphi_score('k8s sandbox') >= 0`)
+	if err != nil {
+		t.Fatalf("compile >= 0 failed: %v", err)
+	}
+	compiledZero, err := planZero.Finalize([][]ScoredRecord{{{ExternalID: "r1", Score: 0.9}}}, 500)
+	if err != nil {
+		t.Fatalf("finalize >= 0 failed: %v", err)
+	}
+	if strings.Contains(compiledZero.SQL, `= ANY(SELECT external_id FROM "__delphi_sem_0")`) {
+		t.Fatalf("must NOT push down ANY filter for delphi_score() >= 0, got:\n%s", compiledZero.SQL)
+	}
+
+	// 3. Symmetric comparison `0.4 < delphi_score(...)` pushes down cleanly too.
+	planSym, err := Compile(cat, `SELECT external_id FROM records WHERE 0.4 < delphi_score('k8s sandbox')`)
+	if err != nil {
+		t.Fatalf("compile symmetric failed: %v", err)
+	}
+	compiledSym, err := planSym.Finalize([][]ScoredRecord{{{ExternalID: "r1", Score: 0.9}}}, 500)
+	if err != nil {
+		t.Fatalf("finalize symmetric failed: %v", err)
+	}
+	if !strings.Contains(compiledSym.SQL, `= ANY(SELECT external_id FROM "__delphi_sem_0")`) {
+		t.Fatalf("expected index-scan ANY pushdown for 0.4 < delphi_score(), got:\n%s", compiledSym.SQL)
+	}
+}

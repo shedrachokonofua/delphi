@@ -440,6 +440,20 @@ func TestLivePG18AuthzAndAnalyticalSQL(t *testing.T) {
 		t.Fatalf("expected judged profile macro to use View='compact', got %+v", stub.calls)
 	}
 
+	// 2b. README-shape GROUP BY + AVG(delphi_score()) with positive WHERE threshold (index-scan pushdown + JSONB InitPlan!)
+	aggRes, err := execSvc.QueryCollection(ctx, ac1, readable, sqlquery.QueryRequest{
+		SQL: `SELECT org, COUNT(*) AS hits, ROUND(AVG(delphi_score('partitioning'))::numeric, 3) AS avg_score
+		      FROM records
+		      WHERE delphi_score('partitioning') > 0.5
+		      GROUP BY org`,
+	})
+	if err != nil {
+		t.Fatalf("grouped delphi_score pushdown query failed: %v", err)
+	}
+	if aggRes.RowCount != 1 || aggRes.ToMapRows()[0]["org"] != "acme" || aggRes.ToMapRows()[0]["hits"].(int64) != 1 {
+		t.Fatalf("expected exactly 1 acme hit > 0.5 (m1=0.95, excluding m2=0.25), got %+v", aggRes.ToMapRows())
+	}
+
 	// 3. Single-collection `links` MUST exclude edges to out-of-scope records (m3) AND unauthorized collections (secret.vault)!
 	linkRes, err := execSvc.QueryCollection(ctx, ac1, readable, sqlquery.QueryRequest{
 		SQL: `SELECT source_external_id, target_collection, target_external_id, relation FROM links ORDER BY target_collection, target_external_id`,
