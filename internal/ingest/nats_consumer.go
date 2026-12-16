@@ -20,7 +20,7 @@ const (
 	NATSIngestStream        = "DELPHI_INGEST"
 	NATSIngestDLQStream     = "DELPHI_INGEST_DLQ"
 	NATSIngestSubjectPrefix = "delphi.ingest."
-	NATSIngestDLQPrefix     = "delphi.ingest.dlq."
+	NATSIngestDLQPrefix     = "delphi.dlq.ingest."
 	NATSIngestDurable       = "delphi-ingest-worker"
 	NATSIngestMaxDeliver    = 5
 	NATSIngestAckWait       = 30 * time.Second
@@ -52,7 +52,7 @@ type NATSIngestMessage struct {
 }
 
 // DLQEnvelope wraps an unprocessable or retry-exhausted ingest message on
-// `delphi.ingest.dlq.<collection>` so operators can inspect and redrive it.
+// `delphi.dlq.ingest.<collection>` so operators can inspect and redrive it.
 type DLQEnvelope struct {
 	OriginalSubject string          `json:"original_subject"`
 	Collection      string          `json:"collection"`
