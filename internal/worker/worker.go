@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -50,8 +51,9 @@ func NewLiteLLMEmbedder(baseURL, apiKey string) *LiteLLMEmbedder {
 
 const (
 	embedSubBatchMaxItems = 16
-	embedSubBatchMaxChars = 32000
+	embedSubBatchMaxChars = 16000
 	embedSingleMaxChars   = 24000
+	embedMinTruncateChars = 512
 )
 
 func (e *LiteLLMEmbedder) Embed(ctx context.Context, model string, inputs []string) ([][]float32, error) {
@@ -64,10 +66,7 @@ func (e *LiteLLMEmbedder) Embed(ctx context.Context, model string, inputs []stri
 		chars := 0
 		sub := make([]string, 0, embedSubBatchMaxItems)
 		for end < len(inputs) && len(sub) < embedSubBatchMaxItems {
-			txt := inputs[end]
-			if len(txt) > embedSingleMaxChars {
-				txt = txt[:embedSingleMaxChars]
-			}
+			txt := truncateUTF8(inputs[end], embedSingleMaxChars)
 			if len(sub) > 0 && chars+len(txt) > embedSubBatchMaxChars {
 				break
 			}
@@ -75,7 +74,7 @@ func (e *LiteLLMEmbedder) Embed(ctx context.Context, model string, inputs []stri
 			chars += len(txt)
 			end++
 		}
-		vecs, err := e.embedBatch(ctx, model, sub)
+		vecs, err := e.embedBatchWithContextFallback(ctx, model, sub)
 		if err != nil {
 			return nil, err
 		}
@@ -85,6 +84,58 @@ func (e *LiteLLMEmbedder) Embed(ctx context.Context, model string, inputs []stri
 		start = end
 	}
 	return out, nil
+}
+
+func (e *LiteLLMEmbedder) embedBatchWithContextFallback(ctx context.Context, model string, sub []string) ([][]float32, error) {
+	vecs, err := e.embedBatch(ctx, model, sub)
+	if err == nil || !isContextWindowError(err) {
+		return vecs, err
+	}
+	if len(sub) > 1 {
+		mid := len(sub) / 2
+		left, err := e.embedBatchWithContextFallback(ctx, model, sub[:mid])
+		if err != nil {
+			return nil, err
+		}
+		right, err := e.embedBatchWithContextFallback(ctx, model, sub[mid:])
+		if err != nil {
+			return nil, err
+		}
+		return append(left, right...), nil
+	}
+	// Single input exceeded context window (e.g. dense code/JSON/URLs): halve safely until it fits.
+	if len(sub) == 1 && len(sub[0]) > embedMinTruncateChars {
+		nextLen := len(sub[0]) / 2
+		if nextLen < embedMinTruncateChars {
+			nextLen = embedMinTruncateChars
+		}
+		trimmed := truncateUTF8(sub[0], nextLen)
+		if len(trimmed) < len(sub[0]) {
+			return e.embedBatchWithContextFallback(ctx, model, []string{trimmed})
+		}
+	}
+	return nil, err
+}
+
+func isContextWindowError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "exceed_context_size_error") ||
+		strings.Contains(msg, "ContextWindowExceededError") ||
+		strings.Contains(msg, "exceeds the available context size")
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func (e *LiteLLMEmbedder) embedBatch(ctx context.Context, model string, inputs []string) ([][]float32, error) {
