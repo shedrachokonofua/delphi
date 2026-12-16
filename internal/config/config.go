@@ -32,10 +32,12 @@ type Config struct {
 	// and are gated behind admin egress_allowed = true.
 	DecisionModel    string // default "gemini/gemini-decision-1"
 	TypeSafeJevModel string // optional alias, e.g. "typesafe/jev-latest"
-	NATSURL          string
-	NATSTLSCert      string
-	NATSTLSKey       string
-	NATSTLSCACert    string
+	NATSURL               string
+	NATSTLSCert           string
+	NATSTLSKey            string
+	NATSTLSCACert         string
+	NATSIngestEnabled     bool
+	NATSIngestConcurrency int
 	OIDCIssuers        []OIDCProviderConfig
 	OIDCIssuerPatterns []OIDCProviderConfig
 	AdminSubjects      map[string]bool // "iss|sub" or "role:<name>"
@@ -65,10 +67,12 @@ func LoadFromEnv() Config {
 		ASRModel:         envOr("DELPHI_ASR_MODEL", "qwen3-asr-0.6b"),
 		DecisionModel:    envOr("DELPHI_DECISION_MODEL", "gemini/gemini-decision-1"),
 		TypeSafeJevModel: envOr("DELPHI_TYPESAFE_JEV_MODEL", "typesafe/jev-latest"),
-		NATSURL:             strings.TrimSpace(os.Getenv("DELPHI_NATS_URL")),
-		NATSTLSCert:         strings.TrimSpace(os.Getenv("DELPHI_NATS_TLS_CERT")),
-		NATSTLSKey:          strings.TrimSpace(os.Getenv("DELPHI_NATS_TLS_KEY")),
-		NATSTLSCACert:       strings.TrimSpace(os.Getenv("DELPHI_NATS_TLS_CA")),
+		NATSURL:               strings.TrimSpace(os.Getenv("DELPHI_NATS_URL")),
+		NATSTLSCert:           strings.TrimSpace(os.Getenv("DELPHI_NATS_TLS_CERT")),
+		NATSTLSKey:            strings.TrimSpace(os.Getenv("DELPHI_NATS_TLS_KEY")),
+		NATSTLSCACert:         strings.TrimSpace(os.Getenv("DELPHI_NATS_TLS_CA")),
+		NATSIngestEnabled:     envBool("DELPHI_NATS_INGEST_ENABLED", true),
+		NATSIngestConcurrency: clampInt(envInt("DELPHI_NATS_INGEST_CONCURRENCY", 8), 1, 64),
 		AdminSubjects:    map[string]bool{},
 		AllowInsecureDev: envBool("DELPHI_INSECURE_DEV_AUTH", false),
 		WorkerEnabled:        envBool("DELPHI_WORKER_ENABLED", true),

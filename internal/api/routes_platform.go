@@ -779,6 +779,48 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 	})
 
 	huma.Register(humaAPI, huma.Operation{
+		OperationID: "redriveIngestDLQ",
+		Method:      http.MethodPost,
+		Path:        "/v1/admin/ingest/dlq/redrive",
+		Summary:     "Redrive JetStream ingest DLQ",
+		Description: "Republish dead-lettered NATS JetStream ingest messages from DELPHI_INGEST_DLQ back to DELPHI_INGEST (global admin only).",
+		Tags:        []string{"Admin"},
+	}, func(ctx context.Context, in *struct {
+		Body struct {
+			Collection string `json:"collection,omitempty" required:"false"`
+			Limit      int    `json:"limit,omitempty" minimum:"1" maximum:"1000" required:"false"`
+		} `json:"body"`
+	}) (*struct {
+		Body struct {
+			Redriven  int `json:"redriven"`
+			Skipped   int `json:"skipped"`
+			Remaining int `json:"remaining"`
+		}
+	}, error) {
+		if err := s.requireGlobalAdmin(ctx); err != nil {
+			return nil, err
+		}
+		if s.DLQRedriver == nil {
+			return nil, huma.Error503ServiceUnavailable("NATS JetStream ingest consumer is not enabled")
+		}
+		res, err := s.DLQRedriver.RedriveDLQ(ctx, in.Body.Collection, in.Body.Limit)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		out := &struct {
+			Body struct {
+				Redriven  int `json:"redriven"`
+				Skipped   int `json:"skipped"`
+				Remaining int `json:"remaining"`
+			}
+		}{}
+		out.Body.Redriven = res.Redriven
+		out.Body.Skipped = res.Skipped
+		out.Body.Remaining = res.Remaining
+		return out, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
 		OperationID: "upsertNamespaceGrant",
 		Method:      http.MethodPut,
 		Path:        "/v1/namespace-grants",

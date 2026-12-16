@@ -116,6 +116,13 @@ func main() {
 	reg := metrics.NewRegistry(metrics.NewStoreStatsSource(store))
 
 	ing := ingest.NewService(store, pub)
+	var natsConsumer *ingest.NATSConsumer
+	if cfg.NATSIngestEnabled {
+		if np, ok := pub.(*events.NATSPublisher); ok && np.Conn() != nil {
+			natsConsumer = ingest.NewNATSConsumer(np.Conn(), store, ing, cfg.NATSIngestConcurrency, logger)
+			go natsConsumer.Run(ctx)
+		}
+	}
 	eng := search.NewEngine(store, sched, localJudge, decisionJudge, geminiJudge, jevJudge)
 	eng.Metrics = reg
 	ctxAsm := contextasm.New(store)
@@ -151,6 +158,7 @@ func main() {
 		Store:       store,
 		Auth:        authz,
 		Ingest:      ing,
+		DLQRedriver: natsConsumer,
 		Search:      eng,
 		Context:     ctxAsm,
 		Eval:        evalSvc,

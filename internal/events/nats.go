@@ -99,6 +99,14 @@ func (p *NATSPublisher) PublishRecordIndexed(evt RecordIndexedEvent) {
 	}
 }
 
+// Conn returns the underlying NATS connection (nil when using the no-op publisher).
+func (p *NATSPublisher) Conn() *nats.Conn {
+	if p == nil {
+		return nil
+	}
+	return p.nc
+}
+
 func (p *NATSPublisher) Close() {
 	if p != nil && p.nc != nil {
 		p.nc.Drain()

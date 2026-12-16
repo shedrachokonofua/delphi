@@ -2510,6 +2510,58 @@
         ],
         "type": "object"
       },
+      "RedriveIngestDLQRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/RedriveIngestDLQRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "limit": {
+            "format": "int64",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "RedriveIngestDLQResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/RedriveIngestDLQResponse.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "redriven": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "remaining": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "skipped": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "redriven",
+          "skipped",
+          "remaining"
+        ],
+        "type": "object"
+      },
       "RotateEpochRequest": {
         "additionalProperties": false,
         "properties": {
@@ -3408,6 +3460,58 @@
   },
   "openapi": "3.0.3",
   "paths": {
+    "/v1/admin/ingest/dlq/redrive": {
+      "post": {
+        "description": "Republish dead-lettered NATS JetStream ingest messages from DELPHI_INGEST_DLQ back to DELPHI_INGEST (global admin only).",
+        "operationId": "redriveIngestDLQ",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedriveIngestDLQRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RedriveIngestDLQResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Redrive JetStream ingest DLQ",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
     "/v1/collections": {
       "get": {
         "description": "List collections the authenticated caller is authorized to read.",

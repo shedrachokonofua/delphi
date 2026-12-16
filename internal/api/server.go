@@ -119,11 +119,17 @@ type StatsResult struct {
 	RunningJobs  int `json:"running_jobs"`
 }
 
+// DLQRedriver abstracts JetStream dead-letter redrive for admin HTTP endpoints.
+type DLQRedriver interface {
+	RedriveDLQ(ctx context.Context, collection string, limit int) (*ingest.DLQRedriveResult, error)
+}
+
 // Server wires Huma v2 HTTP routes + OIDC auth + CORS + optional MCP handler.
 type Server struct {
 	Store       *db.Store
 	Auth        *auth.Authorizer
 	Ingest      *ingest.Service
+	DLQRedriver DLQRedriver
 	Search      *search.Engine
 	Context     *contextasm.Assembler
 	Eval        *eval.Service
