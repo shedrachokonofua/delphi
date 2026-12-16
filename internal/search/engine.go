@@ -894,6 +894,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		if view != "ids_only" {
 			h.ChunkID = c.chunkID
 			h.Title = c.title
+			h.Fields = c.fields
 			h.Provenance = c.provenance
 			snip := makeSnippet(c.text, highlightQ, 240)
 			h.Snippet = &snip
@@ -901,7 +902,6 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		if view == "full" {
 			txt := c.text
 			h.Text = &txt
-			h.Fields = c.fields
 		}
 		if req.Explain {
 			ex := &HitExplain{
@@ -1536,6 +1536,7 @@ func (e *Engine) searchSortedRecords(
 		h := Hit{RecordExternalID: extID, Version: ver, Score: 1.0}
 		if view != "ids_only" {
 			h.Title = title
+			h.Fields = flds
 			hlQ := ""
 			if len(queries) > 0 {
 				hlQ = queries[0]
@@ -1545,7 +1546,6 @@ func (e *Engine) searchSortedRecords(
 		}
 		if view == "full" {
 			h.Text = &body
-			h.Fields = flds
 		}
 		hits = append(hits, h)
 		lastID = id

@@ -510,7 +510,15 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		if err != nil {
 			return nil, err
 		}
-		g, err := s.Store.CreateGeneration(ctx, col, in.Body.EmbedModel, in.Body.LiteLLMModel, in.Body.ChunkerVersion)
+		embedModel := in.Body.EmbedModel
+		if embedModel == "" {
+			embedModel = s.EmbedModel
+		}
+		litellmModel := in.Body.LiteLLMModel
+		if litellmModel == "" {
+			litellmModel = s.LiteLLMMod
+		}
+		g, err := s.Store.CreateGeneration(ctx, col, embedModel, litellmModel, in.Body.ChunkerVersion)
 		if err != nil {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}

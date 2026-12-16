@@ -238,6 +238,8 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 		Context:     ctxAsm,
 		Eval:        evalSvc,
 		Recommend:   recEng,
+		EmbedModel:  "wemm-omni-9b-q8-1024d-v1",
+		LiteLLMMod:  "aether/wemm-embedding-omni-9b",
 		CORSOrigins: []string{"https://app.example.com"},
 		MCPHandler:  delphimcp.NewHandler(store, authz, ing, eng, ctxAsm),
 	}
@@ -415,14 +417,62 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 		t.Fatalf("expected profile judge_criteria passed to Judge, got %q", mj.lastCriteria)
 	}
 
+	// 7b. Verify view="compact" returns structured fields + snippet while omitting full text,
+	// and view="ids_only" omits both text and fields.
+	resp, compactBody := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/search", readerTok, map[string]any{
+		"profile": "rag",
+		"query":   "why did we remove meilisearch",
+		"view":    "compact",
+		"limit":   3,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("compact search failed %d: %v", resp.StatusCode, compactBody)
+	}
+	cHits := compactBody["hits"].([]any)
+	if len(cHits) == 0 {
+		t.Fatalf("expected compact hits")
+	}
+	cTop := cHits[0].(map[string]any)
+	if _, hasText := cTop["text"]; hasText {
+		t.Fatalf("view=compact must omit full text, got %v", cTop)
+	}
+	cFields, ok := cTop["fields"].(map[string]any)
+	if !ok || cFields["source_kind"] != "note" || cFields["occurred_at"] != "2026-12-10T10:00:00Z" {
+		t.Fatalf("view=compact must include structured fields, got %v", cTop["fields"])
+	}
+	resp, idsBody := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/search", readerTok, map[string]any{
+		"profile": "rag",
+		"query":   "why did we remove meilisearch",
+		"view":    "ids_only",
+		"limit":   3,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("ids_only search failed %d: %v", resp.StatusCode, idsBody)
+	}
+	idTop := idsBody["hits"].([]any)[0].(map[string]any)
+	if _, hasText := idTop["text"]; hasText {
+		t.Fatalf("view=ids_only must omit text, got %v", idTop)
+	}
+	if _, hasFields := idTop["fields"]; hasFields {
+		t.Fatalf("view=ids_only must omit fields, got %v", idTop)
+	}
+
 	// 8. Sorted Inbox Pagination (Mnemo inbox mode)
 	resp, sortPage1 := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/search", readerTok, map[string]any{
 		"profile": "inbox",
 		"sort":    []map[string]any{{"field": "occurred_at", "dir": "desc"}},
+		"view":    "compact",
 		"limit":   2,
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("sorted search failed %d: %v", resp.StatusCode, sortPage1)
+	}
+	sTop := sortPage1["hits"].([]any)[0].(map[string]any)
+	if _, hasText := sTop["text"]; hasText {
+		t.Fatalf("sorted view=compact must omit text, got %v", sTop)
+	}
+	if sFields, ok := sTop["fields"].(map[string]any); !ok || sFields["occurred_at"] == nil {
+		t.Fatalf("sorted view=compact must include fields, got %v", sTop["fields"])
 	}
 	if sortPage1["next_cursor"] == nil {
 		t.Fatalf("expected next_cursor on page 1 of 3 records with limit 2")
@@ -565,11 +615,13 @@ func TestDelphiFullM1Lifecycle(t *testing.T) {
 	}
 
 	// 13. Blue/Green Generation Create -> P2 Backfill -> Atomic Promote -> Retire (DETACH CONCURRENTLY + DROP TABLE)
-	resp, gen2 := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/generations", adminTok, map[string]any{
-		"embed_model": "qwen3-0.6b-q8-1024d-v2", "litellm_model": "aether/qwen3-embedding:0.6b",
-	})
+	// Empty body MUST inherit Server.EmbedModel / Server.LiteLLMMod rather than stale hardcoded defaults!
+	resp, gen2 := doJSON(t, ts, http.MethodPost, "/v1/collections/orion.notes/generations", adminTok, map[string]any{})
 	if resp.StatusCode != 200 {
 		t.Fatalf("create generation failed: %d %v", resp.StatusCode, gen2)
+	}
+	if gen2["embed_model"] != "wemm-omni-9b-q8-1024d-v1" || gen2["litellm_model"] != "aether/wemm-embedding-omni-9b" {
+		t.Fatalf("expected generation to inherit server embed defaults, got %v", gen2)
 	}
 	gen2ID := gen2["generation_id"].(string)
 	for {
