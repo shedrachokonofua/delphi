@@ -127,6 +127,8 @@ func main() {
 
 	if cfg.WorkerEnabled {
 		w := worker.New(store, sched, cfg.WorkerPollEvery, logger)
+		w.Concurrency = cfg.WorkerConcurrency
+		w.EmbedBatchJobs = cfg.WorkerEmbedBatchJobs
 		w.Judges = map[string]judge.Judge{
 			localJudge.Name():    localJudge,
 			decisionJudge.Name(): decisionJudge,
@@ -137,7 +139,11 @@ func main() {
 		w.Publisher = pub
 		w.Metrics = reg
 		go w.Run(ctx)
-		logger.Info("async CAS-leased worker started (embed + derived.* tag + eval)", "poll", cfg.WorkerPollEvery)
+		logger.Info("async CAS-leased worker started (embed + derived.* tag + eval)",
+			"poll", cfg.WorkerPollEvery,
+			"concurrency", cfg.WorkerConcurrency,
+			"embed_batch_jobs", cfg.WorkerEmbedBatchJobs,
+		)
 	}
 
 	mcpHandler := delphimcp.NewHandler(store, authz, ing, eng, ctxAsm, sqlExec)

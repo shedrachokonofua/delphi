@@ -41,10 +41,12 @@ type Config struct {
 	AdminSubjects      map[string]bool // "iss|sub" or "role:<name>"
 	AllowedOrigins   []string        // CORS origins for direct browser OIDC search
 	AllowInsecureDev bool            // explicit opt-in for local dev/tests without live OIDC JWKS
-	WorkerEnabled    bool
-	WorkerPollEvery  time.Duration
-	MaxBatchBytes    int64
-	BatchConcurrency int
+	WorkerEnabled        bool
+	WorkerPollEvery      time.Duration
+	WorkerConcurrency    int
+	WorkerEmbedBatchJobs int
+	MaxBatchBytes        int64
+	BatchConcurrency     int
 }
 
 func LoadFromEnv() Config {
@@ -69,10 +71,12 @@ func LoadFromEnv() Config {
 		NATSTLSCACert:       strings.TrimSpace(os.Getenv("DELPHI_NATS_TLS_CA")),
 		AdminSubjects:    map[string]bool{},
 		AllowInsecureDev: envBool("DELPHI_INSECURE_DEV_AUTH", false),
-		WorkerEnabled:    envBool("DELPHI_WORKER_ENABLED", true),
-		WorkerPollEvery:  time.Duration(envInt("DELPHI_WORKER_POLL_MS", 500)) * time.Millisecond,
-		MaxBatchBytes:    int64(envInt("DELPHI_MAX_BATCH_BYTES", 8*1024*1024)),
-		BatchConcurrency: envInt("DELPHI_BATCH_CONCURRENCY", 6),
+		WorkerEnabled:        envBool("DELPHI_WORKER_ENABLED", true),
+		WorkerPollEvery:      time.Duration(envInt("DELPHI_WORKER_POLL_MS", 500)) * time.Millisecond,
+		WorkerConcurrency:    clampInt(envInt("DELPHI_WORKER_CONCURRENCY", 2), 1, 16),
+		WorkerEmbedBatchJobs: clampInt(envInt("DELPHI_WORKER_EMBED_BATCH_JOBS", 16), 1, 64),
+		MaxBatchBytes:        int64(envInt("DELPHI_MAX_BATCH_BYTES", 8*1024*1024)),
+		BatchConcurrency:     envInt("DELPHI_BATCH_CONCURRENCY", 6),
 	}
 
 	// Parse comma-separated DELPHI_OIDC_ISSUERS="https://auth.example.com/realms/main|delphi,..."
@@ -150,4 +154,14 @@ func envBool(k string, def bool) bool {
 		}
 	}
 	return def
+}
+
+func clampInt(v, minVal, maxVal int) int {
+	if v < minVal {
+		return minVal
+	}
+	if v > maxVal {
+		return maxVal
+	}
+	return v
 }
