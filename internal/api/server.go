@@ -16,7 +16,9 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/eval"
 	"github.com/shedrachokonofua/delphi/internal/filter"
+	"github.com/shedrachokonofua/delphi/internal/fuzzy"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
+	"github.com/shedrachokonofua/delphi/internal/ltr"
 	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
@@ -39,6 +41,8 @@ type CollectionSummary struct {
 	ActiveGeneration string                     `json:"active_generation"`
 	FieldSchema      map[string]db.FieldDef     `json:"field_schema"`
 	Profiles         map[string]db.QueryProfile `json:"profiles"`
+	Enrichment       *db.EnrichmentConfig       `json:"enrichment,omitempty"`
+	Synonyms         map[string][]string        `json:"synonyms,omitempty"`
 }
 
 type ListCollectionsResult struct {
@@ -53,6 +57,8 @@ type UpsertCollectionRequest struct {
 	SourceEpoch      string                     `json:"source_epoch,omitempty" required:"false"`
 	FieldSchema      map[string]db.FieldDef     `json:"field_schema,omitempty"`
 	Profiles         map[string]db.QueryProfile `json:"profiles,omitempty"`
+	Enrichment       *db.EnrichmentConfig       `json:"enrichment,omitempty"`
+	Synonyms         map[string][]string        `json:"synonyms,omitempty"`
 	TextConfig       string                     `json:"text_config,omitempty" required:"false"`
 }
 
@@ -133,6 +139,8 @@ type Server struct {
 	Search      *search.Engine
 	Context     *contextasm.Assembler
 	Eval        *eval.Service
+	LTR         *ltr.Service
+	Fuzzy       *fuzzy.Engine
 	Recommend   *recommend.Engine
 	SQL         *sqlquery.Executor
 	EmbedModel  string
@@ -148,6 +156,9 @@ type Server struct {
 func (s *Server) Handler() (http.Handler, huma.API) {
 	if s.SQL == nil && s.Store != nil {
 		s.SQL = sqlquery.NewExecutor(s.Store, s.Search)
+	}
+	if s.Fuzzy == nil && s.Store != nil {
+		s.Fuzzy = fuzzy.NewEngine(s.Store, s.Metrics)
 	}
 	if s.batchSem == nil {
 		n := s.BatchConc
@@ -450,6 +461,8 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 			SourceEpoch:      in.Body.SourceEpoch,
 			FieldSchema:      in.Body.FieldSchema,
 			Profiles:         in.Body.Profiles,
+			Enrichment:       in.Body.Enrichment,
+			Synonyms:         in.Body.Synonyms,
 			EmbedModel:       s.EmbedModel,
 			LiteLLMModel:     s.LiteLLMMod,
 			TextConfig:       in.Body.TextConfig,
@@ -964,6 +977,18 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		}
 		sreq.MandatoryFilter = dec.MandatoryFilter
 		sreq.ScopeHash = dec.ScopeHash
+		if sreq.Graph != nil && sreq.Graph.CrossCollection {
+			if readable, lerr := s.listAuthorizedCollections(ctx); lerr == nil {
+				authMap := make(map[int]search.AuthorizedCollection, len(readable))
+				for _, ac := range readable {
+					authMap[ac.Collection.ID] = search.AuthorizedCollection{
+						Collection:      ac.Collection,
+						MandatoryFilter: ac.MandatoryFilter,
+					}
+				}
+				sreq.AuthorizedCollections = authMap
+			}
+		}
 		resp, err := s.Search.Search(ctx, col, sreq)
 		if err != nil {
 			if errors.Is(err, search.ErrBadRequest) || errors.Is(err, filter.ErrInvalidFilter) {
@@ -1012,7 +1037,28 @@ func toUpsertInput(body RecordPayload) (ingest.UpsertInput, error) {
 	}
 	media := make([]ingest.MediaInput, 0, len(body.Media))
 	for _, m := range body.Media {
-		media = append(media, ingest.MediaInput{URI: m.URI, MimeType: m.MimeType, Caption: m.Caption, Transcript: m.Transcript})
+		media = append(media, ingest.MediaInput{
+			MediaID:    m.MediaID,
+			URI:        m.URI,
+			MimeType:   m.MimeType,
+			SHA256:     m.SHA256,
+			Modality:   m.Modality,
+			Enrich:     m.Enrich,
+			Caption:    m.Caption,
+			Transcript: m.Transcript,
+			DurationMs: m.DurationMs,
+			PageCount:  m.PageCount,
+			Width:      m.Width,
+			Height:     m.Height,
+		})
+	}
+	fieldTerms := make([]ingest.FieldTermInput, 0, len(body.FieldTerms))
+	for _, ft := range body.FieldTerms {
+		fieldTerms = append(fieldTerms, ingest.FieldTermInput{
+			Field:       ft.Field,
+			Value:       ft.Value,
+			CanonicalID: ft.CanonicalID,
+		})
 	}
 	return ingest.UpsertInput{
 		ExternalID:       body.ExternalID,
@@ -1026,6 +1072,7 @@ func toUpsertInput(body RecordPayload) (ingest.UpsertInput, error) {
 		Title:            body.Title,
 		Text:             body.Text,
 		Fields:           body.Fields,
+		FieldTerms:       fieldTerms,
 		Tags:             body.Tags,
 		Chunks:           chunks,
 		Links:            links,
@@ -1075,6 +1122,8 @@ func toCollectionSummary(c *db.Collection) CollectionSummary {
 		ActiveGeneration: strconv.FormatInt(c.ActiveGeneration, 10),
 		FieldSchema:      c.FieldSchema,
 		Profiles:         c.Profiles,
+		Enrichment:       &c.Enrichment,
+		Synonyms:         c.Synonyms,
 	}
 }
 
@@ -1137,6 +1186,7 @@ func convertFilterNode(in *FilterNode) (*filter.Node, error) {
 		StringValue: in.StringValue,
 		BoolValue:   in.BoolValue,
 		TimeValue:   in.TimeValue,
+		Threshold:   in.Threshold,
 		Strings:     in.Strings,
 	}
 	if in.IntValue != nil {
@@ -1216,6 +1266,7 @@ func filterNodeToDTO(n *filter.Node) *FilterNode {
 		StringValue: n.StringValue,
 		BoolValue:   n.BoolValue,
 		TimeValue:   n.TimeValue,
+		Threshold:   n.Threshold,
 	}
 	if n.IntValue != nil {
 		s := strconv.FormatInt(*n.IntValue, 10)
@@ -1254,20 +1305,48 @@ func convertSearchRequest(b SearchRequest) (search.Request, error) {
 		return search.Request{}, err
 	}
 	req := search.Request{
-		Profile:     b.Profile,
-		Query:       b.Query,
-		Queries:     b.Queries,
-		Mode:        b.Mode,
-		Target:      b.Target,
-		Limit:       b.Limit,
-		Cursor:      b.Cursor,
-		View:        b.View,
-		FilterExpr:  b.Filter,
-		Where:       wn,
-		Refinements: b.Refinements,
-		AsOf:        b.AsOf,
-		Route:       b.Route,
-		Explain:     b.Explain,
+		Profile:         b.Profile,
+		Query:           b.Query,
+		Queries:         b.Queries,
+		Modalities:      b.Modalities,
+		IncludeMedia:    b.IncludeMedia,
+		Mode:            b.Mode,
+		Target:          b.Target,
+		Limit:           b.Limit,
+		Cursor:          b.Cursor,
+		View:            b.View,
+		FilterExpr:      b.Filter,
+		Where:           wn,
+		Refinements:     b.Refinements,
+		AsOf:            b.AsOf,
+		Route:           b.Route,
+		Explain:         b.Explain,
+		TypoTolerance:   b.TypoTolerance,
+		Prefix:          b.Prefix,
+		ExpandNeighbors: b.ExpandNeighbors,
+		MMRDiversity:    b.MMRDiversity,
+		MaxPerSource:    b.MaxPerSource,
+		Stance:          b.Stance,
+		UseLTR:          b.UseLTR,
+	}
+	for _, qm := range b.QueryMedia {
+		req.QueryMedia = append(req.QueryMedia, search.QueryMediaInput{
+			URI:        qm.URI,
+			MimeType:   qm.MimeType,
+			DataBase64: qm.DataBase64,
+		})
+	}
+	for _, ff := range b.Filters {
+		req.Filters = append(req.Filters, search.FieldFilter{
+			Field:         ff.Field,
+			Op:            ff.Op,
+			Value:         ff.Value,
+			Threshold:     ff.Threshold,
+			MatchMode:     ff.MatchMode,
+			CaseFold:      ff.CaseFold,
+			StripAccents:  ff.StripAccents,
+			MaxCandidates: ff.MaxCandidates,
+		})
 	}
 	if b.SimilarTo != nil {
 		req.SimilarTo = &search.SimilarToSpec{
@@ -1285,7 +1364,12 @@ func convertSearchRequest(b SearchRequest) (search.Request, error) {
 		req.GroupBy = &search.GroupBySpec{Field: b.GroupBy.Field, MaxPerGroup: b.GroupBy.MaxPerGroup}
 	}
 	if b.Graph != nil {
-		req.Graph = &search.GraphSpec{Hops: b.Graph.Hops, PPRAlpha: b.Graph.PPRAlpha, Boost: b.Graph.Boost}
+		req.Graph = &search.GraphSpec{
+			Hops:            b.Graph.Hops,
+			PPRAlpha:        b.Graph.PPRAlpha,
+			Boost:           b.Graph.Boost,
+			CrossCollection: b.Graph.CrossCollection,
+		}
 	}
 	if b.Judge != nil {
 		req.Judge = &search.JudgeSpec{
@@ -1305,28 +1389,53 @@ func convertSearchResult(resp *search.Response) SearchResult {
 	hits := make([]SearchHit, 0, len(resp.Hits))
 	for _, h := range resp.Hits {
 		sh := SearchHit{
+			Collection:       h.Collection,
 			RecordExternalID: h.RecordExternalID,
 			ChunkID:          h.ChunkID,
 			Version:          strconv.FormatInt(h.Version, 10),
 			Score:            h.Score,
 			JudgeProb:        h.JudgeProb,
+			Modality:         h.Modality,
+			MediaURI:         h.MediaURI,
+			MediaMime:        h.MediaMime,
+			Locator:          h.Locator,
+			Citation:         h.Citation,
 			Title:            h.Title,
 			Snippet:          h.Snippet,
 			Text:             h.Text,
 			Fields:           h.Fields,
 			Provenance:       h.Provenance,
 		}
+		for _, fm := range h.FieldMatches {
+			sh.FieldMatches = append(sh.FieldMatches, FieldMatchDTO{
+				Field:        fm.Field,
+				MatchedValue: fm.MatchedValue,
+				CanonicalID:  fm.CanonicalID,
+				Similarity:   fm.Similarity,
+				MatchType:    fm.MatchType,
+			})
+		}
+		for _, ec := range h.ExpandedChunks {
+			sh.ExpandedChunks = append(sh.ExpandedChunks, ExpandedChunkDTO{
+				ChunkID:    ec.ChunkID,
+				ChunkIndex: ec.ChunkIndex,
+				Modality:   ec.Modality,
+				Text:       ec.Text,
+			})
+		}
 		if h.Explain != nil {
 			sh.Explain = &HitExplain{
-				LexicalRank:  h.Explain.LexicalRank,
-				LexicalBM25:  h.Explain.LexicalBM25,
-				VectorRank:   h.Explain.VectorRank,
-				FP16Cosine:   h.Explain.FP16Cosine,
-				RRFScore:     h.Explain.RRFScore,
-				GraphBoost:   h.Explain.GraphBoost,
-				JudgeRaw:     h.Explain.JudgeRaw,
-				JudgeProb:    h.Explain.JudgeProb,
-				DecisionType: h.Explain.DecisionType,
+				LexicalRank:   h.Explain.LexicalRank,
+				LexicalBM25:   h.Explain.LexicalBM25,
+				VectorRank:    h.Explain.VectorRank,
+				FP16Cosine:    h.Explain.FP16Cosine,
+				RRFScore:      h.Explain.RRFScore,
+				GraphBoost:    h.Explain.GraphBoost,
+				JudgeRaw:      h.Explain.JudgeRaw,
+				JudgeProb:     h.Explain.JudgeProb,
+				DecisionType:  h.Explain.DecisionType,
+				LTRScore:      h.Explain.LTRScore,
+				TitleCoverage: h.Explain.TitleCoverage,
 			}
 		}
 		hits = append(hits, sh)
@@ -1359,9 +1468,30 @@ func convertSearchResult(resp *search.Response) SearchResult {
 			SkippedJudge:         rt.SkippedJudge,
 		}
 	}
+	var stance *StanceSummaryDTO
+	if resp.Stance != nil {
+		stance = &StanceSummaryDTO{
+			Label:            resp.Stance.Label,
+			SupportingCount:  resp.Stance.SupportingCount,
+			ConflictingCount: resp.Stance.ConflictingCount,
+			UniqueSources:    resp.Stance.UniqueSources,
+			TemporalSpan:     resp.Stance.TemporalSpan,
+			Notes:            resp.Stance.Notes,
+		}
+	}
+	var fuzzyDTO *FuzzyExecutionDTO
+	if resp.Execution.Fuzzy != nil {
+		fuzzyDTO = &FuzzyExecutionDTO{
+			TimingMs:         resp.Execution.Fuzzy.TimingMs,
+			CandidateCount:   resp.Execution.Fuzzy.CandidateCount,
+			ResolvedEntities: resp.Execution.Fuzzy.ResolvedEntities,
+			FallbackUsed:     resp.Execution.Fuzzy.FallbackUsed,
+		}
+	}
 	return SearchResult{
 		Hits:          hits,
 		Facets:        facets,
+		Stance:        stance,
 		NextCursor:    resp.NextCursor,
 		TotalEstimate: resp.TotalEstimate,
 		Execution: ExecutionInfo{
@@ -1378,12 +1508,14 @@ func convertSearchResult(resp *search.Response) SearchResult {
 			ResolvedProfile:  resp.Execution.ResolvedProfile,
 			ProfileVersion:   resp.Execution.ProfileVersion,
 			GenerationID:     strconv.FormatInt(resp.Execution.GenerationID, 10),
+			LTRModelVersion:  resp.Execution.LTRModelVersion,
 			Freshness: FreshnessInfo{
 				IndexedWriteSeq:    strconv.FormatInt(resp.Execution.Freshness.IndexedWriteSeq, 10),
 				PendingEmbedJobs:   resp.Execution.Freshness.PendingEmbedJobs,
 				GenerationCoverage: resp.Execution.Freshness.GenerationCoverage,
 			},
 			Routing: routing,
+			Fuzzy:   fuzzyDTO,
 			TimingMs: TimingMs{
 				Route:      resp.Execution.TimingRouteMs,
 				Lexical:    resp.Execution.TimingLexicalMs,

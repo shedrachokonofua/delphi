@@ -106,11 +106,12 @@ func (c Cell) ToAny() any {
 
 // Result holds decoded analytical SQL rows and execution metadata.
 type Result struct {
-	Columns   []Column
-	Rows      [][]Cell
-	RowCount  int
-	Truncated bool
-	TimingMs  int
+	Columns    []Column
+	Rows       [][]Cell
+	RowCount   int
+	Truncated  bool
+	Exhaustive bool
+	TimingMs   int
 }
 
 // ToMapRows renders Result rows into LLM-friendly JSON objects keyed by column name.
@@ -282,11 +283,12 @@ func (e *Executor) execute(ctx context.Context, mode string, cat *Catalog, req Q
 	}
 
 	return &Result{
-		Columns:   cols,
-		Rows:      decodedRows,
-		RowCount:  len(decodedRows),
-		Truncated: truncated,
-		TimingMs:  int(time.Since(t0).Milliseconds()),
+		Columns:    cols,
+		Rows:       decodedRows,
+		RowCount:   len(decodedRows),
+		Truncated:  truncated,
+		Exhaustive: true,
+		TimingMs:   int(time.Since(t0).Milliseconds()),
 	}, nil
 }
 
@@ -356,9 +358,6 @@ func (e *Executor) evalMacros(ctx context.Context, macros []SearchMacro) ([][]Sc
 	if len(macros) == 0 {
 		return nil, nil
 	}
-	if e.Search == nil {
-		return nil, fmt.Errorf("%w: delphi_score() requires search engine", ErrInvalid)
-	}
 
 	mCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -371,12 +370,88 @@ func (e *Executor) evalMacros(ctx context.Context, macros []SearchMacro) ([][]Sc
 		wg.Add(1)
 		go func(idx int, macro SearchMacro) {
 			defer wg.Done()
+			switch macro.Kind {
+			case "similar":
+				recs, err := e.evalSimilarMacro(mCtx, macro)
+				if err != nil {
+					errs[idx] = err
+					cancel()
+					return
+				}
+				out[idx] = recs
+				return
+			case "neighbors":
+				recs, err := e.evalNeighborsMacro(mCtx, macro)
+				if err != nil {
+					errs[idx] = err
+					cancel()
+					return
+				}
+				out[idx] = recs
+				return
+			case "cluster":
+				recs, err := e.evalClusterMacro(mCtx, macro)
+				if err != nil {
+					errs[idx] = err
+					cancel()
+					return
+				}
+				out[idx] = recs
+				return
+			case "deduplicate":
+				recs, err := e.evalDeduplicateMacro(mCtx, macro)
+				if err != nil {
+					errs[idx] = err
+					cancel()
+					return
+				}
+				out[idx] = recs
+				return
+			case "fuzzy":
+				recs, err := e.evalFuzzyMacro(mCtx, macro)
+				if err != nil {
+					errs[idx] = err
+					cancel()
+					return
+				}
+				out[idx] = recs
+				return
+			}
+
+			// Default: "score" (delphi_score / delphi_match)
+			if e.Search == nil {
+				errs[idx] = fmt.Errorf("%w: delphi_score() requires search engine", ErrInvalid)
+				cancel()
+				return
+			}
 			_, prof, err := macro.AuthCol.Collection.ResolveProfile(macro.Profile)
 			if err != nil {
 				errs[idx] = fmt.Errorf("%w: %v", ErrInvalid, err)
 				cancel()
 				return
 			}
+
+			// Pillar 3: Lift 250-result cap using exhaustive full-collection scoring when backed by *search.Engine!
+			if eng, ok := e.Search.(*search.Engine); ok && eng != nil && e.Store != nil && e.Store.Pool != nil {
+				exScores, err := eng.ScoreExhaustive(mCtx, macro.AuthCol.Collection, macro.AuthCol.MandatoryFilter, macro.Query, macro.Profile, 25000)
+				if err != nil {
+					if errors.Is(err, search.ErrBadRequest) {
+						errs[idx] = fmt.Errorf("%w: %v", ErrInvalid, err)
+					} else {
+						errs[idx] = err
+					}
+					cancel()
+					return
+				}
+				recs := make([]ScoredRecord, len(exScores))
+				for j, s := range exScores {
+					recs[j] = ScoredRecord{ExternalID: s.ExternalID, Score: s.Score}
+				}
+				out[idx] = recs
+				return
+			}
+
+			// Fallback for unit-test mock Searcher
 			view := "ids_only"
 			if prof.JudgeProvider != "" && prof.JudgeProvider != "none" {
 				view = "compact"

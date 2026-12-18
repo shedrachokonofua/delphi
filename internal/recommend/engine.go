@@ -28,6 +28,7 @@ type Request struct {
 	Subject             string
 	FilterExpr          *string
 	Where               *filter.Node
+	Modalities          []string     // optional modality filter (text, image, pdf_page, audio_segment, video_segment)
 	MandatoryFilter     *filter.Node // Authz row-level scope filter enforced on both seeds and candidate retrieval
 	Limit               int
 	MMRDiversity        float64 // 0.0 = pure relevance, 0.5 = balanced, 1.0 = max diversity
@@ -128,15 +129,19 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 	negVecs, _ := e.loadRecordVectors(ctx, col, negIDs, req.MandatoryFilter)
 
 	// Build Rocchio-style taste query vector: norm(mean(pos) - 0.5 * mean(neg))
-	targetVec := make([]float32, 1024)
+	dim := len(posVecs[0])
+	if dim == 0 {
+		dim = 1024
+	}
+	targetVec := make([]float32, dim)
 	for _, v := range posVecs {
-		for i := range min(len(v), 1024) {
+		for i := range min(len(v), dim) {
 			targetVec[i] += v[i] / float32(len(posVecs))
 		}
 	}
 	if len(negVecs) > 0 {
 		for _, v := range negVecs {
-			for i := range min(len(v), 1024) {
+			for i := range min(len(v), dim) {
 				targetVec[i] -= 0.5 * v[i] / float32(len(negVecs))
 			}
 		}
@@ -174,12 +179,19 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		fromBits = fmt.Sprintf("FROM %s b JOIN %s r ON r.id = b.record_id", col.BitsTable(), col.RecordsTable())
 	}
 
+	extraMod := ""
+	args := append([]any{bitsStr, hv, 480}, compiled.Args...)
+	if len(req.Modalities) > 0 {
+		extraMod = fmt.Sprintf(" AND b.modality = ANY($%d)", len(args)+1)
+		args = append(args, req.Modalities)
+	}
+
 	poolSize := max(limit*4, 60)
 	sql := fmt.Sprintf(`
 		WITH cand AS MATERIALIZED (
 			SELECT b.passage_id
 			%s
-			WHERE (%s)
+			WHERE (%s)%s
 			ORDER BY b.bits <~> $1::bit(1024)
 			LIMIT $3
 		),
@@ -197,10 +209,9 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		JOIN %s r ON r.id = p.record_id
 		WHERE NOT r.deleted
 		ORDER BY r.id, rs.cosine DESC`,
-		fromBits, compiled.SQL, col.VectorsTable(), col.ActiveGeneration, poolSize*2,
+		fromBits, compiled.SQL, extraMod, col.VectorsTable(), col.ActiveGeneration, poolSize*2,
 		col.PassagesTable(), col.RecordsTable(),
 	)
-	args := append([]any{bitsStr, hv, 480}, compiled.Args...)
 
 	rows, err := e.Store.Pool.Query(ctx, sql, args...)
 	if err != nil {

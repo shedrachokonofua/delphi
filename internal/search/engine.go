@@ -17,8 +17,11 @@ import (
 	pgvector "github.com/pgvector/pgvector-go"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/filter"
+	"github.com/shedrachokonofua/delphi/internal/fuzzy"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
+	"github.com/shedrachokonofua/delphi/internal/ltr"
+	"github.com/shedrachokonofua/delphi/internal/media"
 	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/worker"
 )
@@ -47,9 +50,10 @@ type SimilarToSpec struct {
 }
 
 type GraphSpec struct {
-	Hops     int
-	PPRAlpha float64
-	Boost    float64
+	Hops            int
+	PPRAlpha        float64
+	Boost           float64
+	CrossCollection bool
 }
 
 type JudgeSpec struct {
@@ -63,28 +67,40 @@ type JudgeSpec struct {
 }
 
 type Request struct {
-	Profile     string
-	Query       *string
-	Queries     []string
-	SimilarTo   *SimilarToSpec
-	Mode        string // hybrid | lexical | semantic
-	Target      string // passages | records
-	Limit       int
-	Cursor      *string
-	View        string // compact | full | ids_only
-	FilterExpr      *string
-	Where           *filter.Node
-	MandatoryFilter *filter.Node // Authz row-level scope filter; unconditionally ANDed with user filter
-	ScopeHash       string       // Deterministic SHA-256 hex digest of MandatoryFilter for cache isolation
-	Refinements     map[string][]string
-	AsOf        *time.Time
-	Sort        []SortSpec
-	Facets      []FacetSpec
-	GroupBy     *GroupBySpec
-	Graph       *GraphSpec
-	Judge       *JudgeSpec
-	Route       *bool
-	Explain     bool
+	Profile               string
+	Query                 *string
+	Queries               []string
+	QueryMedia            []QueryMediaInput
+	Modalities            []string
+	IncludeMedia          bool
+	SimilarTo             *SimilarToSpec
+	Mode                  string // hybrid | lexical | semantic
+	Target                string // passages | records
+	Limit                 int
+	Cursor                *string
+	View                  string // compact | full | ids_only
+	FilterExpr            *string
+	Where                 *filter.Node
+	Filters               []FieldFilter // Mandatory field-scoped fuzzy/exact/prefix/substring filters (ANDed independently of ranking)
+	MandatoryFilter       *filter.Node  // Authz row-level scope filter; unconditionally ANDed with user filter
+	ScopeHash             string       // Deterministic SHA-256 hex digest of MandatoryFilter for cache isolation
+	Refinements           map[string][]string
+	AsOf                  *time.Time
+	Sort                  []SortSpec
+	Facets                []FacetSpec
+	GroupBy               *GroupBySpec
+	Graph                 *GraphSpec
+	Judge                 *JudgeSpec
+	Route                 *bool
+	Explain               bool
+	TypoTolerance         bool
+	Prefix                bool
+	ExpandNeighbors       int
+	MMRDiversity          float64
+	MaxPerSource          int
+	Stance                bool
+	UseLTR                *bool
+	AuthorizedCollections map[int]AuthorizedCollection
 }
 
 type RoutingInfo struct {
@@ -102,28 +118,38 @@ type RoutingInfo struct {
 }
 
 type HitExplain struct {
-	LexicalRank  *int
-	LexicalBM25  *float64
-	VectorRank   *int
-	FP16Cosine   *float64
-	RRFScore     *float64
-	GraphBoost   *float64
-	JudgeRaw     *float64
-	JudgeProb    *float64
-	DecisionType *string
+	LexicalRank   *int
+	LexicalBM25   *float64
+	VectorRank    *int
+	FP16Cosine    *float64
+	RRFScore      *float64
+	GraphBoost    *float64
+	JudgeRaw      *float64
+	JudgeProb     *float64
+	DecisionType  *string
+	LTRScore      *float64
+	TitleCoverage *float64
 }
 
 type Hit struct {
+	Collection       string
 	RecordExternalID string
 	ChunkID          *string
 	Version          int64
 	Score            float64
 	JudgeProb        *float64
+	Modality         string
+	MediaURI         *string
+	MediaMime        *string
+	Locator          map[string]string
+	Citation         string
 	Title            *string
 	Snippet          *string
 	Text             *string
 	Fields           map[string]string
 	Provenance       map[string]string
+	FieldMatches     []FieldMatch
+	ExpandedChunks   []ExpandedChunk
 	Explain          *HitExplain
 }
 
@@ -153,8 +179,10 @@ type Execution struct {
 	ResolvedProfile  string
 	ProfileVersion   int
 	GenerationID     int64
+	LTRModelVersion  *int
 	Freshness        db.Freshness
 	Routing          *RoutingInfo
+	Fuzzy            *FuzzyExecution
 	TimingRouteMs    int
 	TimingLexicalMs  int
 	TimingEmbedMs    int
@@ -167,18 +195,22 @@ type Execution struct {
 type Response struct {
 	Hits          []Hit
 	Facets        map[string]FacetResult
+	Stance        *StanceSummary
 	NextCursor    *string
 	TotalEstimate *int
 	Execution     Execution
 }
 
 type Engine struct {
-	Store      *db.Store
-	Scheduler  *worker.Scheduler
-	Judges     map[string]judge.Judge
-	Metrics    *metrics.Registry
-	embedCache *ttlLRU[string, []float32]
-	routeCache *ttlLRU[string, *judge.RouteDecision]
+	Store        *db.Store
+	Scheduler    *worker.Scheduler
+	Judges       map[string]judge.Judge
+	Metrics      *metrics.Registry
+	MediaFetcher *media.Fetcher
+	LTR          *ltr.Service
+	Fuzzy        *fuzzy.Engine
+	embedCache   *ttlLRU[string, []float32]
+	routeCache   *ttlLRU[string, *judge.RouteDecision]
 }
 
 func NewEngine(store *db.Store, sched *worker.Scheduler, judges ...judge.Judge) *Engine {
@@ -198,32 +230,46 @@ func NewEngine(store *db.Store, sched *worker.Scheduler, judges ...judge.Judge) 
 }
 
 type candItem struct {
-	key          string // passage_id or record_id string key
-	recordID     int64
-	passageID    int64
-	externalID   string
-	chunkID      *string
-	version      int64
-	title        *string
-	text         string
-	tokenCount   int
-	fields       map[string]string
-	provenance   map[string]string
-	groupVal     string
-	occurredAt   *time.Time
-	hydrated     bool
-	lexRank      int
-	lexBM25      float64
-	hasLex       bool
-	vecRank      int
-	fp16Cosine   float64
-	hasVec       bool
-	rrfScore     float64
-	graphBoost   float64
-	judgeRaw     *float64
-	judgeProb    *float64
-	decisionType *string
-	finalScore   float64
+	key            string // passage_id or record_id string key
+	collectionID   int
+	collectionName string
+	recordID       int64
+	passageID      int64
+	setID          int64
+	chunkIndex     int
+	externalID     string
+	chunkID        *string
+	version        int64
+	modality       string
+	mediaURI       *string
+	mediaMime      *string
+	derivedText    *string
+	locator        map[string]string
+	title          *string
+	text           string
+	tokenCount     int
+	fields         map[string]string
+	provenance     map[string]string
+	expandedChunks []ExpandedChunk
+	groupVal       string
+	occurredAt     *time.Time
+	hydrated       bool
+	lexRank        int
+	lexBM25        float64
+	hasLex         bool
+	vecRank        int
+	fp16Cosine     float64
+	hasVec         bool
+	rrfScore       float64
+	graphBoost     float64
+	titleCoverage  float64
+	bodyCoverage   float64
+	exactPhrase    bool
+	judgeRaw       *float64
+	judgeProb      *float64
+	decisionType   *string
+	ltrScore       *float64
+	finalScore     float64
 }
 
 func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (resp *Response, retErr error) {
@@ -293,9 +339,43 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	if req.SimilarTo != nil {
 		mode = "semantic"
 	}
-	if len(queries) == 0 && req.SimilarTo == nil {
+	hasQueryMedia := len(req.QueryMedia) > 0
+	var queryMMInput *worker.EmbedInput
+	var queryImageDataURI string
+	if hasQueryMedia {
+		mmIn, imgURI, err := e.prepareQueryMedia(ctx, req.QueryMedia)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrBadRequest, err)
+		}
+		queryMMInput = mmIn
+		queryImageDataURI = imgURI
+		if len(queries) == 0 {
+			mode = "semantic"
+		}
+	}
+	if len(queries) == 0 && !hasQueryMedia && req.SimilarTo == nil {
 		// Filter/sort-only browse mode (Algolia / Mnemo inbox browse)
 		mode = "lexical"
+	}
+
+	// Pillar 2: Parse exact "phrases", NEAR/n proximity, CamelCase/snake_case identifiers, and collection synonyms
+	var lexOps LexicalOps
+	var lexQueries []string
+	if len(queries) > 0 {
+		lexOps = ParseLexicalOperators(queries[0])
+		baseQ := lexOps.CleanQuery
+		if baseQ == "" {
+			baseQ = queries[0]
+		}
+		lexQueries = append(lexQueries, ExpandIdentifierQuery(baseQ))
+		for _, q := range queries[1:] {
+			lexQueries = append(lexQueries, ExpandIdentifierQuery(q))
+		}
+		for _, synQ := range ExpandSynonyms(baseQ, col.Synonyms) {
+			if len(lexQueries) < 6 {
+				lexQueries = append(lexQueries, ExpandIdentifierQuery(synQ))
+			}
+		}
 	}
 
 	// Parse filter expression if provided
@@ -325,9 +405,42 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		GenerationID:     col.ActiveGeneration,
 	}
 
+	// --- Mandatory Field-Scoped Fuzzy Filters (evaluated independently of full-text ranking!) ---
+	var (
+		allowedRecIDs []int64
+		fuzzyMatches  map[int64][]FieldMatch
+	)
+	if len(req.Filters) > 0 {
+		ids, matches, fExec, err := e.resolveMandatoryFieldFilters(ctx, col, req.Filters, req.MandatoryFilter)
+		if err != nil {
+			return nil, err
+		}
+		execInfo.Fuzzy = fExec
+		allowedRecIDs = ids
+		fuzzyMatches = matches
+		// Unmatched mandatory filter MUST return zero results immediately!
+		if len(allowedRecIDs) == 0 {
+			zero := 0
+			execInfo.Outcome = "no_hits"
+			freshness, _ := e.Store.GetFreshness(ctx, col)
+			execInfo.Freshness = freshness
+			execInfo.TimingTotalMs = int(time.Since(tTotal).Milliseconds())
+			return &Response{
+				Hits:          []Hit{},
+				TotalEstimate: &zero,
+				Execution:     execInfo,
+			}, nil
+		}
+	}
+
 	// Explicit sort browse/lexical mode (supports deterministic keyset pagination for Mnemo inbox!)
 	if len(req.Sort) > 0 && req.SimilarTo == nil && (mode == "lexical" || len(queries) == 0) {
-		return e.searchSortedRecords(ctx, col, req, req.MandatoryFilter, rootFilter, queries, limit, view, execInfo, tTotal)
+		return e.searchSortedRecords(ctx, col, req, req.MandatoryFilter, rootFilter, queries, allowedRecIDs, fuzzyMatches, limit, view, execInfo, tTotal)
+	}
+
+	// Pure mandatory-fuzzy-filter mode with no full-text/media/similar query
+	if len(queries) == 0 && !hasQueryMedia && req.SimilarTo == nil && len(allowedRecIDs) > 0 {
+		return e.searchFuzzyOnlyRecords(ctx, col, req, rootFilter, allowedRecIDs, fuzzyMatches, limit, view, execInfo, tTotal)
 	}
 
 	effRecencyWeight := prof.RecencyWeight
@@ -364,8 +477,8 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	candLimit := max(40, min(max(120, limit), max(limit*4, prof.JudgeMaxCand*2)))
 
 	// Determine which legs can run speculatively in parallel right now.
-	specLex := len(queries) > 0 && (mode == "hybrid" || mode == "lexical" || (activeRouter != nil && req.Mode == ""))
-	specVec := req.SimilarTo == nil && len(queries) > 0 && e.Scheduler != nil && (mode == "hybrid" || mode == "semantic" || (activeRouter != nil && req.Mode == ""))
+	specLex := len(lexQueries) > 0 && (mode == "hybrid" || mode == "lexical" || (activeRouter != nil && req.Mode == ""))
+	specVec := req.SimilarTo == nil && (len(queries) > 0 || hasQueryMedia) && e.Scheduler != nil && (mode == "hybrid" || mode == "semantic" || (activeRouter != nil && req.Mode == ""))
 
 	// Launch Goroutine 0: Pre-retrieval Decision Router (with pure profile-versioned LRU cache).
 	var (
@@ -420,13 +533,20 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		go func() {
 			defer lexWG.Done()
 			tLex := time.Now()
-			for _, q := range queries {
-				ids, err := e.runLexicalLeg(lexCtx, col, target, q, candLimit, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, lexCands)
+			for _, q := range lexQueries {
+				ids, err := e.runLexicalLeg(lexCtx, col, target, q, req.Modalities, allowedRecIDs, candLimit, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, lexCands)
 				if err != nil {
 					lexErr = err
 					return
 				}
 				lexList = append(lexList, ids)
+			}
+			// Pillar 2: Run pg_trgm typo/prefix leg when explicitly requested or when BM25 is sparse
+			needTypoOrPrefix := req.Prefix || req.TypoTolerance || (len(lexCands) < min(3, limit) && len(lexOps.Phrases) == 0 && len(lexOps.Near) == 0)
+			if needTypoOrPrefix && lexOps.CleanQuery != "" {
+				if ids, err := e.runTypoAndPrefixLeg(lexCtx, col, lexOps.CleanQuery, req.Prefix, req.Modalities, allowedRecIDs, candLimit, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, lexCands); err == nil && len(ids) > 0 {
+					lexList = append(lexList, ids)
+				}
 			}
 			lexDurMs = int(time.Since(tLex).Milliseconds())
 		}()
@@ -451,29 +571,43 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		go func() {
 			defer vecWG.Done()
 			tEmb := time.Now()
-			vecs := make([][]float32, 0, len(queries))
-			for _, q := range queries {
-				embKey := ScopedCacheKey(req.ScopeHash, litellmModel, prof.QueryInstruct, q)
-				if cached, ok := e.embedCache.Get(embKey); ok {
-					e.Metrics.IncSearchCache("embed", true)
-					vecs = append(vecs, cached)
-					continue
+			vecs := make([][]float32, 0, max(1, len(queries)))
+			if hasQueryMedia && queryMMInput != nil {
+				mmIn := *queryMMInput
+				if len(queries) > 0 && mmIn.Text == "" {
+					mmIn.Text = queries[0]
 				}
-				e.Metrics.IncSearchCache("embed", false)
-				v, err := e.Scheduler.EmbedInteractive(vecCtx, litellmModel, prof.QueryInstruct, q)
+				v, err := e.Scheduler.EmbedInteractiveMultimodal(vecCtx, litellmModel, prof.QueryInstruct, mmIn)
 				if err != nil {
 					embedErr = err
 					embedDurMs = int(time.Since(tEmb).Milliseconds())
 					return
 				}
-				e.embedCache.Set(embKey, v)
 				vecs = append(vecs, v)
+			} else {
+				for _, q := range queries {
+					embKey := ScopedCacheKey(req.ScopeHash, litellmModel, prof.QueryInstruct, q)
+					if cached, ok := e.embedCache.Get(embKey); ok {
+						e.Metrics.IncSearchCache("embed", true)
+						vecs = append(vecs, cached)
+						continue
+					}
+					e.Metrics.IncSearchCache("embed", false)
+					v, err := e.Scheduler.EmbedInteractive(vecCtx, litellmModel, prof.QueryInstruct, q)
+					if err != nil {
+						embedErr = err
+						embedDurMs = int(time.Since(tEmb).Milliseconds())
+						return
+					}
+					e.embedCache.Set(embKey, v)
+					vecs = append(vecs, v)
+				}
 			}
 			embedDurMs = int(time.Since(tEmb).Milliseconds())
 			if len(vecs) > 0 {
 				tVec := time.Now()
 				for _, qv := range vecs {
-					ids, vp, err := e.runVectorLeg(vecCtx, col, prof, qv, candLimit, nil, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, vecCands)
+					ids, vp, err := e.runVectorLeg(vecCtx, col, prof, qv, req.Modalities, allowedRecIDs, candLimit, nil, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, vecCands)
 					if err != nil {
 						vecErr = err
 						return
@@ -589,7 +723,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			}
 			execInfo.TimingEmbedMs = int(time.Since(tEmb).Milliseconds())
 			tVec := time.Now()
-			ids, vp, err := e.runVectorLeg(ctx, col, prof, sv, candLimit, req.SimilarTo, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, cands)
+			ids, vp, err := e.runVectorLeg(ctx, col, prof, sv, req.Modalities, allowedRecIDs, candLimit, req.SimilarTo, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, cands)
 			if err != nil {
 				return nil, fmt.Errorf("vector leg: %w", err)
 			}
@@ -678,7 +812,13 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	// --- Associative Graph Boost (HippoRAG 2 style 1-2 hop PPR over record_links in <2ms!) ---
 	if effGraph != nil && effGraph.Hops > 0 && len(ordered) > 0 {
 		tGraph := time.Now()
-		if err := e.applyGraphPPR(ctx, col, effGraph, req.MandatoryFilter, ordered, cands); err == nil {
+		var gErr error
+		if effGraph.CrossCollection && len(req.AuthorizedCollections) > 0 {
+			gErr = e.applyCrossCollectionPPR(ctx, col, effGraph, req.AuthorizedCollections, ordered, cands)
+		} else {
+			gErr = e.applyGraphPPR(ctx, col, effGraph, req.MandatoryFilter, ordered, cands)
+		}
+		if gErr == nil {
 			ordered = ordered[:0]
 			for _, c := range cands {
 				ordered = append(ordered, c)
@@ -696,34 +836,89 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	// --- Two-Phase PK Hydration (fetch TOASTed text & fields ONLY for top winners, not all 120-240 candidates!) ---
 	if len(ordered) > 0 {
 		hydrateN := limit
-		if req.GroupBy != nil || target == "records" {
+		if req.GroupBy != nil || target == "records" || req.MMRDiversity > 0 || req.MaxPerSource > 0 {
 			hydrateN = max(hydrateN, limit*3)
 		}
-		if activeJudge != nil && len(queries) > 0 && view != "ids_only" {
+		if len(lexOps.Phrases) > 0 || len(lexOps.Near) > 0 {
+			hydrateN = max(hydrateN, min(len(ordered), 80))
+		}
+		if activeJudge != nil && (len(queries) > 0 || queryImageDataURI != "") && view != "ids_only" {
 			jc := prof.JudgeMaxCand
 			if req.Judge != nil && req.Judge.MaxCandidates > 0 {
 				jc = min(req.Judge.MaxCandidates, prof.JudgeMaxCand)
 			}
 			hydrateN = max(hydrateN, jc)
 		}
+		if e.LTR != nil {
+			hydrateN = max(hydrateN, min(len(ordered), 30))
+		}
 		if hydrateN > len(ordered) {
 			hydrateN = len(ordered)
 		}
-		needText := view != "ids_only"
+		needText := view != "ids_only" || len(lexOps.Phrases) > 0 || len(lexOps.Near) > 0 || len(lexOps.Terms) > 0
 		if err := e.hydrateCandidates(ctx, col, ordered[:hydrateN], needText); err != nil {
 			return nil, fmt.Errorf("hydrate candidates: %w", err)
+		}
+
+		// Pillar 2: Exact "phrase" / NEAR/n verification & field-weighted title boost
+		if len(lexOps.Phrases) > 0 || len(lexOps.Near) > 0 {
+			filtered := make([]*candItem, 0, len(ordered))
+			for _, c := range ordered {
+				if !c.hydrated {
+					continue
+				}
+				tStr := ""
+				if c.title != nil {
+					tStr = *c.title
+				}
+				if MatchesLexicalOps(tStr, c.text, lexOps) {
+					filtered = append(filtered, c)
+				}
+			}
+			ordered = filtered
+		}
+		if len(lexOps.Terms) > 0 && len(ordered) > 0 {
+			for _, c := range ordered {
+				if !c.hydrated {
+					continue
+				}
+				tStr := ""
+				if c.title != nil {
+					tStr = *c.title
+				}
+				tc, bc, ep, boost := TitleAndLexicalBoost(tStr, c.text, lexOps)
+				c.titleCoverage = tc
+				c.bodyCoverage = bc
+				c.exactPhrase = ep
+				if boost > 0 {
+					c.rrfScore += boost
+					c.finalScore = c.rrfScore + c.graphBoost
+				}
+			}
+			sort.Slice(ordered, func(i, j int) bool {
+				if ordered[i].finalScore != ordered[j].finalScore {
+					return ordered[i].finalScore > ordered[j].finalScore
+				}
+				return ordered[i].recordID < ordered[j].recordID
+			})
 		}
 	}
 
 	// --- Pluggable Judge Stage (DB connections already released back to pool!) ---
-	if activeJudge != nil && len(ordered) > 0 && len(queries) > 0 && view != "ids_only" {
+	if activeJudge != nil && len(ordered) > 0 && (len(queries) > 0 || queryImageDataURI != "") && view != "ids_only" {
+		jQuery := "visual similarity"
+		if len(queries) > 0 {
+			jQuery = queries[0]
+		}
 		jReq := judge.ScoreRequest{
-			Query:         queries[0],
-			Criteria:      prof.JudgeCriteria,
-			Mode:          "relevance",
-			MaxCandidates: prof.JudgeMaxCand,
-			MaxTokens:     prof.JudgeMaxTokens,
-			DeadlineMs:    prof.JudgeDeadlineMs,
+			Query:             jQuery,
+			QueryImageDataURI: queryImageDataURI,
+			Criteria:          prof.JudgeCriteria,
+			Mode:              "relevance",
+			MaxCandidates:     prof.JudgeMaxCand,
+			MaxTokens:         prof.JudgeMaxTokens,
+			MaxImages:         8,
+			DeadlineMs:        prof.JudgeDeadlineMs,
 		}
 		if req.Judge != nil {
 			if req.Judge.Mode != "" {
@@ -746,16 +941,29 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		if len(judgeSlice) > jReq.MaxCandidates {
 			judgeSlice = judgeSlice[:jReq.MaxCandidates]
 		}
+		imagesAttached := 0
 		for _, c := range judgeSlice {
 			txt := c.text
 			if c.title != nil && *c.title != "" {
 				txt = *c.title + "\n" + txt
 			}
-			jReq.Candidates = append(jReq.Candidates, judge.Candidate{
+			cand := judge.Candidate{
 				Key:        c.key,
 				Text:       txt,
 				TokenCount: c.tokenCount,
-			})
+			}
+			// Pillar 1: Attach resized thumbnail for visual hits (bounded by MaxImages)
+			if e.MediaFetcher != nil && imagesAttached < jReq.MaxImages &&
+				(c.modality == "image" || c.modality == "pdf_page") &&
+				c.mediaURI != nil && *c.mediaURI != "" {
+				if fetched, ferr := e.MediaFetcher.Fetch(ctx, *c.mediaURI, "", ""); ferr == nil {
+					if norm, nmime, _, _, nerr := media.NormalizeImage(fetched.Data, fetched.MimeType, 768); nerr == nil {
+						cand.ImageDataURI = media.ToDataURI(nmime, norm)
+						imagesAttached++
+					}
+				}
+			}
+			jReq.Candidates = append(jReq.Candidates, cand)
 		}
 		tJudge := time.Now()
 		jResp, err := activeJudge.Score(ctx, jReq)
@@ -828,6 +1036,88 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		execInfo.Outcome = "unjudged"
 	}
 
+	// --- Pillar 5: Pure-Go Regularized LTR Scoring & Feature Logging (<0.1ms inference) ---
+	if e.LTR != nil && len(ordered) > 0 && view != "ids_only" {
+		wantLTR := req.UseLTR == nil || *req.UseLTR
+		var activeLTR *ltr.Model
+		if wantLTR {
+			if m, merr := e.LTR.GetActiveModel(ctx, col.ID, profileName); merr == nil && m != nil {
+				activeLTR = m
+			}
+		}
+		topN := min(len(ordered), 40)
+		var clickPriors map[string]float64
+		if activeLTR != nil {
+			extIDs := make([]string, 0, topN)
+			for _, c := range ordered[:topN] {
+				extIDs = append(extIDs, c.externalID)
+			}
+			clickPriors = e.LTR.LoadClickPriors(ctx, col.ID, extIDs)
+		}
+		now := time.Now().UTC()
+		logEntries := make([]ltr.LoggedCandidate, 0, min(len(ordered), 20))
+		for i, c := range ordered[:topN] {
+			jRaw, jProb := 0.0, 0.0
+			if c.judgeRaw != nil {
+				jRaw = *c.judgeRaw
+			}
+			if c.judgeProb != nil {
+				jProb = *c.judgeProb
+			}
+			prior := 0.0
+			if clickPriors != nil {
+				prior = clickPriors[c.externalID]
+			}
+			feats := ltr.ExtractFeatures(ltr.FeatureInput{
+				LexicalBM25:    c.lexBM25,
+				LexicalRank:    c.lexRank,
+				TitleCoverage:  c.titleCoverage,
+				BodyCoverage:   c.bodyCoverage,
+				ExactPhrase:    c.exactPhrase,
+				FP16Cosine:     c.fp16Cosine,
+				RRFScore:       c.rrfScore,
+				GraphBoost:     c.graphBoost,
+				JudgeRaw:       jRaw,
+				JudgeProb:      jProb,
+				OccurredAt:     c.occurredAt,
+				Now:            now,
+				Modality:       c.modality,
+				HasDerivedText: c.derivedText != nil && *c.derivedText != "",
+				TokenCount:     c.tokenCount,
+				ClickPrior:     prior,
+			})
+			if i < 20 {
+				logEntries = append(logEntries, ltr.LoggedCandidate{
+					RecordExternalID: c.externalID,
+					Position:         i + 1,
+					Features:         feats,
+				})
+			}
+			if activeLTR != nil {
+				sc := activeLTR.Score(feats)
+				c.ltrScore = &sc
+				c.finalScore = sc
+			}
+		}
+		if activeLTR != nil {
+			v := activeLTR.Version
+			execInfo.LTRModelVersion = &v
+			sort.Slice(ordered, func(i, j int) bool {
+				if ordered[i].finalScore != ordered[j].finalScore {
+					return ordered[i].finalScore > ordered[j].finalScore
+				}
+				return ordered[i].rrfScore > ordered[j].rrfScore
+			})
+		}
+		if len(logEntries) > 0 {
+			qText := ""
+			if len(queries) > 0 {
+				qText = queries[0]
+			}
+			e.LTR.LogSearchFeatures(ctx, searchID, col.ID, profileName, qText, logEntries)
+		}
+	}
+
 	// --- Optional group_by Collapse (e.g. conversation_id max_per_group: 1) ---
 	if req.GroupBy != nil && req.GroupBy.Field != "" {
 		maxPer := req.GroupBy.MaxPerGroup
@@ -865,6 +1155,11 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		ordered = dedup
 	}
 
+	// --- Pillar 4: MMR Diversity & max_per_source Cap ---
+	if (req.MMRDiversity > 0 || req.MaxPerSource > 0) && len(ordered) > 1 {
+		ordered = e.applyMMRDiversity(ctx, col, ordered, limit, req.MMRDiversity, req.MaxPerSource)
+	}
+
 	totalEst := len(ordered)
 	if len(ordered) > limit {
 		ordered = ordered[:limit]
@@ -872,6 +1167,9 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	if len(ordered) > 0 {
 		if err := e.hydrateCandidates(ctx, col, ordered, view != "ids_only"); err != nil {
 			return nil, fmt.Errorf("hydrate final hits: %w", err)
+		}
+		if req.ExpandNeighbors > 0 && view != "ids_only" {
+			_ = e.expandHitNeighbors(ctx, col, ordered, req.ExpandNeighbors)
 		}
 	}
 	if len(ordered) == 0 && !execInfo.Degraded {
@@ -885,17 +1183,33 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		highlightQ = queries[0]
 	}
 	for _, c := range ordered {
+		colName := c.collectionName
+		if colName == "" {
+			colName = col.Name
+		}
+		mod := c.modality
+		if mod == "" {
+			mod = "text"
+		}
 		h := Hit{
+			Collection:       colName,
 			RecordExternalID: c.externalID,
 			Version:          c.version,
 			Score:            c.finalScore,
 			JudgeProb:        c.judgeProb,
+			Modality:         mod,
+			Citation:         buildVersionedCitation(colName, c.externalID, c.version, c.chunkID),
+			FieldMatches:     fuzzyMatches[c.recordID],
 		}
 		if view != "ids_only" {
 			h.ChunkID = c.chunkID
 			h.Title = c.title
 			h.Fields = c.fields
 			h.Provenance = c.provenance
+			h.MediaURI = c.mediaURI
+			h.MediaMime = c.mediaMime
+			h.Locator = c.locator
+			h.ExpandedChunks = c.expandedChunks
 			snip := makeSnippet(c.text, highlightQ, 240)
 			h.Snippet = &snip
 		}
@@ -908,6 +1222,11 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				JudgeRaw:     c.judgeRaw,
 				JudgeProb:    c.judgeProb,
 				DecisionType: c.decisionType,
+				LTRScore:     c.ltrScore,
+			}
+			if c.titleCoverage > 0 {
+				tc := c.titleCoverage
+				ex.TitleCoverage = &tc
 			}
 			if c.hasLex {
 				r := c.lexRank
@@ -932,6 +1251,11 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		hits = append(hits, h)
 	}
 
+	var stance *StanceSummary
+	if req.Stance {
+		stance = computeStanceSummary(ordered)
+	}
+
 	// --- Explicit-Domain Facets (with max 2 disjunctive refinements) ---
 	var facets map[string]FacetResult
 	if len(req.Facets) > 0 {
@@ -948,6 +1272,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	return &Response{
 		Hits:          hits,
 		Facets:        facets,
+		Stance:        stance,
 		TotalEstimate: &totalEst,
 		Execution:     execInfo,
 	}, nil
@@ -957,6 +1282,8 @@ func (e *Engine) runLexicalLeg(
 	ctx context.Context,
 	col *db.Collection,
 	target, query string,
+	modalities []string,
+	allowedRecIDs []int64,
 	candLimit int,
 	mandatoryFilter *filter.Node,
 	rootFilter *filter.Node,
@@ -977,6 +1304,21 @@ func (e *Engine) runLexicalLeg(
 		return nil, err
 	}
 	args := append([]any{query}, compiled.Args...)
+	modWhere := ""
+	if len(modalities) > 0 {
+		p := fmt.Sprintf("$%d", len(args)+1)
+		args = append(args, modalities)
+		if target == "records" {
+			modWhere += fmt.Sprintf(" AND r.media_modalities && %s::text[]", p)
+		} else {
+			modWhere += fmt.Sprintf(" AND p.modality = ANY(%s::text[])", p)
+		}
+	}
+	if len(allowedRecIDs) > 0 {
+		p := fmt.Sprintf("$%d", len(args)+1)
+		args = append(args, allowedRecIDs)
+		modWhere += fmt.Sprintf(" AND r.id = ANY(%s::bigint[])", p)
+	}
 
 	// CRITICAL pg_textsearch optimization: SELECT the exact same `<@>` expression as ORDER BY
 	// (NO unary minus in SQL!) and omit TOASTed body/chunk_text/fields so Postgres reuses the
@@ -987,18 +1329,18 @@ func (e *Engine) runLexicalLeg(
 			SELECT r.id, 0::bigint, r.external_id, r.version, COALESCE(r.group_key,''), r.occurred_at,
 			       r.body <@> to_bm25query($1, '%s') AS neg_bm25
 			FROM %s r
-			WHERE NOT r.deleted AND r.body IS NOT NULL AND (%s)
+			WHERE NOT r.deleted AND r.body IS NOT NULL AND (%s)%s
 			ORDER BY r.body <@> to_bm25query($1, '%s')
-			LIMIT %d`, col.RecordsBM25Idx(), col.RecordsTable(), compiled.SQL, col.RecordsBM25Idx(), candLimit)
+			LIMIT %d`, col.RecordsBM25Idx(), col.RecordsTable(), compiled.SQL, modWhere, col.RecordsBM25Idx(), candLimit)
 	} else {
 		q = fmt.Sprintf(`
 			SELECT r.id, p.id, r.external_id, r.version, COALESCE(r.group_key,''), r.occurred_at,
 			       p.chunk_text <@> to_bm25query($1, '%s') AS neg_bm25
 			FROM %s p
 			JOIN %s r ON r.id = p.record_id
-			WHERE NOT r.deleted AND (%s)
+			WHERE NOT r.deleted AND (%s)%s
 			ORDER BY p.chunk_text <@> to_bm25query($1, '%s')
-			LIMIT %d`, col.PassagesBM25Idx(), col.PassagesTable(), col.RecordsTable(), compiled.SQL, col.PassagesBM25Idx(), candLimit)
+			LIMIT %d`, col.PassagesBM25Idx(), col.PassagesTable(), col.RecordsTable(), compiled.SQL, modWhere, col.PassagesBM25Idx(), candLimit)
 	}
 
 	rows, err := tx.Query(ctx, q, args...)
@@ -1049,6 +1391,8 @@ func (e *Engine) runVectorLeg(
 	col *db.Collection,
 	prof db.QueryProfile,
 	queryVec []float32,
+	modalities []string,
+	allowedRecIDs []int64,
 	candLimit int,
 	sim *SimilarToSpec,
 	mandatoryFilter *filter.Node,
@@ -1064,19 +1408,33 @@ func (e *Engine) runVectorLeg(
 
 	bitsStr := ingest.BinaryQuantize(queryVec)
 	hv := pgvector.NewHalfVector(queryVec)
+	vecDim := len(queryVec)
+	if vecDim <= 0 {
+		vecDim = 1024
+	}
 	depth := prof.BinaryDepth
 	if depth <= 0 {
 		depth = 160
 	}
 
-	// Exclude self for similar_to if requested
+	// Exclude self for similar_to and push down modality & mandatory fuzzy filter record_ids into passage_bits
 	extraWhere := ""
 	extraArgs := []any{}
 	if sim != nil && sim.ExcludeSelf {
 		compiled.NeedsRecordsJoin = true
-		p := fmt.Sprintf("$%d", 4+len(compiled.Args))
-		extraWhere = fmt.Sprintf(" AND r.external_id != %s", p)
+		p := fmt.Sprintf("$%d", 4+len(compiled.Args)+len(extraArgs))
+		extraWhere += fmt.Sprintf(" AND r.external_id != %s", p)
 		extraArgs = append(extraArgs, sim.RecordExternalID)
+	}
+	if len(modalities) > 0 {
+		p := fmt.Sprintf("$%d", 4+len(compiled.Args)+len(extraArgs))
+		extraWhere += fmt.Sprintf(" AND b.modality = ANY(%s::text[])", p)
+		extraArgs = append(extraArgs, modalities)
+	}
+	if len(allowedRecIDs) > 0 {
+		p := fmt.Sprintf("$%d", 4+len(compiled.Args)+len(extraArgs))
+		extraWhere += fmt.Sprintf(" AND b.record_id = ANY(%s::bigint[])", p)
+		extraArgs = append(extraArgs, allowedRecIDs)
 	}
 
 	// M0 Winner: Physically split passage_bits (fits in shared_buffers) -> PK rescore on passage_vectors!
@@ -1091,7 +1449,7 @@ func (e *Engine) runVectorLeg(
 			SELECT b.passage_id, b.record_id
 			%s
 			WHERE (%s)%s
-			ORDER BY b.bits <~> $1::bit(1024)
+			ORDER BY b.bits <~> $1::bit(%d)
 			LIMIT $3
 		),
 		rescored AS (
@@ -1106,7 +1464,7 @@ func (e *Engine) runVectorLeg(
 		JOIN %s r ON r.id = rs.record_id
 		WHERE NOT r.deleted
 		ORDER BY rs.cosine DESC`,
-		fromBits, compiled.SQL, extraWhere,
+		fromBits, compiled.SQL, extraWhere, vecDim,
 		col.VectorsTable(), col.ActiveGeneration, candLimit,
 		col.RecordsTable(),
 	)
@@ -1206,10 +1564,17 @@ func (e *Engine) hydrateCandidates(ctx context.Context, col *db.Collection, item
 	rRows.Close()
 
 	type pasMeta struct {
-		chunkID    *string
-		text       string
-		tokenCount int
-		provenance map[string]string
+		setID       int64
+		chunkIndex  int
+		chunkID     *string
+		text        string
+		tokenCount  int
+		provenance  map[string]string
+		modality    string
+		mediaURI    *string
+		mediaMime   *string
+		derivedText *string
+		locator     map[string]string
 	}
 	pasMap := make(map[int64]pasMeta, len(pasIDSet))
 	if len(pasIDSet) > 0 {
@@ -1222,22 +1587,31 @@ func (e *Engine) hydrateCandidates(ctx context.Context, col *db.Collection, item
 			textCol = "chunk_text"
 		}
 		pRows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
-			SELECT id, chunk_id, %s, token_count, provenance
+			SELECT id, set_id, chunk_index, chunk_id, %s, token_count, provenance,
+			       COALESCE(modality, 'text'), media_uri, media_mime, derived_text, locator
 			FROM %s
 			WHERE id = ANY($1)`, textCol, col.PassagesTable()), pasIDs)
 		if err != nil {
 			return err
 		}
 		for pRows.Next() {
-			var id int64
-			var chunkID *string
-			var txt string
-			var tokCnt int
-			var provRaw []byte
-			if err := pRows.Scan(&id, &chunkID, &txt, &tokCnt, &provRaw); err == nil {
+			var id, setID int64
+			var chunkIdx, tokCnt int
+			var chunkID, mediaURI, mediaMime, derivedText *string
+			var txt, mod string
+			var provRaw, locRaw []byte
+			if err := pRows.Scan(&id, &setID, &chunkIdx, &chunkID, &txt, &tokCnt, &provRaw, &mod, &mediaURI, &mediaMime, &derivedText, &locRaw); err == nil {
 				prov := map[string]string{}
 				_ = json.Unmarshal(provRaw, &prov)
-				pasMap[id] = pasMeta{chunkID: chunkID, text: txt, tokenCount: tokCnt, provenance: prov}
+				loc := map[string]string{}
+				if len(locRaw) > 0 {
+					_ = json.Unmarshal(locRaw, &loc)
+				}
+				pasMap[id] = pasMeta{
+					setID: setID, chunkIndex: chunkIdx, chunkID: chunkID, text: txt,
+					tokenCount: tokCnt, provenance: prov, modality: mod,
+					mediaURI: mediaURI, mediaMime: mediaMime, derivedText: derivedText, locator: loc,
+				}
 			}
 		}
 		pRows.Close()
@@ -1252,6 +1626,9 @@ func (e *Engine) hydrateCandidates(ctx context.Context, col *db.Collection, item
 			c.fields = rm.fields
 			if c.passageID == 0 {
 				c.text = rm.body
+				if c.modality == "" {
+					c.modality = "text"
+				}
 				if c.provenance == nil {
 					c.provenance = map[string]string{}
 				}
@@ -1259,15 +1636,97 @@ func (e *Engine) hydrateCandidates(ctx context.Context, col *db.Collection, item
 		}
 		if c.passageID > 0 {
 			if pm, ok := pasMap[c.passageID]; ok {
+				c.setID = pm.setID
+				c.chunkIndex = pm.chunkIndex
 				c.chunkID = pm.chunkID
 				c.text = pm.text
 				c.tokenCount = pm.tokenCount
 				c.provenance = pm.provenance
+				c.modality = pm.modality
+				c.mediaURI = pm.mediaURI
+				c.mediaMime = pm.mediaMime
+				c.derivedText = pm.derivedText
+				c.locator = pm.locator
 			}
 		}
 		c.hydrated = true
 	}
 	return nil
+}
+
+// prepareQueryMedia validates, fetches (via SSRF-safe MediaFetcher), and normalizes query_media attachments
+// for multimodal embedding & VL reranking.
+func (e *Engine) prepareQueryMedia(ctx context.Context, items []QueryMediaInput) (*worker.EmbedInput, string, error) {
+	if len(items) == 0 {
+		return nil, "", nil
+	}
+	in := &worker.EmbedInput{}
+	var firstImageURI string
+	for _, m := range items {
+		var data []byte
+		mimeType := strings.TrimSpace(m.MimeType)
+		if m.DataBase64 != "" {
+			raw := m.DataBase64
+			if strings.HasPrefix(raw, "data:") {
+				if idx := strings.Index(raw, ","); idx > 0 {
+					meta := raw[5:idx]
+					if semi := strings.Index(meta, ";"); semi > 0 && mimeType == "" {
+						mimeType = meta[:semi]
+					}
+					raw = raw[idx+1:]
+				}
+			}
+			decoded, err := base64.StdEncoding.DecodeString(raw)
+			if err != nil {
+				return nil, "", fmt.Errorf("query_media invalid data_base64: %w", err)
+			}
+			data = decoded
+		} else if m.URI != "" {
+			if e.MediaFetcher == nil {
+				return nil, "", fmt.Errorf("media fetcher not configured for query_media URI")
+			}
+			fetched, err := e.MediaFetcher.Fetch(ctx, m.URI, mimeType, "")
+			if err != nil {
+				return nil, "", err
+			}
+			data = fetched.Data
+			if mimeType == "" {
+				mimeType = fetched.MimeType
+			}
+		} else {
+			continue
+		}
+		mod := media.InferModality(mimeType, "")
+		switch mod {
+		case "image", "pdf_page":
+			norm, nmime, _, _, err := media.NormalizeImage(data, mimeType, 1024)
+			if err != nil {
+				return nil, "", fmt.Errorf("query_media normalize image: %w", err)
+			}
+			uri := media.ToDataURI(nmime, norm)
+			if in.ImageDataURI == "" {
+				in.ImageDataURI = uri
+			}
+			if firstImageURI == "" {
+				firstImageURI = uri
+			}
+		case "audio_segment":
+			if mimeType == "" {
+				mimeType = "audio/wav"
+			}
+			if in.AudioDataURI == "" {
+				in.AudioDataURI = media.ToDataURI(mimeType, data)
+			}
+		case "video_segment":
+			if mimeType == "" {
+				mimeType = "video/mp4"
+			}
+			if in.VideoDataURI == "" {
+				in.VideoDataURI = media.ToDataURI(mimeType, data)
+			}
+		}
+	}
+	return in, firstImageURI, nil
 }
 
 func (e *Engine) loadSimilarVector(ctx context.Context, col *db.Collection, externalID string, mandatoryFilter *filter.Node) ([]float32, error) {
@@ -1437,6 +1896,8 @@ func (e *Engine) searchSortedRecords(
 	mandatoryFilter *filter.Node,
 	rootFilter *filter.Node,
 	queries []string,
+	allowedRecIDs []int64,
+	fuzzyMatches map[int64][]FieldMatch,
 	limit int,
 	view string,
 	execInfo Execution,
@@ -1461,6 +1922,12 @@ func (e *Engine) searchSortedRecords(
 	}
 	args := append([]any{}, compiled.Args...)
 	whereParts := []string{"NOT r.deleted", "(" + compiled.SQL + ")"}
+
+	if len(allowedRecIDs) > 0 {
+		p := fmt.Sprintf("$%d", len(args)+1)
+		args = append(args, allowedRecIDs)
+		whereParts = append(whereParts, fmt.Sprintf("r.id = ANY(%s::bigint[])", p))
+	}
 
 	if len(queries) > 0 {
 		p := fmt.Sprintf("$%d", len(args)+1)
@@ -1533,7 +2000,15 @@ func (e *Engine) searchSortedRecords(
 		}
 		flds := map[string]string{}
 		_ = json.Unmarshal(fieldsRaw, &flds)
-		h := Hit{RecordExternalID: extID, Version: ver, Score: 1.0}
+		h := Hit{
+			Collection:       col.Name,
+			RecordExternalID: extID,
+			Version:          ver,
+			Score:            1.0,
+			Modality:         "text",
+			Citation:         buildVersionedCitation(col.Name, extID, ver, nil),
+			FieldMatches:     fuzzyMatches[id],
+		}
 		if view != "ids_only" {
 			h.Title = title
 			h.Fields = flds

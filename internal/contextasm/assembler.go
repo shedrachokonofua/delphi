@@ -34,7 +34,11 @@ type AncestorItem struct {
 type ChunkItem struct {
 	ChunkID    string            `json:"chunk_id"`
 	ChunkIndex int               `json:"chunk_index"`
+	Modality   string            `json:"modality,omitempty"`
 	Text       string            `json:"text"`
+	MediaURI   *string           `json:"media_uri,omitempty"`
+	MediaMime  *string           `json:"media_mime,omitempty"`
+	Locator    map[string]any    `json:"locator,omitempty"`
 	TokenCount int               `json:"token_count"`
 	Provenance map[string]string `json:"provenance,omitempty"`
 	IsCenter   bool              `json:"is_center"`
@@ -167,7 +171,7 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 		hi := centerIdx + neighbors
 
 		rows, err := a.Store.Pool.Query(ctx, fmt.Sprintf(`
-			SELECT chunk_id, chunk_index, chunk_text, token_count, provenance
+			SELECT chunk_id, chunk_index, COALESCE(modality,'text'), chunk_text, media_uri, media_mime, locator, token_count, provenance
 			FROM %s
 			WHERE set_id = $1 AND chunk_index >= $2 AND chunk_index <= $3
 			ORDER BY chunk_index ASC`, col.PassagesTable()),
@@ -178,10 +182,11 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 		defer rows.Close()
 
 		for rows.Next() {
-			var cid, txt string
+			var cid, mod, txt string
 			var cidx, tok int
-			var provRaw []byte
-			if err := rows.Scan(&cid, &cidx, &txt, &tok, &provRaw); err != nil {
+			var mURI, mMime *string
+			var locRaw, provRaw []byte
+			if err := rows.Scan(&cid, &cidx, &mod, &txt, &mURI, &mMime, &locRaw, &tok, &provRaw); err != nil {
 				return nil, err
 			}
 			if len(chunks) > 0 && usedTokens+tok > maxTokens {
@@ -191,10 +196,18 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 			usedTokens += tok
 			prov := map[string]string{}
 			_ = json.Unmarshal(provRaw, &prov)
+			var loc map[string]any
+			if len(locRaw) > 2 {
+				_ = json.Unmarshal(locRaw, &loc)
+			}
 			chunks = append(chunks, ChunkItem{
 				ChunkID:    cid,
 				ChunkIndex: cidx,
+				Modality:   mod,
 				Text:       txt,
+				MediaURI:   mURI,
+				MediaMime:  mMime,
+				Locator:    loc,
 				TokenCount: tok,
 				Provenance: prov,
 				IsCenter:   cidx == centerIdx,

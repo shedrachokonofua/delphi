@@ -13,20 +13,24 @@ import (
 
 // Candidate is one passage/record submitted to a Judge.
 type Candidate struct {
-	Key        string
-	Text       string
-	TokenCount int
+	Key          string
+	Text         string
+	TokenCount   int
+	Modality     string
+	ImageDataURI string
 }
 
 // ScoreRequest configures one Judge scoring call with hard resource budgets (first limit hit wins).
 type ScoreRequest struct {
-	Query         string
-	Criteria      string
-	Mode          string // relevance | answerability | rubric
-	Candidates    []Candidate
-	MaxCandidates int
-	MaxTokens     int
-	DeadlineMs    int
+	Query             string
+	QueryImageDataURI string
+	Criteria          string
+	Mode              string // relevance | answerability | rubric
+	Candidates        []Candidate
+	MaxCandidates     int
+	MaxTokens         int
+	MaxImages         int
+	DeadlineMs        int
 }
 
 // ScoreItem holds the honest judge output for one candidate.
@@ -140,9 +144,16 @@ func (j *LocalRerankJudge) Score(ctx context.Context, req ScoreRequest) (*ScoreR
 		queryStr = fmt.Sprintf("Instruct: %s\nQuery: %s", strings.TrimSpace(req.Criteria), req.Query)
 	}
 
+	maxImages := req.MaxImages
+	if maxImages <= 0 {
+		maxImages = 8
+	}
+
 	budgeted := make([]Candidate, 0, min(len(req.Candidates), maxCand))
-	docs := make([]string, 0, min(len(req.Candidates), maxCand))
+	docs := make([]any, 0, min(len(req.Candidates), maxCand))
 	usedTokens := 0
+	usedImages := 0
+	hasMM := req.QueryImageDataURI != ""
 	for _, c := range req.Candidates {
 		if len(budgeted) >= maxCand {
 			break
@@ -156,7 +167,26 @@ func (j *LocalRerankJudge) Score(ctx context.Context, req ScoreRequest) (*ScoreR
 		}
 		usedTokens += ct
 		budgeted = append(budgeted, c)
-		docs = append(docs, c.Text)
+		if c.ImageDataURI != "" && usedImages < maxImages {
+			hasMM = true
+			usedImages++
+			docObj := map[string]any{"image": c.ImageDataURI}
+			if strings.TrimSpace(c.Text) != "" {
+				docObj["text"] = c.Text
+			}
+			docs = append(docs, docObj)
+		} else {
+			docs = append(docs, c.Text)
+		}
+	}
+
+	var queryPayload any = queryStr
+	if hasMM && req.QueryImageDataURI != "" {
+		qObj := map[string]any{"image": req.QueryImageDataURI}
+		if strings.TrimSpace(queryStr) != "" {
+			qObj["text"] = queryStr
+		}
+		queryPayload = qObj
 	}
 
 	jctx, cancel := context.WithTimeout(ctx, time.Duration(deadlineMs)*time.Millisecond)
@@ -164,7 +194,7 @@ func (j *LocalRerankJudge) Score(ctx context.Context, req ScoreRequest) (*ScoreR
 
 	payload, _ := json.Marshal(map[string]any{
 		"model":     j.Model,
-		"query":     queryStr,
+		"query":     queryPayload,
 		"documents": docs,
 	})
 	httpReq, err := http.NewRequestWithContext(jctx, http.MethodPost, j.BaseURL+"/v1/rerank", bytes.NewReader(payload))

@@ -169,6 +169,19 @@
           "is_center": {
             "type": "boolean"
           },
+          "locator": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "media_mime": {
+            "type": "string"
+          },
+          "media_uri": {
+            "type": "string"
+          },
+          "modality": {
+            "type": "string"
+          },
           "provenance": {
             "additionalProperties": {
               "type": "string"
@@ -245,6 +258,9 @@
           "egress_allowed": {
             "type": "boolean"
           },
+          "enrichment": {
+            "$ref": "#/components/schemas/EnrichmentConfig"
+          },
           "epoch_seq": {
             "type": "string"
           },
@@ -269,6 +285,16 @@
           },
           "source_epoch": {
             "type": "string"
+          },
+          "synonyms": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "nullable": true,
+              "type": "array"
+            },
+            "type": "object"
           },
           "trust_domain": {
             "type": "string"
@@ -434,6 +460,37 @@
         ],
         "type": "object"
       },
+      "DeleteFieldEntityResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/DeleteFieldEntityResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "canonical_id": {
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "field_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "field_name",
+          "canonical_id",
+          "deleted"
+        ],
+        "type": "object"
+      },
       "DeleteGenerationResult": {
         "additionalProperties": false,
         "properties": {
@@ -590,6 +647,28 @@
           "prefix",
           "deleted"
         ],
+        "type": "object"
+      },
+      "EnrichmentConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "asr_model": {
+            "type": "string"
+          },
+          "auto_caption_images": {
+            "type": "boolean"
+          },
+          "auto_transcribe_audio": {
+            "type": "boolean"
+          },
+          "max_media_per_record": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "vision_model": {
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "ErrorDetail": {
@@ -771,10 +850,17 @@
           "freshness": {
             "$ref": "#/components/schemas/FreshnessInfo"
           },
+          "fuzzy": {
+            "$ref": "#/components/schemas/FuzzyExecutionDTO"
+          },
           "generation_id": {
             "type": "string"
           },
           "judged_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ltr_model_version": {
             "format": "int64",
             "type": "integer"
           },
@@ -834,6 +920,31 @@
           "generation_id",
           "freshness",
           "timing_ms"
+        ],
+        "type": "object"
+      },
+      "ExpandedChunkDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "chunk_id": {
+            "type": "string"
+          },
+          "chunk_index": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "modality": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "chunk_id",
+          "chunk_index",
+          "modality",
+          "text"
         ],
         "type": "object"
       },
@@ -1150,7 +1261,9 @@
               "skip",
               "dismiss",
               "thumbs_up",
-              "thumbs_down"
+              "thumbs_down",
+              "cite",
+              "context_open"
             ],
             "type": "string"
           },
@@ -1218,6 +1331,9 @@
           "filterable": {
             "type": "boolean"
           },
+          "fuzzy": {
+            "$ref": "#/components/schemas/FuzzyFieldConfig"
+          },
           "slot": {
             "type": "string"
           },
@@ -1230,6 +1346,321 @@
         },
         "required": [
           "type"
+        ],
+        "type": "object"
+      },
+      "FieldEntityInputDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "nullable": true,
+            "type": "array"
+          },
+          "canonical_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "display_value": {
+            "type": "string"
+          },
+          "field_name": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "field_name",
+          "canonical_id",
+          "aliases"
+        ],
+        "type": "object"
+      },
+      "FieldFilterInput": {
+        "additionalProperties": false,
+        "properties": {
+          "case_fold": {
+            "description": "Override field case-folding behavior.",
+            "type": "boolean"
+          },
+          "field": {
+            "description": "Target declared field name (e.g. sender_aliases).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "match_mode": {
+            "description": "Optional low-level match strategy override.",
+            "enum": [
+              "auto",
+              "exact",
+              "prefix",
+              "substring",
+              "trigram"
+            ],
+            "type": "string"
+          },
+          "max_candidates": {
+            "description": "Bounded candidate cap for index scan (default 500, max 5000).",
+            "format": "int64",
+            "maximum": 5000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "op": {
+            "description": "Match operator (defaults to fuzzy).",
+            "enum": [
+              "fuzzy",
+              "exact",
+              "prefix",
+              "substring"
+            ],
+            "type": "string"
+          },
+          "strip_accents": {
+            "description": "Override field Unicode accent/diacritic stripping.",
+            "type": "boolean"
+          },
+          "threshold": {
+            "description": "Optional pg_trgm similarity threshold (defaults to field config or 0.35).",
+            "format": "double",
+            "maximum": 1,
+            "minimum": 0.05,
+            "type": "number"
+          },
+          "value": {
+            "description": "Value or alias to match.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "value"
+        ],
+        "type": "object"
+      },
+      "FieldMatchDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "canonical_id": {
+            "type": "string"
+          },
+          "field": {
+            "type": "string"
+          },
+          "match_type": {
+            "enum": [
+              "exact",
+              "prefix",
+              "substring",
+              "trigram",
+              "canonical_alias"
+            ],
+            "type": "string"
+          },
+          "matched_value": {
+            "type": "string"
+          },
+          "similarity": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "field",
+          "matched_value",
+          "similarity",
+          "match_type"
+        ],
+        "type": "object"
+      },
+      "FieldMatchItemDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "canonical_id": {
+            "type": "string"
+          },
+          "display_value": {
+            "type": "string"
+          },
+          "match_type": {
+            "type": "string"
+          },
+          "normalized_value": {
+            "type": "string"
+          },
+          "record_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "similarity": {
+            "format": "double",
+            "type": "number"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "normalized_value",
+          "similarity",
+          "match_type",
+          "record_count"
+        ],
+        "type": "object"
+      },
+      "FieldMatchRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/FieldMatchRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "case_fold": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "description": "Deterministic pagination cursor returned by a previous call.",
+            "type": "string"
+          },
+          "deduplicate": {
+            "description": "Collapse multiple matching aliases per canonical entity ID (or normalized value).",
+            "type": "boolean"
+          },
+          "filter": {
+            "description": "Optional record-level filter expression; mutually exclusive with where.",
+            "type": "string"
+          },
+          "limit": {
+            "format": "int64",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "match_mode": {
+            "enum": [
+              "auto",
+              "exact",
+              "prefix",
+              "substring",
+              "trigram"
+            ],
+            "type": "string"
+          },
+          "max_candidates": {
+            "format": "int64",
+            "maximum": 5000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "Prefix, substring, exact, or fuzzy text to match against the field.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "strip_accents": {
+            "type": "boolean"
+          },
+          "threshold": {
+            "format": "double",
+            "maximum": 1,
+            "minimum": 0.05,
+            "type": "number"
+          },
+          "where": {
+            "$ref": "#/components/schemas/FilterNode",
+            "description": "Optional structured record-level filter AST; mutually exclusive with filter."
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "FieldMatchResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/FieldMatchResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "fallback_used": {
+            "type": "string"
+          },
+          "field": {
+            "type": "string"
+          },
+          "matches": {
+            "items": {
+              "$ref": "#/components/schemas/FieldMatchItemDTO"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
+          },
+          "normalized_query": {
+            "type": "string"
+          },
+          "timing_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total_candidates": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "field",
+          "normalized_query",
+          "matches",
+          "total_candidates",
+          "timing_ms"
+        ],
+        "type": "object"
+      },
+      "FieldTermInput": {
+        "additionalProperties": false,
+        "properties": {
+          "canonical_id": {
+            "type": "string"
+          },
+          "field": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "value": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "value"
         ],
         "type": "object"
       },
@@ -1307,6 +1738,11 @@
             "nullable": true,
             "type": "array"
           },
+          "threshold": {
+            "description": "Optional pg_trgm similarity threshold (0.05..1.0) for fuzzy operator.",
+            "format": "double",
+            "type": "number"
+          },
           "time_value": {
             "description": "UTC RFC 3339 timestamp operand.",
             "format": "date-time",
@@ -1335,6 +1771,58 @@
           "pending_embed_jobs",
           "generation_coverage"
         ],
+        "type": "object"
+      },
+      "FuzzyExecutionDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "fallback_used": {
+            "type": "string"
+          },
+          "resolved_entities": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "timing_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "timing_ms",
+          "candidate_count",
+          "resolved_entities"
+        ],
+        "type": "object"
+      },
+      "FuzzyFieldConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "canonical_field": {
+            "type": "string"
+          },
+          "case_fold": {
+            "type": "boolean"
+          },
+          "default_threshold": {
+            "format": "double",
+            "type": "number"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "max_candidates": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "strip_accents": {
+            "type": "boolean"
+          }
+        },
         "type": "object"
       },
       "GenerationResult": {
@@ -1563,6 +2051,9 @@
             "format": "double",
             "type": "number"
           },
+          "cross_collection": {
+            "type": "boolean"
+          },
           "hops": {
             "format": "int64",
             "maximum": 2,
@@ -1625,7 +2116,15 @@
             "format": "int64",
             "type": "integer"
           },
+          "ltr_score": {
+            "format": "double",
+            "type": "number"
+          },
           "rrf_score": {
+            "format": "double",
+            "type": "number"
+          },
+          "title_coverage": {
             "format": "double",
             "type": "number"
           },
@@ -1717,6 +2216,88 @@
         },
         "type": "object"
       },
+      "LTRModelDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/LTRModelDTO.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "baseline_ndcg_at_10": {
+            "format": "double",
+            "type": "number"
+          },
+          "bias": {
+            "format": "double",
+            "type": "number"
+          },
+          "candidate_ndcg_at_10": {
+            "format": "double",
+            "type": "number"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "feature_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "notes": {
+            "type": "string"
+          },
+          "profile_name": {
+            "type": "string"
+          },
+          "source_counts": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "status": {
+            "enum": [
+              "candidate",
+              "active",
+              "retired",
+              "rejected"
+            ],
+            "type": "string"
+          },
+          "training_pairs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "version": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "weights": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "profile_name",
+          "version",
+          "status",
+          "feature_names",
+          "weights",
+          "bias",
+          "training_pairs",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "ListCollectionsResult": {
         "additionalProperties": false,
         "properties": {
@@ -1783,6 +2364,28 @@
         ],
         "type": "object"
       },
+      "ListLTRModelsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ListLTRModelsResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/LTRModelDTO"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "models"
+        ],
+        "type": "object"
+      },
       "ListNamespaceGrantsResult": {
         "additionalProperties": false,
         "properties": {
@@ -1811,8 +2414,43 @@
           "caption": {
             "type": "string"
           },
+          "duration_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "enrich": {
+            "enum": [
+              "auto",
+              "never",
+              "force"
+            ],
+            "type": "string"
+          },
+          "height": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "media_id": {
+            "type": "string"
+          },
           "mime_type": {
             "minLength": 1,
+            "type": "string"
+          },
+          "modality": {
+            "enum": [
+              "image",
+              "pdf_page",
+              "audio_segment",
+              "video_segment"
+            ],
+            "type": "string"
+          },
+          "page_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sha256": {
             "type": "string"
           },
           "transcript": {
@@ -1821,6 +2459,10 @@
           "uri": {
             "minLength": 1,
             "type": "string"
+          },
+          "width": {
+            "format": "int64",
+            "type": "integer"
           }
         },
         "required": [
@@ -1881,6 +2523,21 @@
           "permission",
           "max_egress_allowed"
         ],
+        "type": "object"
+      },
+      "QueryMediaInput": {
+        "additionalProperties": false,
+        "properties": {
+          "data_base64": {
+            "type": "string"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "QueryProfile": {
@@ -1986,6 +2643,14 @@
             "maximum": 1,
             "minimum": 0,
             "type": "number"
+          },
+          "modalities": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "nullable": true,
+            "type": "array"
           },
           "negative_external_ids": {
             "items": {
@@ -2359,6 +3024,14 @@
             "minLength": 1,
             "type": "string"
           },
+          "field_terms": {
+            "description": "Optional multivalued searchable field values / aliases with canonical entity IDs.",
+            "items": {
+              "$ref": "#/components/schemas/FieldTermInput"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "fields": {
             "additionalProperties": {
               "type": "string"
@@ -2532,12 +3205,12 @@
         },
         "type": "object"
       },
-      "RedriveIngestDLQResponse": {
+      "RedriveIngestDLQResult": {
         "additionalProperties": false,
         "properties": {
           "$schema": {
             "description": "A URL to the JSON Schema for this object.",
-            "example": "https://example.com/schemas/RedriveIngestDLQResponse.json",
+            "example": "https://example.com/schemas/RedriveIngestDLQResult.json",
             "format": "uri",
             "readOnly": true,
             "type": "string"
@@ -2763,6 +3436,9 @@
             },
             "type": "array"
           },
+          "exhaustive": {
+            "type": "boolean"
+          },
           "row_count": {
             "format": "int64",
             "type": "integer"
@@ -2786,6 +3462,7 @@
           "rows",
           "row_count",
           "truncated",
+          "exhaustive",
           "timing_ms"
         ],
         "type": "object"
@@ -2888,8 +3565,28 @@
           "chunk_id": {
             "type": "string"
           },
+          "citation": {
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "expanded_chunks": {
+            "items": {
+              "$ref": "#/components/schemas/ExpandedChunkDTO"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "explain": {
             "$ref": "#/components/schemas/HitExplain"
+          },
+          "field_matches": {
+            "items": {
+              "$ref": "#/components/schemas/FieldMatchDTO"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "fields": {
             "additionalProperties": {
@@ -2900,6 +3597,21 @@
           "judge_prob": {
             "format": "double",
             "type": "number"
+          },
+          "locator": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "media_mime": {
+            "type": "string"
+          },
+          "media_uri": {
+            "type": "string"
+          },
+          "modality": {
+            "type": "string"
           },
           "provenance": {
             "additionalProperties": {
@@ -2952,6 +3664,12 @@
           "cursor": {
             "type": "string"
           },
+          "expand_neighbors": {
+            "format": "int64",
+            "maximum": 3,
+            "minimum": 0,
+            "type": "integer"
+          },
           "explain": {
             "type": "boolean"
           },
@@ -2967,11 +3685,23 @@
             "description": "Expression string filter; mutually exclusive with where.",
             "type": "string"
           },
+          "filters": {
+            "description": "Mandatory field-scoped fuzzy/exact/prefix/substring filters evaluated independently of full-text ranking.",
+            "items": {
+              "$ref": "#/components/schemas/FieldFilterInput"
+            },
+            "maxItems": 16,
+            "nullable": true,
+            "type": "array"
+          },
           "graph": {
             "$ref": "#/components/schemas/GraphOptions"
           },
           "group_by": {
             "$ref": "#/components/schemas/GroupByRequest"
+          },
+          "include_media": {
+            "type": "boolean"
           },
           "judge": {
             "$ref": "#/components/schemas/JudgeRequest"
@@ -2982,6 +3712,26 @@
             "minimum": 1,
             "type": "integer"
           },
+          "max_per_source": {
+            "format": "int64",
+            "maximum": 20,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mmr_diversity": {
+            "format": "double",
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "modalities": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "nullable": true,
+            "type": "array"
+          },
           "mode": {
             "enum": [
               "hybrid",
@@ -2989,6 +3739,9 @@
               "semantic"
             ],
             "type": "string"
+          },
+          "prefix": {
+            "type": "boolean"
           },
           "profile": {
             "type": "string"
@@ -3003,6 +3756,14 @@
           },
           "query": {
             "type": "string"
+          },
+          "query_media": {
+            "items": {
+              "$ref": "#/components/schemas/QueryMediaInput"
+            },
+            "maxItems": 4,
+            "nullable": true,
+            "type": "array"
           },
           "refinements": {
             "additionalProperties": {
@@ -3030,12 +3791,21 @@
             "nullable": true,
             "type": "array"
           },
+          "stance": {
+            "type": "boolean"
+          },
           "target": {
             "enum": [
               "passages",
               "records"
             ],
             "type": "string"
+          },
+          "typo_tolerance": {
+            "type": "boolean"
+          },
+          "use_ltr": {
+            "type": "boolean"
           },
           "view": {
             "enum": [
@@ -3079,6 +3849,9 @@
           },
           "next_cursor": {
             "type": "string"
+          },
+          "stance": {
+            "$ref": "#/components/schemas/StanceSummaryDTO"
           },
           "total_estimate": {
             "format": "int64",
@@ -3149,6 +3922,43 @@
         },
         "required": [
           "field"
+        ],
+        "type": "object"
+      },
+      "StanceSummaryDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "conflicting_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "label": {
+            "type": "string"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "supporting_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "temporal_span": {
+            "type": "string"
+          },
+          "unique_sources": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "label",
+          "supporting_count",
+          "conflicting_count",
+          "unique_sources"
         ],
         "type": "object"
       },
@@ -3260,6 +4070,29 @@
         ],
         "type": "object"
       },
+      "TrainLTRRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/TrainLTRRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "auto_promote": {
+            "type": "boolean"
+          },
+          "l2_lambda": {
+            "format": "double",
+            "type": "number"
+          },
+          "profile": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "UpsertCollectionRequest": {
         "additionalProperties": false,
         "properties": {
@@ -3276,6 +4109,9 @@
           "egress_allowed": {
             "type": "boolean"
           },
+          "enrichment": {
+            "$ref": "#/components/schemas/EnrichmentConfig"
+          },
           "field_schema": {
             "additionalProperties": {
               "$ref": "#/components/schemas/FieldDef"
@@ -3291,6 +4127,16 @@
           "source_epoch": {
             "type": "string"
           },
+          "synonyms": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "nullable": true,
+              "type": "array"
+            },
+            "type": "object"
+          },
           "text_config": {
             "type": "string"
           },
@@ -3305,6 +4151,55 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "UpsertFieldEntitiesRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/UpsertFieldEntitiesRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "entities": {
+            "items": {
+              "$ref": "#/components/schemas/FieldEntityInputDTO"
+            },
+            "maxItems": 2000,
+            "minItems": 1,
+            "nullable": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "entities"
+        ],
+        "type": "object"
+      },
+      "UpsertFieldEntitiesResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/UpsertFieldEntitiesResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "upserted": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "collection",
+          "upserted"
+        ],
         "type": "object"
       },
       "UpsertGoldenSetRequest": {
@@ -3479,7 +4374,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RedriveIngestDLQResponse"
+                  "$ref": "#/components/schemas/RedriveIngestDLQResult"
                 }
               }
             },
@@ -3728,6 +4623,141 @@
         "summary": "Assemble context",
         "tags": [
           "Search"
+        ]
+      }
+    },
+    "/v1/collections/{col}/entities/batch": {
+      "post": {
+        "description": "Register or update canonical entities and their multivalued aliases for collection-generic field-scoped fuzzy entity resolution.",
+        "operationId": "upsertFieldEntities",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertFieldEntitiesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpsertFieldEntitiesResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Batch upsert canonical field entities \u0026 aliases",
+        "tags": [
+          "Records"
+        ]
+      }
+    },
+    "/v1/collections/{col}/entities/{field}/{canonical_id}": {
+      "delete": {
+        "description": "Remove a canonical entity and its aliases from a collection field.",
+        "operationId": "deleteFieldEntity",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "field",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-zA-Z0-9._-]{1,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "canonical_id",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteFieldEntityResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Delete canonical field entity",
+        "tags": [
+          "Records"
         ]
       }
     },
@@ -4041,6 +5071,78 @@
         ]
       }
     },
+    "/v1/collections/{col}/fields/{field}/match": {
+      "post": {
+        "description": "Index-backed exact, prefix, substring, and pg_trgm similarity lookup over an indexed metadata field or alias set with canonical entity resolution, deduplication, and deterministic cursor pagination.",
+        "operationId": "matchFieldValues",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "field",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-zA-Z0-9._-]{1,64}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FieldMatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FieldMatchResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Fuzzy match \u0026 autocomplete field values",
+        "tags": [
+          "Search"
+        ]
+      }
+    },
     "/v1/collections/{col}/generations": {
       "get": {
         "description": "List embedding generations and backfill progress for a collection.",
@@ -4238,6 +5340,16 @@
             "schema": {
               "pattern": "^[0-9]+$",
               "type": "string"
+            }
+          },
+          {
+            "description": "Allow promoting an incomplete building generation",
+            "explode": false,
+            "in": "query",
+            "name": "force",
+            "schema": {
+              "description": "Allow promoting an incomplete building generation",
+              "type": "boolean"
             }
           }
         ],
@@ -4461,6 +5573,195 @@
         "summary": "Put collection grant",
         "tags": [
           "Collections"
+        ]
+      }
+    },
+    "/v1/collections/{col}/ltr/models": {
+      "get": {
+        "description": "List trained LTR model versions and their validation metrics for a collection.",
+        "operationId": "listLTRModels",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListLTRModelsResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List LTR models",
+        "tags": [
+          "Eval \u0026 Feedback"
+        ]
+      }
+    },
+    "/v1/collections/{col}/ltr/models/{version}/promote": {
+      "post": {
+        "description": "Atomically promote (or roll back to) a specific LTR model version for a collection.",
+        "operationId": "promoteLTRModel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Target query profile (defaults to default).",
+            "explode": false,
+            "in": "query",
+            "name": "profile",
+            "schema": {
+              "description": "Target query profile (defaults to default).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LTRModelDTO"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Promote or rollback LTR model",
+        "tags": [
+          "Eval \u0026 Feedback"
+        ]
+      }
+    },
+    "/v1/collections/{col}/ltr/train": {
+      "post": {
+        "description": "Train a regularized pairwise linear LTR ranker from logged search features and feedback/agent signals, optionally gated by a golden eval set.",
+        "operationId": "trainLTRModel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrainLTRRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LTRModelDTO"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Train LTR model",
+        "tags": [
+          "Eval \u0026 Feedback"
         ]
       }
     },

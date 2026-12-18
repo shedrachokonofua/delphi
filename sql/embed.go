@@ -13,3 +13,9 @@ var Migration0003SQL string
 
 //go:embed 0004_authz_and_sql.sql
 var Migration0004SQL string
+
+//go:embed 0005_five_pillars.sql
+var Migration0005SQL string
+
+//go:embed 0006_fuzzy_field_terms.sql
+var Migration0006SQL string

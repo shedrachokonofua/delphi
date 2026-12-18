@@ -27,6 +27,7 @@ type Generation struct {
 	LiteLLMModel    string    `json:"litellm_model"`
 	Dimensions      int       `json:"dimensions"`
 	ChunkerVersion  string    `json:"chunker_version"`
+	Modalities      []string  `json:"modalities"`
 	Status          string    `json:"status"` // building | ready | active | retiring
 	TotalPassages   int64     `json:"total_passages"`
 	EmbeddedCount   int64     `json:"embedded_count"`
@@ -75,6 +76,7 @@ func (s *Store) CreateGeneration(ctx context.Context, col *Collection, embedMode
 		fmt.Sprintf(`CREATE TABLE passage_bits_g%d PARTITION OF passage_bits FOR VALUES IN (%d)`, genID, genID),
 		fmt.Sprintf(`CREATE TABLE passage_vectors_g%d PARTITION OF passage_vectors FOR VALUES IN (%d)`, genID, genID),
 		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_rec_idx ON passage_bits_g%d (record_id)`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_mod_idx ON passage_bits_g%d (modality)`, genID, genID),
 		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k1_idx ON passage_bits_g%d (slot_k1) WHERE slot_k1 IS NOT NULL`, genID, genID),
 		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k2_idx ON passage_bits_g%d (slot_k2) WHERE slot_k2 IS NOT NULL`, genID, genID),
 		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_b1_idx ON passage_bits_g%d (slot_b1) WHERE slot_b1 IS NOT NULL`, genID, genID),
@@ -116,11 +118,11 @@ func (s *Store) GetGeneration(ctx context.Context, col *Collection, genID int64)
 	var g Generation
 	g.Collection = col.Name
 	err := s.Pool.QueryRow(ctx, `
-		SELECT id, embed_model, litellm_model, dimensions, chunker_version, status, created_at
+		SELECT id, embed_model, litellm_model, dimensions, chunker_version, modalities, status, created_at
 		FROM embedding_generations
 		WHERE id = $1 AND collection_id = $2`,
 		genID, col.ID,
-	).Scan(&g.ID, &g.EmbedModel, &g.LiteLLMModel, &g.Dimensions, &g.ChunkerVersion, &g.Status, &g.CreatedAt)
+	).Scan(&g.ID, &g.EmbedModel, &g.LiteLLMModel, &g.Dimensions, &g.ChunkerVersion, &g.Modalities, &g.Status, &g.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -163,7 +165,10 @@ func (s *Store) ListGenerations(ctx context.Context, col *Collection) ([]Generat
 }
 
 // PromoteGeneration atomically swaps collections.active_generation and marks the prior generation 'ready' for instant rollback.
-func (s *Store) PromoteGeneration(ctx context.Context, col *Collection, genID int64) (*Generation, error) {
+// It refuses to promote an incomplete 'building' generation unless force is true.
+func (s *Store) PromoteGeneration(ctx context.Context, col *Collection, genID int64, force ...bool) (*Generation, error) {
+	forcePromote := len(force) > 0 && force[0]
+
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -181,6 +186,31 @@ func (s *Store) PromoteGeneration(ctx context.Context, col *Collection, genID in
 	if status == "retiring" {
 		return nil, fmt.Errorf("%w: cannot promote retiring generation %d", ErrConflict, genID)
 	}
+	if status == "building" && !forcePromote {
+		var pending int64
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*) FROM jobs
+			WHERE collection_id = $1 AND generation_id = $2 AND job_kind = 'embed' AND status IN ('pending', 'processing')`,
+			col.ID, genID,
+		).Scan(&pending); err != nil {
+			return nil, err
+		}
+		var totalPassages, embeddedPassages int64
+		if err := tx.QueryRow(ctx, fmt.Sprintf(`
+			SELECT count(*) FROM %s p
+			JOIN %s r ON r.id = p.record_id AND r.current_set_id = p.set_id
+			WHERE NOT r.deleted AND NOT r.skip_embedding`, col.PassagesTable(), col.RecordsTable()),
+		).Scan(&totalPassages); err != nil {
+			return nil, err
+		}
+		if err := tx.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM passage_bits_g%d`, genID)).Scan(&embeddedPassages); err != nil {
+			return nil, err
+		}
+		if pending > 0 || (totalPassages > 0 && embeddedPassages < totalPassages) {
+			return nil, fmt.Errorf("%w: generation %d still building (%d/%d passages embedded, %d embed jobs pending); pass force=true to override",
+				ErrConflict, genID, embeddedPassages, totalPassages, pending)
+		}
+	}
 
 	// Mark prior active generation as 'ready' (retained for rollback until explicitly retired)
 	if _, err := tx.Exec(ctx, `UPDATE embedding_generations SET status = 'ready' WHERE collection_id = $1 AND status = 'active' AND id != $2`, col.ID, genID); err != nil {
@@ -195,6 +225,11 @@ func (s *Store) PromoteGeneration(ctx context.Context, col *Collection, genID in
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+
+	// Refresh planner statistics on the newly active generation partitions so Stage-2 PK rescores never regress to Seq Scans.
+	_, _ = s.Pool.Exec(ctx, fmt.Sprintf(`ANALYZE passage_bits_g%d`, genID))
+	_, _ = s.Pool.Exec(ctx, fmt.Sprintf(`ANALYZE passage_vectors_g%d`, genID))
+	s.InvalidateFreshness(col.ID)
 	return s.GetGeneration(ctx, col, genID)
 }
 

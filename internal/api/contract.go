@@ -39,6 +39,7 @@ type FilterNode struct {
 	BoolValue   *bool        `json:"bool_value,omitempty" doc:"Scalar boolean operand."`
 	IntValue    *string      `json:"int_value,omitempty" doc:"Scalar 64-bit integer encoded as decimal string."`
 	TimeValue   *time.Time   `json:"time_value,omitempty" doc:"UTC RFC 3339 timestamp operand."`
+	Threshold   *float64     `json:"threshold,omitempty" doc:"Optional pg_trgm similarity threshold (0.05..1.0) for fuzzy operator."`
 	Strings     []string     `json:"strings,omitempty" doc:"String list operand (max 256 items)."`
 	Ints        []string     `json:"ints,omitempty" doc:"64-bit integer list encoded as decimal strings (max 256 items)."`
 }
@@ -59,10 +60,25 @@ type RecordLink struct {
 
 // MediaAttachment references an external media object (SeaweedFS/S3 URI) for multimodal enrichment/indexing.
 type MediaAttachment struct {
+	MediaID    string  `json:"media_id,omitempty" required:"false"`
 	URI        string  `json:"uri" minLength:"1"`
 	MimeType   string  `json:"mime_type" minLength:"1"`
+	SHA256     string  `json:"sha256,omitempty" required:"false"`
+	Modality   string  `json:"modality,omitempty" enum:"image,pdf_page,audio_segment,video_segment" required:"false"`
+	Enrich     string  `json:"enrich,omitempty" enum:"auto,never,force" required:"false"`
 	Caption    *string `json:"caption,omitempty"`
 	Transcript *string `json:"transcript,omitempty"`
+	DurationMs int     `json:"duration_ms,omitempty" required:"false"`
+	PageCount  int     `json:"page_count,omitempty" required:"false"`
+	Width      int     `json:"width,omitempty" required:"false"`
+	Height     int     `json:"height,omitempty" required:"false"`
+}
+
+// QueryMediaInput is a flat multimodal search query attachment (image/audio/video URI or base64 data).
+type QueryMediaInput struct {
+	URI        string `json:"uri,omitempty" required:"false"`
+	MimeType   string `json:"mime_type,omitempty" required:"false"`
+	DataBase64 string `json:"data_base64,omitempty" required:"false"`
 }
 
 // ExplicitChunk allows power callers (pharos, mnemo, orion) to supply pre-chunked passages with provenance.
@@ -70,6 +86,42 @@ type ExplicitChunk struct {
 	ChunkID    string            `json:"chunk_id" minLength:"1"`
 	Text       string            `json:"text" minLength:"1"`
 	Provenance map[string]string `json:"provenance,omitempty"`
+}
+
+// FieldTermInput indexes one searchable metadata value or multivalued alias with an optional canonical entity ID.
+type FieldTermInput struct {
+	Field       string `json:"field" minLength:"1"`
+	Value       string `json:"value" minLength:"1"`
+	CanonicalID string `json:"canonical_id,omitempty" required:"false"`
+}
+
+// FieldFilterInput defines one mandatory field-scoped fuzzy/exact/prefix/substring filter evaluated independently of full-text ranking.
+type FieldFilterInput struct {
+	Field         string  `json:"field" minLength:"1" doc:"Target declared field name (e.g. sender_aliases)."`
+	Op            string  `json:"op,omitempty" enum:"fuzzy,exact,prefix,substring" required:"false" doc:"Match operator (defaults to fuzzy)."`
+	Value         string  `json:"value" minLength:"1" doc:"Value or alias to match."`
+	Threshold     float64 `json:"threshold,omitempty" minimum:"0.05" maximum:"1" required:"false" doc:"Optional pg_trgm similarity threshold (defaults to field config or 0.35)."`
+	MatchMode     string  `json:"match_mode,omitempty" enum:"auto,exact,prefix,substring,trigram" required:"false" doc:"Optional low-level match strategy override."`
+	CaseFold      *bool   `json:"case_fold,omitempty" doc:"Override field case-folding behavior."`
+	StripAccents  *bool   `json:"strip_accents,omitempty" doc:"Override field Unicode accent/diacritic stripping."`
+	MaxCandidates int     `json:"max_candidates,omitempty" minimum:"1" maximum:"5000" required:"false" doc:"Bounded candidate cap for index scan (default 500, max 5000)."`
+}
+
+// FieldMatchDTO explains one matched field value, similarity score, and canonical entity ID on a search hit.
+type FieldMatchDTO struct {
+	Field        string  `json:"field"`
+	MatchedValue string  `json:"matched_value"`
+	CanonicalID  string  `json:"canonical_id,omitempty"`
+	Similarity   float64 `json:"similarity"`
+	MatchType    string  `json:"match_type" enum:"exact,prefix,substring,trigram,canonical_alias"`
+}
+
+// FuzzyExecutionDTO reports field-scoped fuzzy filter telemetry (latency, candidate counts, entities, fallback).
+type FuzzyExecutionDTO struct {
+	TimingMs         int    `json:"timing_ms"`
+	CandidateCount   int    `json:"candidate_count"`
+	ResolvedEntities int    `json:"resolved_entities"`
+	FallbackUsed     string `json:"fallback_used,omitempty"`
 }
 
 // RecordPayload is the body for record upsert (used by both path-keyed and body-keyed routes).
@@ -85,6 +137,7 @@ type RecordPayload struct {
 	Title            *string           `json:"title,omitempty"`
 	Text             *string           `json:"text,omitempty"`
 	Fields           map[string]string `json:"fields,omitempty"`
+	FieldTerms       []FieldTermInput  `json:"field_terms,omitempty" doc:"Optional multivalued searchable field values / aliases with canonical entity IDs."`
 	Tags             []string          `json:"tags,omitempty"`
 	Chunks           []ExplicitChunk   `json:"chunks,omitempty"`
 	Links            []RecordLink      `json:"links,omitempty"`
@@ -185,9 +238,10 @@ type SimilarToRequest struct {
 }
 
 type GraphOptions struct {
-	Hops     int     `json:"hops,omitempty" minimum:"0" maximum:"2" required:"false"`
-	PPRAlpha float64 `json:"ppr_alpha,omitempty" required:"false"`
-	Boost    float64 `json:"boost,omitempty" required:"false"`
+	Hops            int     `json:"hops,omitempty" minimum:"0" maximum:"2" required:"false"`
+	PPRAlpha        float64 `json:"ppr_alpha,omitempty" required:"false"`
+	Boost           float64 `json:"boost,omitempty" required:"false"`
+	CrossCollection bool    `json:"cross_collection,omitempty" required:"false"`
 }
 
 type JudgeRequest struct {
@@ -202,52 +256,89 @@ type JudgeRequest struct {
 
 // SearchRequest is the OpenAPI 3.0.3-safe single-collection search contract.
 type SearchRequest struct {
-	Profile     string              `json:"profile,omitempty" required:"false"`
-	Query       *string             `json:"query,omitempty"`
-	Queries     []string            `json:"queries,omitempty" maxItems:"4"`
-	SimilarTo   *SimilarToRequest   `json:"similar_to,omitempty"`
-	Mode        string              `json:"mode,omitempty" enum:"hybrid,lexical,semantic" required:"false"`
-	Target      string              `json:"target,omitempty" enum:"passages,records" required:"false"`
-	Limit       int                 `json:"limit,omitempty" minimum:"1" maximum:"100" required:"false"`
-	Cursor      *string             `json:"cursor,omitempty"`
-	View        string              `json:"view,omitempty" enum:"compact,full,ids_only" required:"false"`
-	Filter      *string             `json:"filter,omitempty" doc:"Expression string filter; mutually exclusive with where."`
-	Where       *FilterNode         `json:"where,omitempty" doc:"Structured typed AST filter; mutually exclusive with filter."`
-	Refinements map[string][]string `json:"refinements,omitempty" doc:"Dedicated facet refinement groups for disjunctive faceting."`
-	AsOf        *time.Time          `json:"as_of,omitempty" doc:"Valid-time query timestamp."`
-	Sort        []SortSpec          `json:"sort,omitempty" doc:"Optional explicit sort order; omitted means relevance order."`
-	Facets      []FacetRequest      `json:"facets,omitempty" maxItems:"10"`
-	GroupBy     *GroupByRequest     `json:"group_by,omitempty"`
-	Graph       *GraphOptions       `json:"graph,omitempty"`
-	Judge       *JudgeRequest       `json:"judge,omitempty"`
-	Route       *bool               `json:"route,omitempty" doc:"Override profile pre-retrieval query routing (true enables, false bypasses)."`
-	Explain     bool                `json:"explain,omitempty"`
+	Profile         string              `json:"profile,omitempty" required:"false"`
+	Query           *string             `json:"query,omitempty"`
+	Queries         []string            `json:"queries,omitempty" maxItems:"4"`
+	QueryMedia      []QueryMediaInput   `json:"query_media,omitempty" maxItems:"4"`
+	Modalities      []string            `json:"modalities,omitempty" maxItems:"5"`
+	IncludeMedia    bool                `json:"include_media,omitempty" required:"false"`
+	SimilarTo       *SimilarToRequest   `json:"similar_to,omitempty"`
+	Mode            string              `json:"mode,omitempty" enum:"hybrid,lexical,semantic" required:"false"`
+	Target          string              `json:"target,omitempty" enum:"passages,records" required:"false"`
+	Limit           int                 `json:"limit,omitempty" minimum:"1" maximum:"100" required:"false"`
+	Cursor          *string             `json:"cursor,omitempty"`
+	View            string              `json:"view,omitempty" enum:"compact,full,ids_only" required:"false"`
+	Filter          *string             `json:"filter,omitempty" doc:"Expression string filter; mutually exclusive with where."`
+	Where           *FilterNode         `json:"where,omitempty" doc:"Structured typed AST filter; mutually exclusive with filter."`
+	Filters         []FieldFilterInput  `json:"filters,omitempty" maxItems:"16" doc:"Mandatory field-scoped fuzzy/exact/prefix/substring filters evaluated independently of full-text ranking."`
+	Refinements     map[string][]string `json:"refinements,omitempty" doc:"Dedicated facet refinement groups for disjunctive faceting."`
+	AsOf            *time.Time          `json:"as_of,omitempty" doc:"Valid-time query timestamp."`
+	Sort            []SortSpec          `json:"sort,omitempty" doc:"Optional explicit sort order; omitted means relevance order."`
+	Facets          []FacetRequest      `json:"facets,omitempty" maxItems:"10"`
+	GroupBy         *GroupByRequest     `json:"group_by,omitempty"`
+	Graph           *GraphOptions       `json:"graph,omitempty"`
+	Judge           *JudgeRequest       `json:"judge,omitempty"`
+	Route           *bool               `json:"route,omitempty" doc:"Override profile pre-retrieval query routing (true enables, false bypasses)."`
+	Explain         bool                `json:"explain,omitempty"`
+	TypoTolerance   bool                `json:"typo_tolerance,omitempty" required:"false"`
+	Prefix          bool                `json:"prefix,omitempty" required:"false"`
+	ExpandNeighbors int                 `json:"expand_neighbors,omitempty" minimum:"0" maximum:"3" required:"false"`
+	MMRDiversity    float64             `json:"mmr_diversity,omitempty" minimum:"0" maximum:"1" required:"false"`
+	MaxPerSource    int                 `json:"max_per_source,omitempty" minimum:"0" maximum:"20" required:"false"`
+	Stance          bool                `json:"stance,omitempty" required:"false"`
+	UseLTR          *bool               `json:"use_ltr,omitempty"`
+}
+
+type ExpandedChunkDTO struct {
+	ChunkID    string `json:"chunk_id"`
+	ChunkIndex int    `json:"chunk_index"`
+	Modality   string `json:"modality"`
+	Text       string `json:"text"`
+}
+
+type StanceSummaryDTO struct {
+	Label            string   `json:"label"`
+	SupportingCount  int      `json:"supporting_count"`
+	ConflictingCount int      `json:"conflicting_count"`
+	UniqueSources    int      `json:"unique_sources"`
+	TemporalSpan     string   `json:"temporal_span,omitempty"`
+	Notes            []string `json:"notes,omitempty"`
 }
 
 type HitExplain struct {
-	LexicalRank  *int     `json:"lexical_rank,omitempty"`
-	LexicalBM25  *float64 `json:"lexical_bm25,omitempty"`
-	VectorRank   *int     `json:"vector_rank,omitempty"`
-	FP16Cosine   *float64 `json:"fp16_cosine,omitempty"`
-	RRFScore     *float64 `json:"rrf_score,omitempty"`
-	GraphBoost   *float64 `json:"graph_boost,omitempty"`
-	JudgeRaw     *float64 `json:"judge_raw,omitempty"`
-	JudgeProb    *float64 `json:"judge_prob,omitempty"`
-	DecisionType *string  `json:"decision_type,omitempty"`
+	LexicalRank   *int     `json:"lexical_rank,omitempty"`
+	LexicalBM25   *float64 `json:"lexical_bm25,omitempty"`
+	VectorRank    *int     `json:"vector_rank,omitempty"`
+	FP16Cosine    *float64 `json:"fp16_cosine,omitempty"`
+	RRFScore      *float64 `json:"rrf_score,omitempty"`
+	GraphBoost    *float64 `json:"graph_boost,omitempty"`
+	JudgeRaw      *float64 `json:"judge_raw,omitempty"`
+	JudgeProb     *float64 `json:"judge_prob,omitempty"`
+	DecisionType  *string  `json:"decision_type,omitempty"`
+	LTRScore      *float64 `json:"ltr_score,omitempty"`
+	TitleCoverage *float64 `json:"title_coverage,omitempty"`
 }
 
 type SearchHit struct {
-	RecordExternalID string            `json:"record_external_id"`
-	ChunkID          *string           `json:"chunk_id,omitempty"`
-	Version          string            `json:"version"`
-	Score            float64           `json:"score"`
-	JudgeProb        *float64          `json:"judge_prob,omitempty"`
-	Title            *string           `json:"title,omitempty"`
-	Snippet          *string           `json:"snippet,omitempty"`
-	Text             *string           `json:"text,omitempty"`
-	Fields           map[string]string `json:"fields,omitempty"`
-	Provenance       map[string]string `json:"provenance,omitempty"`
-	Explain          *HitExplain       `json:"explain,omitempty"`
+	Collection       string             `json:"collection,omitempty"`
+	RecordExternalID string             `json:"record_external_id"`
+	ChunkID          *string            `json:"chunk_id,omitempty"`
+	Version          string             `json:"version"`
+	Score            float64            `json:"score"`
+	JudgeProb        *float64           `json:"judge_prob,omitempty"`
+	Modality         string             `json:"modality,omitempty"`
+	MediaURI         *string            `json:"media_uri,omitempty"`
+	MediaMime        *string            `json:"media_mime,omitempty"`
+	Locator          map[string]string  `json:"locator,omitempty"`
+	Citation         string             `json:"citation,omitempty"`
+	Title            *string            `json:"title,omitempty"`
+	Snippet          *string            `json:"snippet,omitempty"`
+	Text             *string            `json:"text,omitempty"`
+	Fields           map[string]string  `json:"fields,omitempty"`
+	Provenance       map[string]string  `json:"provenance,omitempty"`
+	FieldMatches     []FieldMatchDTO    `json:"field_matches,omitempty"`
+	ExpandedChunks   []ExpandedChunkDTO `json:"expanded_chunks,omitempty"`
+	Explain          *HitExplain        `json:"explain,omitempty"`
 }
 
 type FacetBucket struct {
@@ -306,14 +397,17 @@ type ExecutionInfo struct {
 	ResolvedProfile  string        `json:"resolved_profile"`
 	ProfileVersion   int           `json:"profile_version"`
 	GenerationID     string        `json:"generation_id"`
-	Freshness        FreshnessInfo `json:"freshness"`
-	Routing          *RoutingInfo  `json:"routing,omitempty"`
-	TimingMs         TimingMs      `json:"timing_ms"`
+	LTRModelVersion  *int          `json:"ltr_model_version,omitempty"`
+	Freshness        FreshnessInfo      `json:"freshness"`
+	Routing          *RoutingInfo       `json:"routing,omitempty"`
+	Fuzzy            *FuzzyExecutionDTO `json:"fuzzy,omitempty"`
+	TimingMs         TimingMs           `json:"timing_ms"`
 }
 
 type SearchResult struct {
 	Hits          []SearchHit            `json:"hits" nullable:"false"`
 	Facets        map[string]FacetResult `json:"facets,omitempty"`
+	Stance        *StanceSummaryDTO      `json:"stance,omitempty"`
 	NextCursor    *string                `json:"next_cursor,omitempty"`
 	TotalEstimate *int                   `json:"total_estimate,omitempty"`
 	Execution     ExecutionInfo          `json:"execution"`

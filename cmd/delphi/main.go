@@ -18,9 +18,12 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/eval"
 	"github.com/shedrachokonofua/delphi/internal/events"
+	"github.com/shedrachokonofua/delphi/internal/fuzzy"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
+	"github.com/shedrachokonofua/delphi/internal/ltr"
 	delphimcp "github.com/shedrachokonofua/delphi/internal/mcp"
+	"github.com/shedrachokonofua/delphi/internal/media"
 	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
@@ -107,6 +110,8 @@ func main() {
 	// Single AI gateway: ALL local & external model calls pass through LiteLLM using one virtual key!
 	embedder := worker.NewLiteLLMEmbedder(cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey)
 	sched := worker.NewScheduler(embedder)
+	mediaFetcher := media.NewFetcher(cfg.MediaAllowedPrefixes, cfg.MediaMaxBytes, cfg.MediaAuthBearer)
+	enricher := worker.NewLiteLLMEnricher(cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, "", "")
 
 	localJudge := judge.NewLocalRerankJudge(cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, cfg.RerankModel)
 	decisionJudge := judge.NewLiteLLMDecisionJudge("decision", cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, cfg.DecisionModel, true)
@@ -114,6 +119,8 @@ func main() {
 	jevJudge := judge.NewLiteLLMDecisionJudge("typesafe_jev", cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, cfg.TypeSafeJevModel, true)
 
 	reg := metrics.NewRegistry(metrics.NewStoreStatsSource(store))
+	ltrSvc := ltr.NewService(store)
+	fuzzyEng := fuzzy.NewEngine(store, reg)
 
 	ing := ingest.NewService(store, pub)
 	var natsConsumer *ingest.NATSConsumer
@@ -125,6 +132,9 @@ func main() {
 	}
 	eng := search.NewEngine(store, sched, localJudge, decisionJudge, geminiJudge, jevJudge)
 	eng.Metrics = reg
+	eng.MediaFetcher = mediaFetcher
+	eng.LTR = ltrSvc
+	eng.Fuzzy = fuzzyEng
 	ctxAsm := contextasm.New(store)
 	evalSvc := eval.NewService(store, eng)
 	recEng := recommend.NewEngine(store, localJudge, decisionJudge, geminiJudge, jevJudge)
@@ -143,13 +153,20 @@ func main() {
 			jevJudge.Name():      jevJudge,
 		}
 		w.EvalExec = evalSvc
+		w.LTRExec = ltrSvc
+		w.Enricher = enricher
+		w.MediaFetcher = mediaFetcher
+		if cfg.EnrichConcurrency > 0 {
+			w.EnrichSem = make(chan struct{}, cfg.EnrichConcurrency)
+		}
 		w.Publisher = pub
 		w.Metrics = reg
 		go w.Run(ctx)
-		logger.Info("async CAS-leased worker started (embed + derived.* tag + eval)",
+		logger.Info("async CAS-leased worker started (embed + enrich + derived.* tag + eval + ltr)",
 			"poll", cfg.WorkerPollEvery,
 			"concurrency", cfg.WorkerConcurrency,
 			"embed_batch_jobs", cfg.WorkerEmbedBatchJobs,
+			"enrich_concurrency", cfg.EnrichConcurrency,
 		)
 	}
 
@@ -162,6 +179,8 @@ func main() {
 		Search:      eng,
 		Context:     ctxAsm,
 		Eval:        evalSvc,
+		LTR:         ltrSvc,
+		Fuzzy:       fuzzyEng,
 		Recommend:   recEng,
 		SQL:         sqlExec,
 		EmbedModel:  cfg.EmbedModelID,

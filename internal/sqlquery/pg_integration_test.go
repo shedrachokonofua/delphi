@@ -131,6 +131,8 @@ CREATE TABLE collections (
   last_reconciled_at TIMESTAMPTZ,
   field_schema       JSONB NOT NULL DEFAULT '{}'::jsonb,
   profiles           JSONB NOT NULL DEFAULT '{}'::jsonb,
+  enrichment         JSONB NOT NULL DEFAULT '{}'::jsonb,
+  synonyms           JSONB NOT NULL DEFAULT '{}'::jsonb,
   profile_version    INT NOT NULL DEFAULT 1,
   active_generation  BIGINT,
   created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -195,6 +197,7 @@ CREATE TABLE records (
   fields             JSONB NOT NULL DEFAULT '{}'::jsonb,
   derived            JSONB NOT NULL DEFAULT '{}'::jsonb,
   media              JSONB NOT NULL DEFAULT '[]'::jsonb,
+  media_modalities   TEXT[] NOT NULL DEFAULT '{}',
   title              TEXT,
   body               TEXT,
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -202,7 +205,20 @@ CREATE TABLE records (
   UNIQUE (collection_id, external_id)
 ) PARTITION BY LIST (collection_id);
 CREATE TABLE passage_sets (collection_id INT NOT NULL, id BIGINT GENERATED ALWAYS AS IDENTITY, record_id BIGINT NOT NULL, PRIMARY KEY (collection_id, id)) PARTITION BY LIST (collection_id);
-CREATE TABLE passages (collection_id INT NOT NULL, id BIGINT GENERATED ALWAYS AS IDENTITY, set_id BIGINT NOT NULL, record_id BIGINT NOT NULL, PRIMARY KEY (collection_id, id)) PARTITION BY LIST (collection_id);
+CREATE TABLE passages (
+  collection_id INT NOT NULL,
+  id            BIGINT GENERATED ALWAYS AS IDENTITY,
+  set_id        BIGINT NOT NULL,
+  record_id     BIGINT NOT NULL,
+  chunk_id      TEXT NOT NULL DEFAULT 'c0',
+  modality      TEXT NOT NULL DEFAULT 'text',
+  media_uri     TEXT,
+  media_mime    TEXT,
+  media_sha256  TEXT,
+  derived_text  TEXT,
+  locator       JSONB NOT NULL DEFAULT '{}'::jsonb,
+  PRIMARY KEY (collection_id, id)
+) PARTITION BY LIST (collection_id);
 CREATE TABLE passage_bits (generation_id BIGINT NOT NULL, passage_id BIGINT NOT NULL, record_id BIGINT NOT NULL, PRIMARY KEY (generation_id, passage_id)) PARTITION BY LIST (generation_id);
 CREATE TABLE passage_vectors (generation_id BIGINT NOT NULL, passage_id BIGINT NOT NULL, PRIMARY KEY (generation_id, passage_id)) PARTITION BY LIST (generation_id);
 CREATE TABLE record_links (
@@ -516,7 +532,7 @@ func TestLivePG18AuthzAndAnalyticalSQL(t *testing.T) {
 
 	// Verify schema helper includes declared fields & examples
 	sch := sqlquery.BuildSingleCollectionCatalog(ac1, readable).Schema()
-	if sch.Collection != "daimyo.memory" || len(sch.Tables) != 2 || len(sch.Examples) == 0 {
+	if sch.Collection != "daimyo.memory" || len(sch.Tables) != 4 || len(sch.Examples) == 0 {
 		t.Fatalf("unexpected schema output: %+v", sch)
 	}
 	foundCustom := false

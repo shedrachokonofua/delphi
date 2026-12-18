@@ -55,12 +55,32 @@
         <button class="primary" onclick="runSearch()">Search</button>
       </div>
       <div class="row" style="margin-bottom:10px">
-        <input id="filter" class="grow" placeholder="Optional filter expression (e.g. is_bulk = false AND source_kind IN [email, note])" />
+        <input id="filter" class="grow" placeholder="Optional filter (e.g. derived.urgency = 'high' AND tags CONTAINS 'prod')" />
         <input id="criteria" class="grow" placeholder="Optional Judge criteria (steerable relevance / taste)" />
         <label style="font-size:12px;color:var(--muted)">Graph hops <input id="hops" type="number" min="0" max="2" value="0" style="width:54px" /></label>
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px"><input id="cross-col" type="checkbox" /> Cross-col</label>
         <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px"><input id="route" type="checkbox" /> Pre-route</label>
       </div>
+      <div class="row" style="margin-bottom:10px">
+        <label style="font-size:12px;color:var(--muted)">Modalities
+          <select id="modalities" multiple size="1" style="min-width:160px">
+            <option value="">All modalities</option>
+            <option value="text">text</option>
+            <option value="image">image</option>
+            <option value="pdf_page">pdf_page</option>
+            <option value="audio_segment">audio_segment</option>
+            <option value="video_segment">video_segment</option>
+          </select>
+        </label>
+        <label style="font-size:12px;color:var(--muted)">Query image <input id="qimg" type="file" accept="image/*" style="width:200px" /></label>
+        <label style="font-size:12px;color:var(--muted)">MMR <input id="mmr" type="number" step="0.1" min="0" max="1" value="0" style="width:58px" /></label>
+        <label style="font-size:12px;color:var(--muted)">Expand ± <input id="expand" type="number" min="0" max="3" value="0" style="width:50px" /></label>
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px"><input id="typo" type="checkbox" /> Typo</label>
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px"><input id="prefix" type="checkbox" /> Prefix</label>
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px"><input id="stance" type="checkbox" /> Stance</label>
+      </div>
       <div id="exec-bar" class="meta" style="margin-bottom:10px"></div>
+      <div id="stance-bar" class="meta" style="margin-bottom:10px"></div>
       <div id="hits"></div>
     </section>
 
@@ -86,6 +106,8 @@
       <pre id="gens-out">Connect to inspect generations...</pre>
       <h4 style="margin:8px 0">Recent Evaluation Runs</h4>
       <pre id="evals-out">Connect to inspect eval runs...</pre>
+      <h4 style="margin:8px 0">Pure-Go LTR Models</h4>
+      <pre id="ltr-out">Connect to inspect LTR models...</pre>
     </section>
   </main>
 
@@ -123,21 +145,43 @@
       }
     }
 
+    let qimgPayload = null;
+    document.getElementById('qimg').addEventListener('change', (ev) => {
+      const f = ev.target.files?.[0];
+      if (!f) { qimgPayload = null; return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        qimgPayload = { mime_type: f.type || 'image/png', data_base64: String(reader.result || '') };
+      };
+      reader.readAsDataURL(f);
+    });
+
     async function runSearch() {
       const col = document.getElementById('col').value;
       if (!col) return alert('Select a collection first');
       const hops = Number(document.getElementById('hops').value || 0);
+      const q = document.getElementById('query').value.trim();
       const body = {
         profile: document.getElementById('profile').value || 'default',
-        query: document.getElementById('query').value,
         explain: true
       };
-      if (hops > 0) body.graph = { hops };
+      if (q) body.query = q;
+      if (qimgPayload) body.query_media = [qimgPayload];
+      const mods = Array.from(document.getElementById('modalities').selectedOptions).map(o => o.value).filter(Boolean);
+      if (mods.length) body.modalities = mods;
+      if (hops > 0) body.graph = { hops, cross_collection: document.getElementById('cross-col').checked };
       const f = document.getElementById('filter').value.trim();
       if (f) body.filter = f;
       const cr = document.getElementById('criteria').value.trim();
       if (cr) body.judge = { criteria: cr };
       if (document.getElementById('route').checked) body.route = true;
+      if (document.getElementById('typo').checked) body.typo_tolerance = true;
+      if (document.getElementById('prefix').checked) body.prefix = true;
+      if (document.getElementById('stance').checked) body.stance = true;
+      const mmr = Number(document.getElementById('mmr').value || 0);
+      if (mmr > 0) body.mmr_diversity = mmr;
+      const exp = Number(document.getElementById('expand').value || 0);
+      if (exp > 0) body.expand_neighbors = exp;
 
       const r = await fetch(`/v1/collections/${encodeURIComponent(col)}/search`, {
         method: 'POST', headers: headers(), body: JSON.stringify(body)
@@ -153,19 +197,32 @@
         <span class="pill">vector: ${ex.vector_path}</span>
         <span class="pill">profile: ${ex.resolved_profile} v${ex.profile_version}</span>
         <span class="pill">cal: ${ex.calibration_state}</span>
+        ${ex.ltr_model_version ? `<span class="pill ok">LTR v${ex.ltr_model_version}</span>` : ''}
         ${ex.routing ? `<span class="pill ok">route: ${ex.routing.applied_mode} (${ex.routing.strategy} ${(ex.routing.strategy_confidence*100).toFixed(0)}% · rec ${(ex.routing.needs_recency_prob*100).toFixed(0)}% · graph ${(ex.routing.needs_graph_prob*100).toFixed(0)}% · judge ${(ex.routing.needs_judge_prob*100).toFixed(0)}%${ex.routing.skipped_judge ? ' · skipped judge' : ''})</span>` : ''}
         <span class="pill">total: ${ex.timing_ms.total}ms (route ${ex.timing_ms.route || 0}ms · bm25 ${ex.timing_ms.lexical}ms · vec ${ex.timing_ms.vector}ms · graph ${ex.timing_ms.graph}ms · judge ${ex.timing_ms.judge}ms)</span>
       `;
+      document.getElementById('stance-bar').innerHTML = d.stance ? `
+        <span class="pill warn">stance: ${d.stance.label}</span>
+        <span class="pill">supporting: ${d.stance.supporting_count} · conflicting: ${d.stance.conflicting_count} · sources: ${d.stance.unique_sources}</span>
+        ${d.stance.temporal_span ? `<span class="pill">span: ${d.stance.temporal_span}</span>` : ''}
+      ` : '';
       document.getElementById('hits').innerHTML = (d.hits || []).map(h => `
         <div class="hit">
-          <div><strong>${h.title || h.record_external_id}</strong> <span style="color:var(--muted);font-size:12px">${h.record_external_id}</span></div>
+          <div>
+            <strong>${h.title || h.record_external_id}</strong>
+            <span class="pill">${h.modality || 'text'}</span>
+            <span style="color:var(--muted);font-size:12px">${h.citation || h.record_external_id}</span>
+          </div>
+          ${h.media_uri && (h.modality === 'image' || h.modality === 'pdf_page') ? `<div style="margin-top:6px"><img src="${h.media_uri}" alt="" style="max-height:140px;border-radius:6px;border:1px solid var(--border)" /></div>` : ''}
           <div style="margin-top:4px;font-size:13px">${h.snippet || ''}</div>
           <div class="meta">
             <span class="pill">score: ${Number(h.score).toFixed(4)}</span>
             ${h.explain?.lexical_bm25 ? `<span class="pill">bm25: ${h.explain.lexical_bm25.toFixed(2)} (#${h.explain.lexical_rank})</span>` : ''}
             ${h.explain?.fp16_cosine ? `<span class="pill">cos: ${h.explain.fp16_cosine.toFixed(3)} (#${h.explain.vector_rank})</span>` : ''}
             ${h.explain?.graph_boost ? `<span class="pill ok">graph +${h.explain.graph_boost.toFixed(4)}</span>` : ''}
+            ${h.explain?.ltr_score != null ? `<span class="pill ok">ltr: ${h.explain.ltr_score.toFixed(3)}</span>` : ''}
             ${h.explain?.judge_raw != null ? `<span class="pill warn">judge: ${h.explain.judge_raw.toFixed(3)} (${h.explain.decision_type})</span>` : ''}
+            ${h.expanded_chunks?.length ? `<span class="pill">+${h.expanded_chunks.length} neighbors</span>` : ''}
           </div>
         </div>
       `).join('') || '<div class="meta">No hits</div>';
@@ -194,12 +251,14 @@
     async function loadOps() {
       const col = document.getElementById('col').value;
       if (!col) return;
-      const [g, e] = await Promise.all([
+      const [g, e, l] = await Promise.all([
         fetch(`/v1/collections/${encodeURIComponent(col)}/generations`, { headers: headers() }).then(r => r.json()),
         fetch(`/v1/collections/${encodeURIComponent(col)}/eval`, { headers: headers() }).then(r => r.json()),
+        fetch(`/v1/collections/${encodeURIComponent(col)}/ltr/models`, { headers: headers() }).then(r => r.json()),
       ]);
       document.getElementById('gens-out').textContent = JSON.stringify(g, null, 2);
       document.getElementById('evals-out').textContent = JSON.stringify(e, null, 2);
+      document.getElementById('ltr-out').textContent = JSON.stringify(l, null, 2);
     }
   </script>
 </body>

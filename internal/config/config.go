@@ -47,6 +47,10 @@ type Config struct {
 	WorkerPollEvery      time.Duration
 	WorkerConcurrency    int
 	WorkerEmbedBatchJobs int
+	EnrichConcurrency    int
+	MediaAllowedPrefixes []string
+	MediaMaxBytes        int64
+	MediaAuthBearer      string
 	MaxBatchBytes        int64
 	BatchConcurrency     int
 }
@@ -79,6 +83,9 @@ func LoadFromEnv() Config {
 		WorkerPollEvery:      time.Duration(envInt("DELPHI_WORKER_POLL_MS", 500)) * time.Millisecond,
 		WorkerConcurrency:    clampInt(envInt("DELPHI_WORKER_CONCURRENCY", 2), 1, 16),
 		WorkerEmbedBatchJobs: clampInt(envInt("DELPHI_WORKER_EMBED_BATCH_JOBS", 16), 1, 64),
+		EnrichConcurrency:    clampInt(envInt("DELPHI_ENRICH_CONCURRENCY", 2), 1, 8),
+		MediaMaxBytes:        int64(envInt("DELPHI_MEDIA_MAX_BYTES", 20*1024*1024)),
+		MediaAuthBearer:      strings.TrimSpace(os.Getenv("DELPHI_MEDIA_AUTH_BEARER")),
 		MaxBatchBytes:        int64(envInt("DELPHI_MAX_BATCH_BYTES", 8*1024*1024)),
 		BatchConcurrency:     envInt("DELPHI_BATCH_CONCURRENCY", 6),
 	}
@@ -103,6 +110,15 @@ func LoadFromEnv() Config {
 			o = strings.TrimSpace(o)
 			if o != "" {
 				cfg.AllowedOrigins = append(cfg.AllowedOrigins, o)
+			}
+		}
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("DELPHI_MEDIA_ALLOWED_PREFIXES")); raw != "" {
+		for _, p := range strings.Split(raw, ",") {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				cfg.MediaAllowedPrefixes = append(cfg.MediaAllowedPrefixes, p)
 			}
 		}
 	}

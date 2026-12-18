@@ -30,14 +30,16 @@ type VirtualColumn struct {
 
 // VirtualTable describes one logical table exposed to analytical SQL queries.
 type VirtualTable struct {
-	Name       string
-	Aliases    []string
-	CTEName    string
-	IsLinks    bool
-	Collection *AuthorizedCollection // nil for links
-	Columns    []VirtualColumn
-	ColumnMap  map[string]VirtualColumn // lowercase column name -> VirtualColumn
-	TimeCols   map[string]bool          // lowercase column names of type timestamptz
+	Name         string
+	Aliases      []string
+	CTEName      string
+	IsLinks      bool
+	IsMedia      bool
+	IsFieldTerms bool
+	Collection   *AuthorizedCollection // nil for links / cross-collection media/field_terms
+	Columns      []VirtualColumn
+	ColumnMap    map[string]VirtualColumn // lowercase column name -> VirtualColumn
+	TimeCols     map[string]bool          // lowercase column names of type timestamptz
 }
 
 // SchemaTableInfo is the JSON-friendly description of a virtual table.
@@ -77,10 +79,14 @@ func BuildSingleCollectionCatalog(col AuthorizedCollection, readableCols []Autho
 
 	recTable := buildRecordsVirtualTable("records", nil, internalPrefix+"records", &col)
 	linksTable := buildSingleLinksVirtualTable(internalPrefix + "links")
+	mediaTable := buildSingleMediaVirtualTable(internalPrefix+"media", &col)
+	ftTable := buildSingleFieldTermsVirtualTable(internalPrefix+"field_terms", &col)
 
-	cat.OrderedTables = []*VirtualTable{recTable, linksTable}
+	cat.OrderedTables = []*VirtualTable{recTable, linksTable, mediaTable, ftTable}
 	cat.TablesByLookup["records"] = recTable
 	cat.TablesByLookup["links"] = linksTable
+	cat.TablesByLookup["media"] = mediaTable
+	cat.TablesByLookup["field_terms"] = ftTable
 	cat.ColsByLookup[strings.ToLower(col.Collection.Name)] = &col
 	cat.ColsByLookup["records"] = &col
 	return cat
@@ -103,7 +109,7 @@ func BuildCrossCollectionCatalog(readableCols []AuthorizedCollection) *Catalog {
 	}
 
 	// Precompute exact names and normalized alias counts to ensure aliases are registered ONLY when unambiguous.
-	exactLower := map[string]bool{"links": true}
+	exactLower := map[string]bool{"links": true, "media": true, "field_terms": true}
 	normCounts := map[string]int{}
 	for _, rc := range sorted {
 		lower := strings.ToLower(rc.Collection.Name)
@@ -135,8 +141,12 @@ func BuildCrossCollectionCatalog(readableCols []AuthorizedCollection) *Catalog {
 	}
 
 	linksTable := buildCrossLinksVirtualTable(internalPrefix + "links")
-	cat.OrderedTables = append(cat.OrderedTables, linksTable)
+	mediaTable := buildCrossMediaVirtualTable(internalPrefix + "media")
+	ftTable := buildCrossFieldTermsVirtualTable(internalPrefix + "field_terms")
+	cat.OrderedTables = append(cat.OrderedTables, linksTable, mediaTable, ftTable)
 	cat.TablesByLookup["links"] = linksTable
+	cat.TablesByLookup["media"] = mediaTable
+	cat.TablesByLookup["field_terms"] = ftTable
 	return cat
 }
 
@@ -219,6 +229,7 @@ func buildRecordsVirtualTable(name string, aliases []string, cteName string, ac 
 		{Name: "actor_label", Type: "text", Description: "Actor / author display label", slotExpr: "r.actor_label"},
 		{Name: "fields", Type: "jsonb", Description: "Raw metadata fields JSON object", slotExpr: "r.fields"},
 		{Name: "derived", Type: "jsonb", Description: "Derived auto-tagger classifications JSON object", slotExpr: "r.derived"},
+		{Name: "media_modalities", Type: "text[]", Description: "Attached media modalities (image, pdf_page, audio_segment, video_segment)", slotExpr: "r.media_modalities"},
 	}
 
 	colMap := make(map[string]VirtualColumn, len(cols)+len(ac.Collection.FieldSchema))
@@ -299,6 +310,62 @@ func buildSingleLinksVirtualTable(cteName string) *VirtualTable {
 	}
 }
 
+func buildSingleMediaVirtualTable(cteName string, ac *AuthorizedCollection) *VirtualTable {
+	cols := []VirtualColumn{
+		{Name: "record_external_id", Type: "text", Description: "Parent record external_id"},
+		{Name: "chunk_id", Type: "text", Description: "Media passage chunk identifier"},
+		{Name: "modality", Type: "text", Description: "Media modality (image, pdf_page, audio_segment, video_segment)"},
+		{Name: "media_uri", Type: "text", Description: "Media object URI"},
+		{Name: "media_mime", Type: "text", Description: "Media MIME type"},
+		{Name: "media_sha256", Type: "text", Description: "Optional media content SHA-256"},
+		{Name: "derived_text", Type: "text", Description: "OCR, caption, or transcript text"},
+		{Name: "locator", Type: "jsonb", Description: "Structured page/timestamp/bounding-box locator"},
+		{Name: "occurred_at", Type: "timestamptz", Description: "Parent record event timestamp"},
+		{Name: "tags", Type: "text[]", Description: "Parent record tags"},
+	}
+	colMap := make(map[string]VirtualColumn, len(cols))
+	for _, c := range cols {
+		colMap[c.Name] = c
+	}
+	return &VirtualTable{
+		Name:       "media",
+		CTEName:    cteName,
+		IsMedia:    true,
+		Collection: ac,
+		Columns:    cols,
+		ColumnMap:  colMap,
+		TimeCols:   map[string]bool{"occurred_at": true},
+	}
+}
+
+func buildCrossMediaVirtualTable(cteName string) *VirtualTable {
+	cols := []VirtualColumn{
+		{Name: "collection", Type: "text", Description: "Collection name"},
+		{Name: "record_external_id", Type: "text", Description: "Parent record external_id"},
+		{Name: "chunk_id", Type: "text", Description: "Media passage chunk identifier"},
+		{Name: "modality", Type: "text", Description: "Media modality (image, pdf_page, audio_segment, video_segment)"},
+		{Name: "media_uri", Type: "text", Description: "Media object URI"},
+		{Name: "media_mime", Type: "text", Description: "Media MIME type"},
+		{Name: "media_sha256", Type: "text", Description: "Optional media content SHA-256"},
+		{Name: "derived_text", Type: "text", Description: "OCR, caption, or transcript text"},
+		{Name: "locator", Type: "jsonb", Description: "Structured page/timestamp/bounding-box locator"},
+		{Name: "occurred_at", Type: "timestamptz", Description: "Parent record event timestamp"},
+		{Name: "tags", Type: "text[]", Description: "Parent record tags"},
+	}
+	colMap := make(map[string]VirtualColumn, len(cols))
+	for _, c := range cols {
+		colMap[c.Name] = c
+	}
+	return &VirtualTable{
+		Name:      "media",
+		CTEName:   cteName,
+		IsMedia:   true,
+		Columns:   cols,
+		ColumnMap: colMap,
+		TimeCols:  map[string]bool{"occurred_at": true},
+	}
+}
+
 func buildCrossLinksVirtualTable(cteName string) *VirtualTable {
 	cols := []VirtualColumn{
 		{Name: "source_collection", Type: "text", Description: "Source collection name"},
@@ -319,6 +386,54 @@ func buildCrossLinksVirtualTable(cteName string) *VirtualTable {
 		Columns:   cols,
 		ColumnMap: colMap,
 		TimeCols:  map[string]bool{},
+	}
+}
+
+func buildSingleFieldTermsVirtualTable(cteName string, ac *AuthorizedCollection) *VirtualTable {
+	cols := []VirtualColumn{
+		{Name: "record_external_id", Type: "text", Description: "Parent record external_id"},
+		{Name: "field_name", Type: "text", Description: "Indexed metadata field name"},
+		{Name: "raw_value", Type: "text", Description: "Original indexed alias or field value"},
+		{Name: "norm_value", Type: "text", Description: "Normalized (case/accent-folded) value"},
+		{Name: "canonical_id", Type: "text", Description: "Optional canonical entity ID"},
+		{Name: "occurred_at", Type: "timestamptz", Description: "Parent record event timestamp"},
+	}
+	colMap := make(map[string]VirtualColumn, len(cols))
+	for _, c := range cols {
+		colMap[c.Name] = c
+	}
+	return &VirtualTable{
+		Name:         "field_terms",
+		CTEName:      cteName,
+		IsFieldTerms: true,
+		Collection:   ac,
+		Columns:      cols,
+		ColumnMap:    colMap,
+		TimeCols:     map[string]bool{"occurred_at": true},
+	}
+}
+
+func buildCrossFieldTermsVirtualTable(cteName string) *VirtualTable {
+	cols := []VirtualColumn{
+		{Name: "collection", Type: "text", Description: "Collection name"},
+		{Name: "record_external_id", Type: "text", Description: "Parent record external_id"},
+		{Name: "field_name", Type: "text", Description: "Indexed metadata field name"},
+		{Name: "raw_value", Type: "text", Description: "Original indexed alias or field value"},
+		{Name: "norm_value", Type: "text", Description: "Normalized (case/accent-folded) value"},
+		{Name: "canonical_id", Type: "text", Description: "Optional canonical entity ID"},
+		{Name: "occurred_at", Type: "timestamptz", Description: "Parent record event timestamp"},
+	}
+	colMap := make(map[string]VirtualColumn, len(cols))
+	for _, c := range cols {
+		colMap[c.Name] = c
+	}
+	return &VirtualTable{
+		Name:         "field_terms",
+		CTEName:      cteName,
+		IsFieldTerms: true,
+		Columns:      cols,
+		ColumnMap:    colMap,
+		TimeCols:     map[string]bool{"occurred_at": true},
 	}
 }
 

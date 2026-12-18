@@ -10,7 +10,9 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/auth"
 	"github.com/shedrachokonofua/delphi/internal/contextasm"
 	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/fuzzy"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
+	"github.com/shedrachokonofua/delphi/internal/media"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
 )
@@ -93,18 +95,53 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		}, nil, nil
 	})
 
+	recordContextOpen := func(ctx context.Context, colID int, searchID, externalID string) {
+		if store == nil || store.Pool == nil || searchID == "" || externalID == "" {
+			return
+		}
+		iss, sub := "mcp", "agent"
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			iss, sub = p.Issuer, p.Subject
+		}
+		iid := fmt.Sprintf("mcp-ctx:%s:%s", searchID, externalID)
+		_, _ = store.Pool.Exec(ctx, `
+			INSERT INTO feedback_events (interaction_id, search_id, collection_id, record_external_id, issuer, subject, action, weight, metadata)
+			VALUES ($1, $2, $3, $4, $5, $6, 'context_open', 1.5, '{"source":"mcp"}'::jsonb)
+			ON CONFLICT (interaction_id) DO NOTHING`,
+			iid, searchID, colID, externalID, iss, sub,
+		)
+	}
+
+	type mcpFieldFilter struct {
+		Field         string  `json:"field" jsonschema:"Target metadata field name (e.g. sender_aliases)."`
+		Op            string  `json:"op,omitempty" jsonschema:"Match operator: fuzzy (default), exact, prefix, or substring."`
+		Value         string  `json:"value" jsonschema:"Value or alias to match."`
+		Threshold     float64 `json:"threshold,omitempty" jsonschema:"Optional pg_trgm similarity threshold (0.05..1.0)."`
+		MatchMode     string  `json:"match_mode,omitempty" jsonschema:"Optional match strategy: auto, exact, prefix, substring, or trigram."`
+		MaxCandidates int     `json:"max_candidates,omitempty" jsonschema:"Bounded candidate cap (default 500)."`
+	}
 	type searchInput struct {
-		Collection  string   `json:"collection,omitempty" jsonschema:"Single target collection name (e.g. orion.notes)."`
-		Collections []string `json:"collections,omitempty" jsonschema:"Multiple collections for federated search (e.g. [notes, docs])."`
-		Query       string   `json:"query" jsonschema:"Search query text."`
-		Profile     string   `json:"profile,omitempty" jsonschema:"Named query profile (defaults to default)."`
-		Filter      string   `json:"filter,omitempty" jsonschema:"Optional filter expression string."`
-		Limit       int      `json:"limit,omitempty" jsonschema:"Max hits to return (default 10, max 25)."`
-		GraphHops   int      `json:"graph_hops,omitempty" jsonschema:"Optional associative graph hops (0-2)."`
+		Collection      string           `json:"collection,omitempty" jsonschema:"Single target collection name (e.g. orion.notes)."`
+		Collections     []string         `json:"collections,omitempty" jsonschema:"Multiple collections for federated search (e.g. [notes, docs])."`
+		Query           string           `json:"query,omitempty" jsonschema:"Search query text (supports \"exact phrases\", a NEAR/5 b, CamelCase/snake_case). Optional when filters are provided."`
+		Profile         string           `json:"profile,omitempty" jsonschema:"Named query profile (defaults to default)."`
+		Filter          string           `json:"filter,omitempty" jsonschema:"Optional filter expression string (supports derived.* predicates)."`
+		Filters         []mcpFieldFilter `json:"filters,omitempty" jsonschema:"Mandatory field-scoped fuzzy/exact/prefix/substring filters evaluated independently of ranking."`
+		Modalities      []string         `json:"modalities,omitempty" jsonschema:"Optional modality filter (text, image, pdf_page, audio_segment, video_segment)."`
+		Limit           int      `json:"limit,omitempty" jsonschema:"Max hits to return (default 10, max 25)."`
+		GraphHops       int      `json:"graph_hops,omitempty" jsonschema:"Optional associative graph hops (0-2)."`
+		CrossCollection bool     `json:"cross_collection,omitempty" jsonschema:"Traverse authorized record_links across collections when graph_hops > 0."`
+		ExpandNeighbors int      `json:"expand_neighbors,omitempty" jsonschema:"Inline ±k neighboring chunks around each hit (0-3)."`
+		MMRDiversity    float64  `json:"mmr_diversity,omitempty" jsonschema:"Maximal Marginal Relevance diversity (0.0-1.0)."`
+		MaxPerSource    int      `json:"max_per_source,omitempty" jsonschema:"Max hits per source/record."`
+		TypoTolerance   bool     `json:"typo_tolerance,omitempty" jsonschema:"Enable pg_trgm typo-tolerant fallback."`
+		Prefix          bool     `json:"prefix,omitempty" jsonschema:"Enable prefix/autocomplete matching."`
+		Stance          bool     `json:"stance,omitempty" jsonschema:"Compute lightweight consensus/conflict stance summary over top hits."`
+		IncludeMedia    bool     `json:"include_media,omitempty" jsonschema:"Return scoped thumbnail ImageContent / ResourceLink blocks for visual hits."`
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search",
-		Description: "Search one or multiple authorized Delphi collections using hybrid BM25 + semantic retrieval + optional associative graph boost. Returns compact token-lean hits and honest execution metadata.",
+		Description: "Search one or multiple authorized Delphi collections using hybrid BM25 + multimodal semantic retrieval + optional cross-collection graph boost, MMR diversity, inline neighbor expansion, and stance summary.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
 		lim := in.Limit
 		if lim <= 0 {
@@ -172,32 +209,98 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		q := in.Query
 		sreq := search.Request{
 			Profile:         in.Profile,
-			Query:           &q,
+			Modalities:      in.Modalities,
+			IncludeMedia:    in.IncludeMedia,
 			Limit:           lim,
 			View:            "compact",
 			MandatoryFilter: dec.MandatoryFilter,
 			ScopeHash:       dec.ScopeHash,
+			ExpandNeighbors: in.ExpandNeighbors,
+			MMRDiversity:    in.MMRDiversity,
+			MaxPerSource:    in.MaxPerSource,
+			TypoTolerance:   in.TypoTolerance,
+			Prefix:          in.Prefix,
+			Stance:          in.Stance,
+		}
+		if q != "" {
+			sreq.Query = &q
+		}
+		for _, ff := range in.Filters {
+			sreq.Filters = append(sreq.Filters, search.FieldFilter{
+				Field:         ff.Field,
+				Op:            ff.Op,
+				Value:         ff.Value,
+				Threshold:     ff.Threshold,
+				MatchMode:     ff.MatchMode,
+				MaxCandidates: ff.MaxCandidates,
+			})
 		}
 		if in.Filter != "" {
 			f := in.Filter
 			sreq.FilterExpr = &f
 		}
 		if in.GraphHops > 0 {
-			sreq.Graph = &search.GraphSpec{Hops: min(2, in.GraphHops)}
+			sreq.Graph = &search.GraphSpec{
+				Hops:            min(2, in.GraphHops),
+				CrossCollection: in.CrossCollection,
+			}
+			if in.CrossCollection {
+				if readable, lerr := listReadable(ctx); lerr == nil {
+					authMap := make(map[int]search.AuthorizedCollection, len(readable))
+					for _, ac := range readable {
+						authMap[ac.Collection.ID] = search.AuthorizedCollection{
+							Collection:      ac.Collection,
+							MandatoryFilter: ac.MandatoryFilter,
+						}
+					}
+					sreq.AuthorizedCollections = authMap
+				}
+			}
 		}
 		resp, err := eng.Search(ctx, col, sreq)
 		if err != nil {
 			return nil, nil, err
 		}
 		b, _ := json.MarshalIndent(resp, "", "  ")
+		contents := []mcp.Content{&mcp.TextContent{Text: string(b)}}
+		if in.IncludeMedia {
+			attached := 0
+			for _, h := range resp.Hits {
+				if h.MediaURI == nil || *h.MediaURI == "" {
+					continue
+				}
+				if attached < 4 && eng != nil && eng.MediaFetcher != nil && (h.Modality == "image" || h.Modality == "pdf_page") {
+					if fetched, ferr := eng.MediaFetcher.Fetch(ctx, *h.MediaURI, "", ""); ferr == nil {
+						if norm, nmime, _, _, nerr := media.NormalizeImage(fetched.Data, fetched.MimeType, 512); nerr == nil {
+							contents = append(contents, &mcp.ImageContent{
+								Data:     norm,
+								MIMEType: nmime,
+							})
+							attached++
+							continue
+						}
+					}
+				}
+				mime := ""
+				if h.MediaMime != nil {
+					mime = *h.MediaMime
+				}
+				contents = append(contents, &mcp.ResourceLink{
+					URI:      *h.MediaURI,
+					Name:     h.RecordExternalID,
+					MIMEType: mime,
+				})
+			}
+		}
 		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+			Content: contents,
 		}, nil, nil
 	})
 
 	type getRecordInput struct {
 		Collection string `json:"collection" jsonschema:"Collection name."`
 		ExternalID string `json:"external_id" jsonschema:"Record external_id to fetch."`
+		SearchID   string `json:"search_id,omitempty" jsonschema:"Optional search_id from prior search call (records agent context_open utility signal for LTR)."`
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_record",
@@ -215,6 +318,7 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		if err != nil {
 			return nil, nil, err
 		}
+		recordContextOpen(ctx, col.ID, in.SearchID, in.ExternalID)
 		b, _ := json.MarshalIndent(rec, "", "  ")
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
@@ -225,6 +329,7 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		Collection      string `json:"collection" jsonschema:"Collection name."`
 		ExternalID      string `json:"external_id" jsonschema:"Record external_id to expand."`
 		ChunkID         string `json:"chunk_id,omitempty" jsonschema:"Optional center chunk_id."`
+		SearchID        string `json:"search_id,omitempty" jsonschema:"Optional search_id from prior search call (records agent context_open utility signal for LTR)."`
 		ExpandNeighbors int    `json:"expand_neighbors,omitempty" jsonschema:"Adjacent chunks ±k to include (0-5, default 1)."`
 		IncludeParent   bool   `json:"include_parent,omitempty" jsonschema:"Walk parent_external_id hierarchy (default true)."`
 		MaxTokens       int    `json:"max_tokens,omitempty" jsonschema:"Max token budget (default 2000)."`
@@ -257,6 +362,7 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		if err != nil {
 			return nil, nil, err
 		}
+		recordContextOpen(ctx, col.ID, in.SearchID, in.ExternalID)
 		b, _ := json.MarshalIndent(res, "", "  ")
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
@@ -351,6 +457,56 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 			"timing_ms": res.TimingMs,
 		}
 		b, _ := json.MarshalIndent(payload, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	type matchFieldInput struct {
+		Collection    string  `json:"collection" jsonschema:"Target collection name."`
+		Field         string  `json:"field" jsonschema:"Indexed metadata field name (e.g. sender_aliases)."`
+		Query         string  `json:"query" jsonschema:"Prefix, substring, exact, or fuzzy text to resolve."`
+		MatchMode     string  `json:"match_mode,omitempty" jsonschema:"auto (default), exact, prefix, substring, or trigram."`
+		Threshold     float64 `json:"threshold,omitempty" jsonschema:"Optional pg_trgm similarity threshold (0.05..1.0)."`
+		Deduplicate   bool    `json:"deduplicate,omitempty" jsonschema:"Collapse matching aliases per canonical entity ID."`
+		Limit         int     `json:"limit,omitempty" jsonschema:"Max matches to return (default 20, max 100)."`
+		Cursor        string  `json:"cursor,omitempty" jsonschema:"Deterministic pagination cursor from previous response."`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "match_field",
+		Description: "Field-scoped fuzzy lexical matching, autocomplete, and canonical entity resolution across indexed record metadata and aliases.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in matchFieldInput) (*mcp.CallToolResult, any, error) {
+		col, err := store.GetCollection(ctx, in.Collection)
+		if err != nil {
+			return nil, nil, fmt.Errorf("collection %q: %w", in.Collection, err)
+		}
+		dec, err := resolveRead(ctx, col)
+		if err != nil {
+			return nil, nil, err
+		}
+		fe := fuzzy.NewEngine(store, nil)
+		if eng != nil && eng.Fuzzy != nil {
+			fe = eng.Fuzzy
+		}
+		var cur *string
+		if in.Cursor != "" {
+			c := in.Cursor
+			cur = &c
+		}
+		res, err := fe.MatchField(ctx, col, fuzzy.MatchRequest{
+			Field:           in.Field,
+			Query:           in.Query,
+			MatchMode:       in.MatchMode,
+			Threshold:       in.Threshold,
+			Deduplicate:     in.Deduplicate,
+			Limit:           in.Limit,
+			Cursor:          cur,
+			MandatoryFilter: dec.MandatoryFilter,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
 		}, nil, nil

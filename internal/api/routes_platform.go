@@ -13,6 +13,9 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/contextasm"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/eval"
+	"github.com/shedrachokonofua/delphi/internal/filter"
+	"github.com/shedrachokonofua/delphi/internal/fuzzy"
+	"github.com/shedrachokonofua/delphi/internal/ltr"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
@@ -36,7 +39,7 @@ type FeedbackRequest struct {
 	SearchID         *string           `json:"search_id,omitempty"`
 	Collection       string            `json:"collection" minLength:"1"`
 	RecordExternalID string            `json:"record_external_id" minLength:"1"`
-	Action           string            `json:"action" enum:"impression,click,save,read,skip,dismiss,thumbs_up,thumbs_down"`
+	Action           string            `json:"action" enum:"impression,click,save,read,skip,dismiss,thumbs_up,thumbs_down,cite,context_open"`
 	Position         *int              `json:"position,omitempty"`
 	Weight           float64           `json:"weight,omitempty" required:"false"`
 	Metadata         map[string]string `json:"metadata,omitempty"`
@@ -187,6 +190,95 @@ type RecommendRequest struct {
 	TasteRubric         *string     `json:"taste_rubric,omitempty"`
 	JudgeProvider       string      `json:"judge_provider,omitempty" required:"false"`
 	ExcludeSeeds        bool        `json:"exclude_seeds,omitempty" required:"false"`
+	Modalities          []string    `json:"modalities,omitempty" maxItems:"5"`
+}
+
+// --- Pure-Go Regularized LTR DTOs (Pillar 5) ---
+
+type TrainLTRRequest struct {
+	Profile     string  `json:"profile,omitempty" required:"false"`
+	L2Lambda    float64 `json:"l2_lambda,omitempty" required:"false"`
+	AutoPromote bool    `json:"auto_promote,omitempty" required:"false"`
+}
+
+type LTRModelDTO struct {
+	ProfileName     string         `json:"profile_name"`
+	Version         int            `json:"version"`
+	Status          string         `json:"status" enum:"candidate,active,retired,rejected"`
+	FeatureNames    []string       `json:"feature_names" nullable:"false"`
+	Weights         []float64      `json:"weights" nullable:"false"`
+	Bias            float64        `json:"bias"`
+	TrainingPairs   int            `json:"training_pairs"`
+	SourceCounts    map[string]int `json:"source_counts,omitempty"`
+	BaselineNDCG10  *float64       `json:"baseline_ndcg_at_10,omitempty"`
+	CandidateNDCG10 *float64       `json:"candidate_ndcg_at_10,omitempty"`
+	Notes           string         `json:"notes,omitempty"`
+	CreatedAt       time.Time      `json:"created_at"`
+}
+
+type ListLTRModelsResult struct {
+	Models []LTRModelDTO `json:"models" nullable:"false"`
+}
+
+// --- Field-Scoped Fuzzy Matching & Canonical Entity Resolution DTOs (OpenAPI 3.0.3-safe) ---
+
+type FieldMatchRequest struct {
+	Query         string      `json:"query" minLength:"1" doc:"Prefix, substring, exact, or fuzzy text to match against the field."`
+	MatchMode     string      `json:"match_mode,omitempty" enum:"auto,exact,prefix,substring,trigram" required:"false"`
+	Threshold     float64     `json:"threshold,omitempty" minimum:"0.05" maximum:"1" required:"false"`
+	CaseFold      *bool       `json:"case_fold,omitempty"`
+	StripAccents  *bool       `json:"strip_accents,omitempty"`
+	Deduplicate   bool        `json:"deduplicate,omitempty" required:"false" doc:"Collapse multiple matching aliases per canonical entity ID (or normalized value)."`
+	MaxCandidates int         `json:"max_candidates,omitempty" minimum:"1" maximum:"5000" required:"false"`
+	Limit         int         `json:"limit,omitempty" minimum:"1" maximum:"100" required:"false"`
+	Cursor        *string     `json:"cursor,omitempty" doc:"Deterministic pagination cursor returned by a previous call."`
+	Filter        *string     `json:"filter,omitempty" doc:"Optional record-level filter expression; mutually exclusive with where."`
+	Where         *FilterNode `json:"where,omitempty" doc:"Optional structured record-level filter AST; mutually exclusive with filter."`
+}
+
+type FieldMatchItemDTO struct {
+	Value           string   `json:"value"`
+	NormalizedValue string   `json:"normalized_value"`
+	CanonicalID     string   `json:"canonical_id,omitempty"`
+	DisplayValue    string   `json:"display_value,omitempty"`
+	Similarity      float64  `json:"similarity"`
+	MatchType       string   `json:"match_type"`
+	RecordCount     int      `json:"record_count"`
+	Aliases         []string `json:"aliases,omitempty"`
+}
+
+type FieldMatchResult struct {
+	Field           string              `json:"field"`
+	NormalizedQuery string              `json:"normalized_query"`
+	Matches         []FieldMatchItemDTO `json:"matches" nullable:"false"`
+	NextCursor      *string             `json:"next_cursor,omitempty"`
+	TotalCandidates int                 `json:"total_candidates"`
+	FallbackUsed    string              `json:"fallback_used,omitempty"`
+	TimingMs        int                 `json:"timing_ms"`
+}
+
+type FieldEntityInputDTO struct {
+	FieldName    string            `json:"field_name" minLength:"1"`
+	CanonicalID  string            `json:"canonical_id" minLength:"1"`
+	DisplayValue string            `json:"display_value,omitempty" required:"false"`
+	Aliases      []string          `json:"aliases" minItems:"1"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
+}
+
+type UpsertFieldEntitiesRequest struct {
+	Entities []FieldEntityInputDTO `json:"entities" minItems:"1" maxItems:"2000"`
+}
+
+type UpsertFieldEntitiesResult struct {
+	Collection string `json:"collection"`
+	Upserted   int    `json:"upserted"`
+}
+
+type DeleteFieldEntityResult struct {
+	Collection  string `json:"collection"`
+	FieldName   string `json:"field_name"`
+	CanonicalID string `json:"canonical_id"`
+	Deleted     bool   `json:"deleted"`
 }
 
 type DeleteGenerationResult struct {
@@ -262,11 +354,12 @@ type SQLRow struct {
 }
 
 type SQLQueryResult struct {
-	Columns   []SQLColumn `json:"columns" nullable:"false"`
-	Rows      []SQLRow    `json:"rows" nullable:"false"`
-	RowCount  int         `json:"row_count"`
-	Truncated bool        `json:"truncated"`
-	TimingMs  int         `json:"timing_ms"`
+	Columns    []SQLColumn `json:"columns" nullable:"false"`
+	Rows       []SQLRow    `json:"rows" nullable:"false"`
+	RowCount   int         `json:"row_count"`
+	Truncated  bool        `json:"truncated"`
+	Exhaustive bool        `json:"exhaustive"`
+	TimingMs   int         `json:"timing_ms"`
 }
 
 type SQLSchemaColumn struct {
@@ -533,15 +626,16 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		Description: "Atomically flip active_generation to a built generation (retains prior gen for rollback).",
 		Tags:        []string{"Generations"},
 	}, func(ctx context.Context, in *struct {
-		Col string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
-		Gen string `path:"gen" pattern:"^[0-9]+$"`
+		Col   string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Gen   string `path:"gen" pattern:"^[0-9]+$"`
+		Force bool   `query:"force" doc:"Allow promoting an incomplete building generation"`
 	}) (*struct{ Body GenerationResult }, error) {
 		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
 		if err != nil {
 			return nil, err
 		}
 		genID, _ := strconv.ParseInt(in.Gen, 10, 64)
-		g, err := s.Store.PromoteGeneration(ctx, col, genID)
+		g, err := s.Store.PromoteGeneration(ctx, col, genID, in.Force)
 		if errors.Is(err, db.ErrNotFound) {
 			return nil, huma.Error404NotFound("generation not found")
 		}
@@ -735,6 +829,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			TasteRubric:         in.Body.TasteRubric,
 			JudgeProvider:       in.Body.JudgeProvider,
 			ExcludeSeeds:        in.Body.ExcludeSeeds,
+			Modalities:          in.Body.Modalities,
 		})
 		if errors.Is(err, recommend.ErrBadRequest) {
 			return nil, huma.Error422UnprocessableEntity(err.Error())
@@ -778,6 +873,16 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		return &struct{ Body ListNamespaceGrantsResult }{Body: ListNamespaceGrantsResult{Grants: out}}, nil
 	})
 
+	type RedriveIngestDLQRequest struct {
+		Collection string `json:"collection,omitempty" required:"false"`
+		Limit      int    `json:"limit,omitempty" minimum:"1" maximum:"1000" required:"false"`
+	}
+	type RedriveIngestDLQResult struct {
+		Redriven  int `json:"redriven"`
+		Skipped   int `json:"skipped"`
+		Remaining int `json:"remaining"`
+	}
+
 	huma.Register(humaAPI, huma.Operation{
 		OperationID: "redriveIngestDLQ",
 		Method:      http.MethodPost,
@@ -786,16 +891,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		Description: "Republish dead-lettered NATS JetStream ingest messages from DELPHI_INGEST_DLQ back to DELPHI_INGEST (global admin only).",
 		Tags:        []string{"Admin"},
 	}, func(ctx context.Context, in *struct {
-		Body struct {
-			Collection string `json:"collection,omitempty" required:"false"`
-			Limit      int    `json:"limit,omitempty" minimum:"1" maximum:"1000" required:"false"`
-		} `json:"body"`
+		Body RedriveIngestDLQRequest `json:"body"`
 	}) (*struct {
-		Body struct {
-			Redriven  int `json:"redriven"`
-			Skipped   int `json:"skipped"`
-			Remaining int `json:"remaining"`
-		}
+		Body RedriveIngestDLQResult
 	}, error) {
 		if err := s.requireGlobalAdmin(ctx); err != nil {
 			return nil, err
@@ -807,17 +905,13 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		if err != nil {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
-		out := &struct {
-			Body struct {
-				Redriven  int `json:"redriven"`
-				Skipped   int `json:"skipped"`
-				Remaining int `json:"remaining"`
-			}
-		}{}
-		out.Body.Redriven = res.Redriven
-		out.Body.Skipped = res.Skipped
-		out.Body.Remaining = res.Remaining
-		return out, nil
+		return &struct{ Body RedriveIngestDLQResult }{
+			Body: RedriveIngestDLQResult{
+				Redriven:  res.Redriven,
+				Skipped:   res.Skipped,
+				Remaining: res.Remaining,
+			},
+		}, nil
 	})
 
 	huma.Register(humaAPI, huma.Operation{
@@ -975,6 +1069,263 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		}
 		return &struct{ Body SQLQueryResult }{Body: toSQLQueryResult(res)}, nil
 	})
+
+	// 9. Pillar 5: Pure-Go Regularized LTR Training, Listing & Rollback/Promote
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "trainLTRModel",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/ltr/train",
+		Summary:     "Train LTR model",
+		Description: "Train a regularized pairwise linear LTR ranker from logged search features and feedback/agent signals, optionally gated by a golden eval set.",
+		Tags:        []string{"Eval & Feedback"},
+	}, func(ctx context.Context, in *struct {
+		Col  string          `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body TrainLTRRequest `json:"body"`
+	}) (*struct{ Body LTRModelDTO }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		if err != nil {
+			return nil, err
+		}
+		if s.LTR == nil {
+			return nil, huma.Error503ServiceUnavailable("LTR service not enabled")
+		}
+		m, err := s.LTR.TrainAndGate(ctx, col.ID, in.Body.Profile, in.Body.L2Lambda, in.Body.AutoPromote)
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity(err.Error())
+		}
+		return &struct{ Body LTRModelDTO }{Body: toLTRModelDTO(m)}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "listLTRModels",
+		Method:      http.MethodGet,
+		Path:        "/v1/collections/{col}/ltr/models",
+		Summary:     "List LTR models",
+		Description: "List trained LTR model versions and their validation metrics for a collection.",
+		Tags:        []string{"Eval & Feedback"},
+	}, func(ctx context.Context, in *struct {
+		Col string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+	}) (*struct{ Body ListLTRModelsResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		if s.LTR == nil {
+			return &struct{ Body ListLTRModelsResult }{Body: ListLTRModelsResult{Models: []LTRModelDTO{}}}, nil
+		}
+		models, err := s.LTR.ListModels(ctx, col.ID)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		out := make([]LTRModelDTO, 0, len(models))
+		for i := range models {
+			out = append(out, toLTRModelDTO(&models[i]))
+		}
+		return &struct{ Body ListLTRModelsResult }{Body: ListLTRModelsResult{Models: out}}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "promoteLTRModel",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/ltr/models/{version}/promote",
+		Summary:     "Promote or rollback LTR model",
+		Description: "Atomically promote (or roll back to) a specific LTR model version for a collection.",
+		Tags:        []string{"Eval & Feedback"},
+	}, func(ctx context.Context, in *struct {
+		Col     string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Version int    `path:"version" minimum:"1"`
+		Profile string `query:"profile" required:"false" doc:"Target query profile (defaults to default)."`
+	}) (*struct{ Body LTRModelDTO }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		if err != nil {
+			return nil, err
+		}
+		if s.LTR == nil {
+			return nil, huma.Error503ServiceUnavailable("LTR service not enabled")
+		}
+		prof := in.Profile
+		if prof == "" {
+			prof = "default"
+		}
+		m, err := s.LTR.PromoteOrRollback(ctx, col.ID, prof, in.Version)
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, huma.Error404NotFound("LTR model version not found")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body LTRModelDTO }{Body: toLTRModelDTO(m)}, nil
+	})
+
+	// 10. Field-Scoped Fuzzy Lexical Matching, Autocomplete & Canonical Entity Resolution
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "matchFieldValues",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/fields/{field}/match",
+		Summary:     "Fuzzy match & autocomplete field values",
+		Description: "Index-backed exact, prefix, substring, and pg_trgm similarity lookup over an indexed metadata field or alias set with canonical entity resolution, deduplication, and deterministic cursor pagination.",
+		Tags:        []string{"Search"},
+	}, func(ctx context.Context, in *struct {
+		Col   string            `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Field string            `path:"field" pattern:"^[a-zA-Z0-9._-]{1,64}$"`
+		Body  FieldMatchRequest `json:"body"`
+	}) (*struct{ Body FieldMatchResult }, error) {
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		if in.Body.Filter != nil && in.Body.Where != nil {
+			return nil, huma.Error422UnprocessableEntity("filter and where are mutually exclusive")
+		}
+		var userFilter *filter.Node
+		if in.Body.Where != nil {
+			userFilter, err = convertFilterNode(in.Body.Where)
+			if err != nil {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+		} else if in.Body.Filter != nil && *in.Body.Filter != "" {
+			userFilter, err = filter.ParseExpression(*in.Body.Filter, col.FieldSchema)
+			if err != nil {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+		}
+		res, err := s.Fuzzy.MatchField(ctx, col, fuzzy.MatchRequest{
+			Field:           in.Field,
+			Query:           in.Body.Query,
+			MatchMode:       in.Body.MatchMode,
+			Threshold:       in.Body.Threshold,
+			CaseFold:        in.Body.CaseFold,
+			StripAccents:    in.Body.StripAccents,
+			Deduplicate:     in.Body.Deduplicate,
+			MaxCandidates:   in.Body.MaxCandidates,
+			Limit:           in.Body.Limit,
+			Cursor:          in.Body.Cursor,
+			MandatoryFilter: dec.MandatoryFilter,
+			UserFilter:      userFilter,
+		})
+		if err != nil {
+			if errors.Is(err, fuzzy.ErrBadRequest) || errors.Is(err, filter.ErrInvalidFilter) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		items := make([]FieldMatchItemDTO, 0, len(res.Matches))
+		for _, m := range res.Matches {
+			items = append(items, FieldMatchItemDTO{
+				Value:           m.Value,
+				NormalizedValue: m.NormalizedValue,
+				CanonicalID:     m.CanonicalID,
+				DisplayValue:    m.DisplayValue,
+				Similarity:      m.Similarity,
+				MatchType:       m.MatchType,
+				RecordCount:     m.RecordCount,
+				Aliases:         m.Aliases,
+			})
+		}
+		return &struct{ Body FieldMatchResult }{
+			Body: FieldMatchResult{
+				Field:           res.Field,
+				NormalizedQuery: res.NormalizedQuery,
+				Matches:         items,
+				NextCursor:      res.NextCursor,
+				TotalCandidates: res.TotalCandidates,
+				FallbackUsed:    res.FallbackUsed,
+				TimingMs:        res.TimingMs,
+			},
+		}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "upsertFieldEntities",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/entities/batch",
+		Summary:     "Batch upsert canonical field entities & aliases",
+		Description: "Register or update canonical entities and their multivalued aliases for collection-generic field-scoped fuzzy entity resolution.",
+		Tags:        []string{"Records"},
+	}, func(ctx context.Context, in *struct {
+		Col  string                     `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body UpsertFieldEntitiesRequest `json:"body"`
+	}) (*struct{ Body UpsertFieldEntitiesResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		if err != nil {
+			return nil, err
+		}
+		inputs := make([]fuzzy.EntityInput, 0, len(in.Body.Entities))
+		for _, e := range in.Body.Entities {
+			inputs = append(inputs, fuzzy.EntityInput{
+				FieldName:    e.FieldName,
+				CanonicalID:  e.CanonicalID,
+				DisplayValue: e.DisplayValue,
+				Aliases:      e.Aliases,
+				Metadata:     e.Metadata,
+			})
+		}
+		n, err := s.Fuzzy.UpsertEntities(ctx, col, inputs)
+		if err != nil {
+			if errors.Is(err, fuzzy.ErrBadRequest) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body UpsertFieldEntitiesResult }{
+			Body: UpsertFieldEntitiesResult{Collection: col.Name, Upserted: n},
+		}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "deleteFieldEntity",
+		Method:      http.MethodDelete,
+		Path:        "/v1/collections/{col}/entities/{field}/{canonical_id}",
+		Summary:     "Delete canonical field entity",
+		Description: "Remove a canonical entity and its aliases from a collection field.",
+		Tags:        []string{"Records"},
+	}, func(ctx context.Context, in *struct {
+		Col         string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Field       string `path:"field" pattern:"^[a-zA-Z0-9._-]{1,64}$"`
+		CanonicalID string `path:"canonical_id" minLength:"1" maxLength:"256"`
+	}) (*struct{ Body DeleteFieldEntityResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		if err != nil {
+			return nil, err
+		}
+		deleted, err := s.Fuzzy.DeleteEntity(ctx, col, in.Field, in.CanonicalID)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body DeleteFieldEntityResult }{
+			Body: DeleteFieldEntityResult{
+				Collection:  col.Name,
+				FieldName:   in.Field,
+				CanonicalID: in.CanonicalID,
+				Deleted:     deleted,
+			},
+		}, nil
+	})
+}
+
+func toLTRModelDTO(m *ltr.Model) LTRModelDTO {
+	w := append([]float64(nil), m.Weights...)
+	if w == nil {
+		w = []float64{}
+	}
+	fn := append([]string(nil), m.FeatureNames...)
+	if fn == nil {
+		fn = []string{}
+	}
+	return LTRModelDTO{
+		ProfileName:     m.ProfileName,
+		Version:         m.Version,
+		Status:          m.Status,
+		FeatureNames:    fn,
+		Weights:         w,
+		Bias:            m.Bias,
+		TrainingPairs:   m.TrainingPairs,
+		SourceCounts:    m.SourceCounts,
+		BaselineNDCG10:  m.BaselineNDCG10,
+		CandidateNDCG10: m.CandidateNDCG10,
+		Notes:           m.Notes,
+		CreatedAt:       m.CreatedAt,
+	}
 }
 
 func mapSQLErr(err error) error {
@@ -1013,11 +1364,12 @@ func toSQLQueryResult(r *sqlquery.Result) SQLQueryResult {
 		rows[i] = SQLRow{Values: cells}
 	}
 	return SQLQueryResult{
-		Columns:   cols,
-		Rows:      rows,
-		RowCount:  r.RowCount,
-		Truncated: r.Truncated,
-		TimingMs:  r.TimingMs,
+		Columns:    cols,
+		Rows:       rows,
+		RowCount:   r.RowCount,
+		Truncated:  r.Truncated,
+		Exhaustive: r.Exhaustive,
+		TimingMs:   r.TimingMs,
 	}
 }
 

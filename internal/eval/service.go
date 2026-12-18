@@ -237,8 +237,8 @@ func (s *Service) ExecuteEvalRun(ctx context.Context, runID uuid.UUID) error {
 			Profile:    profileName,
 			Query:      &qStr,
 			FilterExpr: gq.Filter,
-			Limit:      100,
-			View:       "ids_only",
+			Limit:      120,
+			View:       "compact",
 		})
 		latMs = append(latMs, float64(time.Since(t0).Microseconds())/1000.0)
 		if err != nil {

@@ -30,6 +30,7 @@ type Node struct {
 	BoolValue   *bool
 	IntValue    *int64
 	TimeValue   *time.Time
+	Threshold   *float64
 	Strings     []string
 	Ints        []int64
 }
@@ -72,6 +73,7 @@ type nodeJSON struct {
 	BoolValue   *bool      `json:"bool_value,omitempty"`
 	IntValue    any        `json:"int_value,omitempty"`
 	TimeValue   *time.Time `json:"time_value,omitempty"`
+	Threshold   *float64   `json:"threshold,omitempty"`
 	Strings     []string   `json:"strings,omitempty"`
 	Ints        []any      `json:"ints,omitempty"`
 }
@@ -104,6 +106,7 @@ func (nj *nodeJSON) toNode() (*Node, error) {
 		StringValue: nj.StringValue,
 		BoolValue:   nj.BoolValue,
 		TimeValue:   nj.TimeValue,
+		Threshold:   nj.Threshold,
 	}
 	if len(nj.Strings) > 0 {
 		n.Strings = append([]string(nil), nj.Strings...)
@@ -165,6 +168,7 @@ type canonicalNodeJSON struct {
 	BoolValue   *bool               `json:"bool_value,omitempty"`
 	IntValue    *string             `json:"int_value,omitempty"`
 	TimeValue   *string             `json:"time_value,omitempty"`
+	Threshold   *float64            `json:"threshold,omitempty"`
 	Strings     []string            `json:"strings,omitempty"`
 	Ints        []string            `json:"ints,omitempty"`
 }
@@ -178,6 +182,7 @@ func toCanonicalJSON(n *Node) *canonicalNodeJSON {
 		Op:          n.Op,
 		StringValue: n.StringValue,
 		BoolValue:   n.BoolValue,
+		Threshold:   n.Threshold,
 	}
 	if n.IntValue != nil {
 		s := strconv.FormatInt(*n.IntValue, 10)
@@ -499,6 +504,38 @@ func (c *compiler) columnExpr(field string) (string, db.FieldDef, error) {
 	if field == "tags" {
 		return c.alias + ".tags", db.FieldDef{Type: "keyword[]", Slot: "tags", Filterable: true, Facetable: true}, nil
 	}
+	// Built-in media_modalities array on records (Pillar 1)
+	if field == "media_modalities" {
+		if c.alias != "r" {
+			c.needsRecJoin = true
+		}
+		return c.recAlias + ".media_modalities", db.FieldDef{Type: "keyword[]", Filterable: true, Facetable: true}, nil
+	}
+	// Pillar 3: Filterable derived.* predicates (auto-tagger labels, probs, or flat derived keys)
+	if strings.HasPrefix(field, "derived.") {
+		rest := strings.TrimPrefix(field, "derived.")
+		parts := strings.Split(rest, ".")
+		if len(parts) < 1 || len(parts) > 2 || parts[0] == "" || (len(parts) == 2 && parts[1] == "") {
+			return "", db.FieldDef{}, fmt.Errorf("%w: invalid derived field path %q", ErrInvalidFilter, field)
+		}
+		if c.alias != "r" {
+			c.needsRecJoin = true
+		}
+		kArg := c.addArg(parts[0])
+		if len(parts) == 1 {
+			// Supports both {"label": "urgent", "prob": 0.9} objects and plain scalar derived values.
+			expr := fmt.Sprintf("COALESCE((%s.derived -> %s ->> 'label'), (%s.derived ->> %s))", c.recAlias, kArg, c.recAlias, kArg)
+			return expr, db.FieldDef{Type: "keyword", Filterable: true}, nil
+		}
+		subArg := c.addArg(parts[1])
+		raw := fmt.Sprintf("(%s.derived -> %s ->> %s)", c.recAlias, kArg, subArg)
+		switch strings.ToLower(parts[1]) {
+		case "prob", "score", "confidence":
+			return fmt.Sprintf("NULLIF(%s, '')::double precision", raw), db.FieldDef{Type: "float64", Filterable: true}, nil
+		default:
+			return raw, db.FieldDef{Type: "keyword", Filterable: true}, nil
+		}
+	}
 	def, ok := c.col.FieldSchema[field]
 	if !ok {
 		return "", db.FieldDef{}, fmt.Errorf("%w: undeclared filter field %q", ErrInvalidFilter, field)
@@ -626,14 +663,36 @@ func (c *compiler) emit(n *Node) (string, error) {
 		return fmt.Sprintf("%s LIKE %s ESCAPE '\\'", colExpr, p), nil
 
 	case "fuzzy":
-		if def.Type != "trgm_text" {
-			return "", fmt.Errorf("%w: fuzzy only supported on trgm_text fields (e.g. actor_label/title)", ErrInvalidFilter)
+		if !def.IsFuzzyEnabled() {
+			return "", fmt.Errorf("%w: fuzzy only supported on fuzzy-enabled or trgm_text fields (got %q)", ErrInvalidFilter, n.Field)
 		}
-		if n.StringValue == nil {
-			return "", fmt.Errorf("%w: fuzzy requires string_value", ErrInvalidFilter)
+		if n.StringValue == nil || strings.TrimSpace(*n.StringValue) == "" {
+			return "", fmt.Errorf("%w: fuzzy requires non-empty string_value", ErrInvalidFilter)
+		}
+		thresh := 0.35
+		if def.Fuzzy != nil && def.Fuzzy.DefaultThreshold > 0 {
+			thresh = def.Fuzzy.DefaultThreshold
+		}
+		if n.Threshold != nil && *n.Threshold > 0 && *n.Threshold <= 1.0 {
+			thresh = *n.Threshold
+		}
+		qLower := strings.ToLower(strings.TrimSpace(*n.StringValue))
+		if def.Type == "trgm_text[]" || (def.Fuzzy != nil && def.Fuzzy.Enabled) {
+			if c.alias != "r" {
+				c.needsRecJoin = true
+			}
+			pField := c.addArg(n.Field)
+			pQ := c.addArg(qLower)
+			pLike := c.addArg("%" + escapeLike(qLower) + "%")
+			pThresh := c.addArg(thresh)
+			return fmt.Sprintf(
+				`EXISTS (SELECT 1 FROM %s ft WHERE ft.record_id = %s.id AND ft.field_name = %s AND (ft.norm_value = %s OR ft.norm_value LIKE %s ESCAPE '\' OR similarity(ft.norm_value, %s) >= %s OR word_similarity(%s, ft.norm_value) >= %s))`,
+				c.col.FieldTermsTable(), c.recAlias, pField, pQ, pLike, pQ, pThresh, pQ, pThresh,
+			), nil
 		}
 		p := c.addArg(*n.StringValue)
-		return fmt.Sprintf("(%s %% %s OR word_similarity(%s, %s) >= 0.4)", colExpr, p, p, colExpr), nil
+		pThresh := c.addArg(thresh)
+		return fmt.Sprintf("(similarity(%s, %s) >= %s OR word_similarity(%s, %s) >= %s)", colExpr, p, pThresh, p, colExpr, pThresh), nil
 
 	default:
 		return "", fmt.Errorf("%w: unsupported operator %q", ErrInvalidFilter, n.Op)
@@ -652,6 +711,18 @@ func (c *compiler) scalarOperand(n *Node, typ string) (any, error) {
 			return nil, fmt.Errorf("%w: field %q requires int_value", ErrInvalidFilter, n.Field)
 		}
 		return *n.IntValue, nil
+	case "float64":
+		if n.StringValue != nil {
+			f, err := strconv.ParseFloat(strings.TrimSpace(*n.StringValue), 64)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid float %q for %q", ErrInvalidFilter, *n.StringValue, n.Field)
+			}
+			return f, nil
+		}
+		if n.IntValue != nil {
+			return float64(*n.IntValue), nil
+		}
+		return nil, fmt.Errorf("%w: field %q requires numeric value", ErrInvalidFilter, n.Field)
 	case "timestamptz":
 		if n.TimeValue != nil {
 			return n.TimeValue.UTC(), nil
@@ -911,7 +982,7 @@ func (p *exprParser) parseLeaf() (*Node, error) {
 	}
 
 	def := p.schema[field]
-	if field == "tags" {
+	if field == "tags" || field == "media_modalities" {
 		def = db.FieldDef{Type: "keyword[]"}
 	}
 

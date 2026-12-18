@@ -51,8 +51,8 @@ func TestRoundtrip(t *testing.T) {
 		Query: &q,
 		Where: &FilterNode{
 			And: &[]FilterNode{
-				{Field: ptr("is_bulk"), Op: ptr(Eq), BoolValue: &bFalse},
-				{Field: ptr("source_kind"), Op: ptr(In), Strings: &[]string{"email", "matrix"}},
+				{Field: ptr("is_bulk"), Op: ptr(FilterNodeOpEq), BoolValue: &bFalse},
+				{Field: ptr("source_kind"), Op: ptr(FilterNodeOpIn), Strings: &[]string{"email", "matrix"}},
 			},
 		},
 	}
@@ -153,7 +153,7 @@ echo "==> [3/5] Python (openapi-python-client)"
 import sys
 sys.path.insert(0, "./pkg")
 from delphi_search_rag_api_client import AuthenticatedClient
-from delphi_search_rag_api_client.api.default import search_collection
+from delphi_search_rag_api_client.api.search import search_collection
 from delphi_search_rag_api_client.models import FilterNode, FilterNodeOp, SearchRequest
 
 client = AuthenticatedClient(base_url="http://127.0.0.1:${PORT}", token="test-jwt")

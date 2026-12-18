@@ -21,7 +21,9 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/events"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
+	"github.com/shedrachokonofua/delphi/internal/media"
 	"github.com/shedrachokonofua/delphi/internal/metrics"
+	"golang.org/x/sync/singleflight"
 )
 
 // EvalExecutor runs an async eval_runs entry (wired from internal/eval to avoid import cycles).
@@ -29,9 +31,33 @@ type EvalExecutor interface {
 	ExecuteEvalRun(ctx context.Context, runID uuid.UUID) error
 }
 
+// LTRExecutor runs an async ltr_train job (wired from internal/ltr to avoid import cycles).
+type LTRExecutor interface {
+	ExecuteLTRTrain(ctx context.Context, collectionID int, profileName string) error
+}
+
+// EmbedInput represents one text or multimodal item submitted to /v1/embeddings.
+type EmbedInput struct {
+	Text         string
+	ImageDataURI string
+	AudioDataURI string
+	VideoDataURI string
+	Instruction  string
+}
+
+func (e EmbedInput) IsMultimodal() bool {
+	return e.ImageDataURI != "" || e.AudioDataURI != "" || e.VideoDataURI != ""
+}
+
 // Embedder computes 1024-dim embeddings for a batch of input strings.
 type Embedder interface {
 	Embed(ctx context.Context, model string, inputs []string) ([][]float32, error)
+}
+
+// MultimodalEmbedder extends Embedder with multimodal /v1/embeddings payloads (text + inline data URIs).
+type MultimodalEmbedder interface {
+	Embedder
+	EmbedMultimodal(ctx context.Context, model string, inputs []EmbedInput) ([][]float32, error)
 }
 
 // LiteLLMEmbedder calls OpenAI-compatible /v1/embeddings (LiteLLM -> llama-swap qwen3-embedding:0.6b).
@@ -138,7 +164,71 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:cut]
 }
 
+// EmbedMultimodal embeds a mixed batch of text and multimodal inputs over the single OpenAI/LiteLLM /v1/embeddings contract.
+// Pure text batches delegate directly to the fast string-array path.
+func (e *LiteLLMEmbedder) EmbedMultimodal(ctx context.Context, model string, inputs []EmbedInput) ([][]float32, error) {
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	hasMM := false
+	for _, in := range inputs {
+		if in.IsMultimodal() {
+			hasMM = true
+			break
+		}
+	}
+	if !hasMM {
+		strs := make([]string, len(inputs))
+		for i, in := range inputs {
+			strs[i] = in.Text
+		}
+		return e.Embed(ctx, model, strs)
+	}
+	out := make([][]float32, len(inputs))
+	for start := 0; start < len(inputs); start += embedSubBatchMaxItems {
+		end := min(len(inputs), start+embedSubBatchMaxItems)
+		sub := inputs[start:end]
+		wire := make([]any, len(sub))
+		for i, in := range sub {
+			if !in.IsMultimodal() {
+				wire[i] = truncateUTF8(in.Text, embedSingleMaxChars)
+				continue
+			}
+			item := map[string]any{}
+			if strings.TrimSpace(in.Text) != "" {
+				item["text"] = truncateUTF8(in.Text, embedSingleMaxChars)
+			}
+			if in.ImageDataURI != "" {
+				item["image"] = in.ImageDataURI
+			}
+			if in.AudioDataURI != "" {
+				item["audio"] = in.AudioDataURI
+			}
+			if in.VideoDataURI != "" {
+				item["video"] = in.VideoDataURI
+			}
+			wire[i] = item
+		}
+		vecs, err := e.embedBatchRaw(ctx, model, wire)
+		if err != nil {
+			return nil, err
+		}
+		for i, v := range vecs {
+			out[start+i] = v
+		}
+	}
+	return out, nil
+}
+
 func (e *LiteLLMEmbedder) embedBatch(ctx context.Context, model string, inputs []string) ([][]float32, error) {
+	wire := make([]any, len(inputs))
+	for i, s := range inputs {
+		wire[i] = s
+	}
+	return e.embedBatchRaw(ctx, model, wire)
+}
+
+func (e *LiteLLMEmbedder) embedBatchRaw(ctx context.Context, model string, inputs []any) ([][]float32, error) {
 	body, _ := json.Marshal(map[string]any{
 		"model": model,
 		"input": inputs,
@@ -178,11 +268,13 @@ func (e *LiteLLMEmbedder) embedBatch(ctx context.Context, model string, inputs [
 	return out, nil
 }
 
-// Scheduler coordinates P0 (interactive search), P1 (fresh ingest), and P2 (backfill) GPU access.
+// Scheduler coordinates P0 (interactive search), P1 (fresh ingest), and P2 (backfill) GPU access,
+// deduplicating concurrent identical interactive query embeddings via singleflight.
 type Scheduler struct {
 	Embedder          Embedder
 	activeInteractive atomic.Int32
 	p0Sem             chan struct{}
+	sf                singleflight.Group
 }
 
 func NewScheduler(embedder Embedder) *Scheduler {
@@ -192,8 +284,56 @@ func NewScheduler(embedder Embedder) *Scheduler {
 	}
 }
 
-// EmbedInteractive runs a P0 interactive query embedding, signaling P1/P2 workers to yield.
+// EmbedInteractive runs a P0 interactive query embedding with singleflight deduplication so
+// concurrent multi-collection searches (e.g. orion-notes + orion-threads) embed the same query once.
 func (s *Scheduler) EmbedInteractive(ctx context.Context, model, queryInstruct, query string) ([]float32, error) {
+	input := query
+	if strings.TrimSpace(queryInstruct) != "" {
+		input = fmt.Sprintf("Instruct: %s\nQuery: %s", strings.TrimSpace(queryInstruct), query)
+	}
+	sfKey := model + "\x00" + input
+	ch := s.sf.DoChan(sfKey, func() (any, error) {
+		s.activeInteractive.Add(1)
+		defer s.activeInteractive.Add(-1)
+
+		// Detached short timeout so one caller aborting does not poison sibling singleflight waiters.
+		callCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		select {
+		case s.p0Sem <- struct{}{}:
+			defer func() { <-s.p0Sem }()
+		case <-callCtx.Done():
+			return nil, callCtx.Err()
+		}
+
+		vecs, err := s.Embedder.Embed(callCtx, model, []string{input})
+		if err != nil {
+			return nil, err
+		}
+		if len(vecs) == 0 || len(vecs[0]) == 0 {
+			return nil, fmt.Errorf("empty embedding returned")
+		}
+		return vecs[0], nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]float32), nil
+	}
+}
+
+// EmbedInteractiveMultimodal runs a P0 multimodal (image/audio/interleaved) query embedding.
+func (s *Scheduler) EmbedInteractiveMultimodal(ctx context.Context, model, queryInstruct string, in EmbedInput) ([]float32, error) {
+	if !in.IsMultimodal() {
+		return s.EmbedInteractive(ctx, model, queryInstruct, in.Text)
+	}
+	if strings.TrimSpace(queryInstruct) != "" && strings.TrimSpace(in.Text) != "" {
+		in.Text = fmt.Sprintf("Instruct: %s\nQuery: %s", strings.TrimSpace(queryInstruct), in.Text)
+	}
 	s.activeInteractive.Add(1)
 	defer s.activeInteractive.Add(-1)
 
@@ -204,16 +344,16 @@ func (s *Scheduler) EmbedInteractive(ctx context.Context, model, queryInstruct, 
 		return nil, ctx.Err()
 	}
 
-	input := query
-	if strings.TrimSpace(queryInstruct) != "" {
-		input = fmt.Sprintf("Instruct: %s\nQuery: %s", strings.TrimSpace(queryInstruct), query)
+	mme, ok := s.Embedder.(MultimodalEmbedder)
+	if !ok {
+		return nil, fmt.Errorf("embedder %T does not support multimodal inputs", s.Embedder)
 	}
-	vecs, err := s.Embedder.Embed(ctx, model, []string{input})
+	vecs, err := mme.EmbedMultimodal(ctx, model, []EmbedInput{in})
 	if err != nil {
 		return nil, err
 	}
 	if len(vecs) == 0 || len(vecs[0]) == 0 {
-		return nil, fmt.Errorf("empty embedding returned")
+		return nil, fmt.Errorf("empty multimodal embedding returned")
 	}
 	return vecs[0], nil
 }
@@ -229,6 +369,10 @@ type Worker struct {
 	Scheduler      *Scheduler
 	Judges         map[string]judge.Judge
 	EvalExec       EvalExecutor
+	LTRExec        LTRExecutor
+	Enricher       Enricher
+	MediaFetcher   *media.Fetcher
+	EnrichSem      chan struct{}
 	Publisher      events.Publisher
 	PollEvery      time.Duration
 	Concurrency    int
@@ -361,6 +505,14 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	if job.jobKind == "tag" {
 		_ = tx.Commit(ctx)
 		return true, w.processTagJob(ctx, job)
+	}
+	if job.jobKind == "enrich" {
+		_ = tx.Commit(ctx)
+		return true, w.processEnrichJob(ctx, job)
+	}
+	if job.jobKind == "ltr_train" {
+		_ = tx.Commit(ctx)
+		return true, w.processLTRTrainJob(ctx, job)
 	}
 
 	leasedCount := 1
@@ -554,14 +706,19 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 		setID     int64
 		inputHash string
 		text      string
+		modality  string
+		mediaURI  string
+		mediaMime string
+		mediaSHA  string
 	}
 	passagesBySet := make(map[int64][]pendingPassage, len(setIDs))
 	if len(setIDs) > 0 {
 		rows, err := tx.Query(ctx, fmt.Sprintf(`
-			SELECT p.id, p.set_id, p.chunk_input_hash, p.chunk_text
+			SELECT p.id, p.set_id, p.chunk_input_hash, p.chunk_text,
+			       COALESCE(p.modality, 'text'), COALESCE(p.media_uri, ''), COALESCE(p.media_mime, ''), COALESCE(p.media_sha256, '')
 			FROM %s p
 			LEFT JOIN %s v ON v.generation_id = $2 AND v.passage_id = p.id
-			WHERE p.set_id = ANY($1) AND v.passage_id IS NULL
+			WHERE p.set_id = ANY($1) AND (v.passage_id IS NULL OR v.chunk_input_hash IS DISTINCT FROM p.chunk_input_hash)
 			ORDER BY p.set_id, p.chunk_index`, pasTable, vecTable), setIDs, genID)
 		if err != nil {
 			_ = tx.Rollback(ctx)
@@ -569,7 +726,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 		}
 		for rows.Next() {
 			var pp pendingPassage
-			if err := rows.Scan(&pp.id, &pp.setID, &pp.inputHash, &pp.text); err != nil {
+			if err := rows.Scan(&pp.id, &pp.setID, &pp.inputHash, &pp.text, &pp.modality, &pp.mediaURI, &pp.mediaMime, &pp.mediaSHA); err != nil {
 				rows.Close()
 				_ = tx.Rollback(ctx)
 				return true, err
@@ -620,11 +777,52 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 		return true, nil
 	}
 
-	inputs := make([]string, len(items))
+	embedInputs := make([]EmbedInput, len(items))
+	hasMM := false
 	for i, it := range items {
-		inputs[i] = ingest.FormatEmbedInput(it.title, it.pp.text)
+		ei := EmbedInput{Text: ingest.FormatEmbedInput(it.title, it.pp.text)}
+		if it.pp.modality != "" && it.pp.modality != "text" && it.pp.mediaURI != "" && w.MediaFetcher != nil {
+			blob, ferr := w.MediaFetcher.Fetch(ctx, it.pp.mediaURI, it.pp.mediaMime, it.pp.mediaSHA)
+			if ferr != nil {
+				w.failJobs(ctx, liveJobIDs, leaseToken, ferr.Error())
+				return true, fmt.Errorf("fetch media for embed (%s): %w", colName, ferr)
+			}
+			if media.IsVisualModality(it.pp.modality) {
+				norm, mime, _, _, nerr := media.NormalizeImage(blob.Data, blob.MimeType, media.DefaultEmbedMaxEdge)
+				if nerr != nil {
+					w.failJobs(ctx, liveJobIDs, leaseToken, nerr.Error())
+					return true, fmt.Errorf("normalize image (%s): %w", colName, nerr)
+				}
+				ei.ImageDataURI = media.ToDataURI(mime, norm)
+				hasMM = true
+			} else if it.pp.modality == "audio_segment" {
+				ei.AudioDataURI = media.ToDataURI(blob.MimeType, blob.Data)
+				hasMM = true
+			} else if it.pp.modality == "video_segment" {
+				ei.VideoDataURI = media.ToDataURI(blob.MimeType, blob.Data)
+				hasMM = true
+			}
+		}
+		embedInputs[i] = ei
 	}
-	vecs, err := w.Scheduler.Embedder.Embed(ctx, litellmModel, inputs)
+	var vecs [][]float32
+	if hasMM {
+		if mme, ok := w.Scheduler.Embedder.(MultimodalEmbedder); ok {
+			vecs, err = mme.EmbedMultimodal(ctx, litellmModel, embedInputs)
+		} else {
+			plain := make([]string, len(embedInputs))
+			for i, ei := range embedInputs {
+				plain[i] = ei.Text
+			}
+			vecs, err = w.Scheduler.Embedder.Embed(ctx, litellmModel, plain)
+		}
+	} else {
+		plain := make([]string, len(embedInputs))
+		for i, ei := range embedInputs {
+			plain[i] = ei.Text
+		}
+		vecs, err = w.Scheduler.Embedder.Embed(ctx, litellmModel, plain)
+	}
 	if err != nil {
 		w.failJobs(ctx, liveJobIDs, leaseToken, err.Error())
 		return true, fmt.Errorf("embed batch (%d jobs, %d passages, %s): %w", len(liveJobs), len(items), colName, err)
@@ -671,13 +869,25 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	validRows.Close()
 
 	insertBitsSQL := fmt.Sprintf(`
-		INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags)
-		VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12)
-		ON CONFLICT (generation_id, passage_id) DO NOTHING`, bitsTable)
+		INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags, modality)
+		VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		ON CONFLICT (generation_id, passage_id) DO UPDATE SET
+			bits = EXCLUDED.bits,
+			group_key = EXCLUDED.group_key,
+			occurred_at = EXCLUDED.occurred_at,
+			valid_from = EXCLUDED.valid_from,
+			valid_until = EXCLUDED.valid_until,
+			slot_k1 = EXCLUDED.slot_k1,
+			slot_k2 = EXCLUDED.slot_k2,
+			slot_b1 = EXCLUDED.slot_b1,
+			tags = EXCLUDED.tags,
+			modality = EXCLUDED.modality`, bitsTable)
 	insertVecSQL := fmt.Sprintf(`
 		INSERT INTO %s (generation_id, passage_id, chunk_input_hash, embedding)
 		VALUES ($1,$2,$3,$4)
-		ON CONFLICT (generation_id, passage_id) DO NOTHING`, vecTable)
+		ON CONFLICT (generation_id, passage_id) DO UPDATE SET
+			chunk_input_hash = EXCLUDED.chunk_input_hash,
+			embedding = EXCLUDED.embedding`, vecTable)
 
 	batch := &pgx.Batch{}
 	publishedPassage := make(map[int64]struct{}, len(items))
@@ -700,7 +910,11 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 			}
 			bits := ingest.BinaryQuantize(vecs[idx])
 			hv := pgvector.NewHalfVector(vecs[idx])
-			batch.Queue(insertBitsSQL, genID, pp.id, rm.id, bits, rm.groupKey, rm.occurredAt, rm.validFrom, rm.validUntil, rm.k1, rm.k2, rm.b1, rm.tags)
+			mod := pp.modality
+			if mod == "" {
+				mod = "text"
+			}
+			batch.Queue(insertBitsSQL, genID, pp.id, rm.id, bits, rm.groupKey, rm.occurredAt, rm.validFrom, rm.validUntil, rm.k1, rm.k2, rm.b1, rm.tags, mod)
 			batch.Queue(insertVecSQL, genID, pp.id, pp.inputHash, hv)
 			publishedPassage[pp.id] = struct{}{}
 		}
@@ -768,6 +982,29 @@ func (w *Worker) processEvalJob(ctx context.Context, job leasedJob) error {
 	}
 	_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
 	w.Metrics.IncWorkerJob("eval", "ok")
+	return nil
+}
+
+func (w *Worker) processLTRTrainJob(ctx context.Context, job leasedJob) error {
+	if w.LTRExec == nil {
+		w.failJob(ctx, job.id, job.leaseToken, "ltr executor not configured")
+		w.Metrics.IncWorkerJob("ltr_train", "error")
+		return nil
+	}
+	var p struct {
+		Profile string `json:"profile"`
+	}
+	_ = json.Unmarshal(job.payloadRaw, &p)
+	if p.Profile == "" {
+		p.Profile = "default"
+	}
+	if err := w.LTRExec.ExecuteLTRTrain(ctx, job.collectionID, p.Profile); err != nil {
+		w.failJob(ctx, job.id, job.leaseToken, err.Error())
+		w.Metrics.IncWorkerJob("ltr_train", "error")
+		return err
+	}
+	_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+	w.Metrics.IncWorkerJob("ltr_train", "ok")
 	return nil
 }
 

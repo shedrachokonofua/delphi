@@ -229,6 +229,30 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	var m5 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0005_five_pillars')`).Scan(&m5); err != nil {
+		return err
+	}
+	if !m5 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0005SQL); err != nil {
+			return fmt.Errorf("0005_five_pillars.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0005_five_pillars') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
+	var m6 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0006_fuzzy_field_terms')`).Scan(&m6); err != nil {
+		return err
+	}
+	if !m6 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0006SQL); err != nil {
+			return fmt.Errorf("0006_fuzzy_field_terms.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0006_fuzzy_field_terms') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
 	if err := ensureReadOnlyRoleGrants(ctx, conn); err != nil {
 		return fmt.Errorf("ensure delphi_readonly grants: %w", err)
 	}
@@ -250,7 +274,7 @@ func ensureReadOnlyRoleGrants(ctx context.Context, conn *pgxpool.Conn) error {
 	stmts := []string{
 		`GRANT USAGE ON SCHEMA public TO delphi_readonly`,
 		`GRANT SELECT ON ALL TABLES IN SCHEMA public TO delphi_readonly`,
-		`REVOKE SELECT ON collection_grants, namespace_grants, jobs FROM delphi_readonly`,
+		`REVOKE SELECT ON collection_grants, namespace_grants, jobs, search_feature_logs FROM delphi_readonly`,
 		fmt.Sprintf(`ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA public GRANT SELECT ON TABLES TO delphi_readonly`, pgx.Identifier{curUser}.Sanitize()),
 	}
 	for _, stmt := range stmts {

@@ -28,6 +28,8 @@ const (
 var (
 	defaultDurationBuckets = []float64{0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 	judgeDurationBuckets   = []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+	fuzzyCandidateBuckets  = []float64{0, 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000}
+	fuzzySimBuckets        = []float64{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0}
 
 	knownJobKinds    = []string{"embed", "tag", "eval"}
 	knownJobStatuses = []string{"pending", "processing", "failed"}
@@ -311,10 +313,14 @@ type Registry struct {
 	searchCache    *counterVec
 	judgeCalls     *counterVec
 	judgeDuration  *histogramVec
-	sqlQueries     *counterVec
-	sqlDuration    *histogramVec
-	sqlROFallback  atomic.Uint64
-	workerJobs     *counterVec
+	sqlQueries      *counterVec
+	sqlDuration     *histogramVec
+	sqlROFallback   atomic.Uint64
+	workerJobs      *counterVec
+	fuzzyRequests   *counterVec
+	fuzzyDuration   *histogramVec
+	fuzzyCandidates *histogramVec
+	fuzzyTopSim     *histogramVec
 
 	profileMu    sync.RWMutex
 	knownProfile map[string]struct{}
@@ -384,6 +390,29 @@ func NewRegistry(src DBStatsSource) *Registry {
 			"delphi_worker_jobs_total",
 			"Background worker job completions grouped by kind and status.",
 			"kind", "status",
+		),
+		fuzzyRequests: newCounterVec(
+			"delphi_fuzzy_requests_total",
+			"Field-scoped fuzzy lexical matching requests grouped by op, match_mode, fallback, and outcome.",
+			"op", "match_mode", "fallback", "outcome",
+		),
+		fuzzyDuration: newHistogramVec(
+			"delphi_fuzzy_duration_seconds",
+			"Field-scoped fuzzy matching execution latency in seconds grouped by op and match_mode.",
+			defaultDurationBuckets,
+			"op", "match_mode",
+		),
+		fuzzyCandidates: newHistogramVec(
+			"delphi_fuzzy_candidates",
+			"Bounded candidate counts evaluated per field-scoped fuzzy match grouped by op.",
+			fuzzyCandidateBuckets,
+			"op",
+		),
+		fuzzyTopSim: newHistogramVec(
+			"delphi_fuzzy_top_similarity",
+			"Top match similarity score (0..1) observed per field-scoped fuzzy match grouped by op.",
+			fuzzySimBuckets,
+			"op",
 		),
 		knownProfile: make(map[string]struct{}),
 		dbSource:     src,
@@ -533,6 +562,37 @@ func (r *Registry) IncWorkerJob(kind, status string) {
 	r.workerJobs.inc(kind, status)
 }
 
+// ObserveFuzzy records latency, candidate count, match quality, and fallback behavior for field-scoped fuzzy matching.
+func (r *Registry) ObserveFuzzy(op, matchMode, fallback, outcome string, candidates int, topSim float64, dur time.Duration) {
+	if r == nil {
+		return
+	}
+	switch op {
+	case "filter", "match", "sql":
+	default:
+		op = "other"
+	}
+	switch matchMode {
+	case "auto", "exact", "prefix", "substring", "trigram":
+	default:
+		matchMode = "auto"
+	}
+	if fallback == "" {
+		fallback = "none"
+	}
+	switch outcome {
+	case "hit", "empty", "error":
+	default:
+		outcome = "hit"
+	}
+	r.fuzzyRequests.inc(op, matchMode, fallback, outcome)
+	r.fuzzyDuration.observe(dur.Seconds(), op, matchMode)
+	r.fuzzyCandidates.observe(float64(candidates), op)
+	if topSim > 0 {
+		r.fuzzyTopSim.observe(topSim, op)
+	}
+}
+
 // Render emits all metrics in Prometheus text exposition format 0.0.4.
 func (r *Registry) Render(ctx context.Context) []byte {
 	var buf bytes.Buffer
@@ -557,6 +617,10 @@ func (r *Registry) Render(ctx context.Context) []byte {
 	buf.WriteByte('\n')
 
 	r.workerJobs.writePrometheus(&buf)
+	r.fuzzyRequests.writePrometheus(&buf)
+	r.fuzzyDuration.writePrometheus(&buf)
+	r.fuzzyCandidates.writePrometheus(&buf)
+	r.fuzzyTopSim.writePrometheus(&buf)
 
 	if r.dbSource != nil {
 		cols, jobs, ok := r.cachedDBCounts(ctx)

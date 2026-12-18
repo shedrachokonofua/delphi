@@ -9,12 +9,20 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/filter"
 )
 
-// SearchMacro describes one deduplicated delphi_score(...) invocation extracted from SQL.
+// SearchMacro describes one deduplicated semantic SQL macro extracted from SQL
+// (delphi_score, delphi_match, delphi_similar, delphi_neighbors, delphi_cluster, delphi_deduplicate, delphi_fuzzy).
 type SearchMacro struct {
-	Collection string
-	AuthCol    *AuthorizedCollection
-	Query      string
-	Profile    string
+	Kind             string // score | similar | neighbors | cluster | deduplicate | fuzzy
+	Collection       string
+	AuthCol          *AuthorizedCollection
+	Query            string
+	Profile          string
+	Field            string
+	MatchMode        string
+	TargetExternalID string
+	Hops             int
+	K                int
+	Threshold        float64
 }
 
 // ScoredRecord carries one (record_external_id, score) pair produced by a search macro.
@@ -108,6 +116,10 @@ func (p *Plan) Finalize(macroScores [][]ScoredRecord, maxRows int) (*CompiledQue
 		var err error
 		if vt.IsLinks {
 			cteSQL, err = buildLinksCTESQL(p.catalog, vt, &args)
+		} else if vt.IsMedia {
+			cteSQL, err = buildMediaCTESQL(p.catalog, vt, &args)
+		} else if vt.IsFieldTerms {
+			cteSQL, err = buildFieldTermsCTESQL(p.catalog, vt, &args)
 		} else {
 			cteSQL, err = buildRecordsCTESQL(vt, &args)
 		}
@@ -279,6 +291,110 @@ func buildLinksCTESQL(cat *Catalog, vt *VirtualTable, args *[]any) (string, erro
 	), nil
 }
 
+func buildMediaCTESQL(cat *Catalog, vt *VirtualTable, args *[]any) (string, error) {
+	addArg := func(v any) string {
+		*args = append(*args, v)
+		return fmt.Sprintf("$%d", len(*args))
+	}
+
+	buildOne := func(ac AuthorizedCollection, includeCol bool) (string, error) {
+		colIDParam := addArg(ac.Collection.ID)
+		where := fmt.Sprintf("r.collection_id = %s AND r.deleted = false AND p.collection_id = %s AND p.set_id = r.current_set_id AND p.modality != 'text'", colIDParam, colIDParam)
+		if ac.MandatoryFilter != nil {
+			compiled, err := filter.CompilePredicateOnly(ac.Collection, ac.MandatoryFilter, "r", "r", len(*args)+1)
+			if err != nil {
+				return "", fmt.Errorf("%w: compile media scope_filter on %s: %v", ErrForbidden, ac.Collection.Name, err)
+			}
+			*args = append(*args, compiled.Args...)
+			where += " AND " + compiled.SQL
+		}
+		colSel := ""
+		if includeCol {
+			nameParam := addArg(ac.Collection.Name)
+			colSel = fmt.Sprintf("%s::text AS \"collection\", ", nameParam)
+		}
+		return fmt.Sprintf(
+			`SELECT %sr.external_id AS "record_external_id", p.chunk_id AS "chunk_id", p.modality AS "modality", p.media_uri AS "media_uri", p.media_mime AS "media_mime", p.media_sha256 AS "media_sha256", p.derived_text AS "derived_text", p.locator AS "locator", r.occurred_at AS "occurred_at", r.tags AS "tags" FROM passages p JOIN records r ON r.id = p.record_id WHERE %s`,
+			colSel, where,
+		), nil
+	}
+
+	if cat.SingleCollection && cat.PrimaryCol != nil {
+		body, err := buildOne(*cat.PrimaryCol, false)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf(`%s AS NOT MATERIALIZED (%s)`, quoteIdent(vt.CTEName), body), nil
+	}
+	if len(cat.ReadableCols) == 0 {
+		return fmt.Sprintf(
+			`%s AS NOT MATERIALIZED (SELECT NULL::text AS "collection", NULL::text AS "record_external_id", NULL::text AS "chunk_id", NULL::text AS "modality", NULL::text AS "media_uri", NULL::text AS "media_mime", NULL::text AS "media_sha256", NULL::text AS "derived_text", NULL::jsonb AS "locator", NULL::timestamptz AS "occurred_at", NULL::text[] AS "tags" WHERE FALSE)`,
+			quoteIdent(vt.CTEName),
+		), nil
+	}
+	parts := make([]string, 0, len(cat.ReadableCols))
+	for _, rc := range cat.ReadableCols {
+		part, err := buildOne(rc, true)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, "("+part+")")
+	}
+	return fmt.Sprintf(`%s AS NOT MATERIALIZED (%s)`, quoteIdent(vt.CTEName), strings.Join(parts, " UNION ALL ")), nil
+}
+
+func buildFieldTermsCTESQL(cat *Catalog, vt *VirtualTable, args *[]any) (string, error) {
+	addArg := func(v any) string {
+		*args = append(*args, v)
+		return fmt.Sprintf("$%d", len(*args))
+	}
+
+	buildOne := func(ac AuthorizedCollection, includeCol bool) (string, error) {
+		colIDParam := addArg(ac.Collection.ID)
+		where := fmt.Sprintf("r.collection_id = %s AND r.deleted = false AND t.collection_id = %s", colIDParam, colIDParam)
+		if ac.MandatoryFilter != nil {
+			compiled, err := filter.CompilePredicateOnly(ac.Collection, ac.MandatoryFilter, "r", "r", len(*args)+1)
+			if err != nil {
+				return "", fmt.Errorf("%w: compile field_terms scope_filter on %s: %v", ErrForbidden, ac.Collection.Name, err)
+			}
+			*args = append(*args, compiled.Args...)
+			where += " AND " + compiled.SQL
+		}
+		colSel := ""
+		if includeCol {
+			nameParam := addArg(ac.Collection.Name)
+			colSel = fmt.Sprintf("%s::text AS \"collection\", ", nameParam)
+		}
+		return fmt.Sprintf(
+			`SELECT %sr.external_id AS "record_external_id", t.field_name AS "field_name", t.raw_value AS "raw_value", t.norm_value AS "norm_value", t.canonical_id AS "canonical_id", r.occurred_at AS "occurred_at" FROM record_field_terms t JOIN records r ON r.id = t.record_id WHERE %s`,
+			colSel, where,
+		), nil
+	}
+
+	if cat.SingleCollection && cat.PrimaryCol != nil {
+		body, err := buildOne(*cat.PrimaryCol, false)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf(`%s AS NOT MATERIALIZED (%s)`, quoteIdent(vt.CTEName), body), nil
+	}
+	if len(cat.ReadableCols) == 0 {
+		return fmt.Sprintf(
+			`%s AS NOT MATERIALIZED (SELECT NULL::text AS "collection", NULL::text AS "record_external_id", NULL::text AS "field_name", NULL::text AS "raw_value", NULL::text AS "norm_value", NULL::text AS "canonical_id", NULL::timestamptz AS "occurred_at" WHERE FALSE)`,
+			quoteIdent(vt.CTEName),
+		), nil
+	}
+	parts := make([]string, 0, len(cat.ReadableCols))
+	for _, rc := range cat.ReadableCols {
+		part, err := buildOne(rc, true)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, "("+part+")")
+	}
+	return fmt.Sprintf(`%s AS NOT MATERIALIZED (%s)`, quoteIdent(vt.CTEName), strings.Join(parts, " UNION ALL ")), nil
+}
+
 // --- AST-Allowlist Compiler ---
 
 type scopeTable struct {
@@ -299,7 +415,7 @@ func newSelectScope(parent *selectScope) *selectScope {
 func (s *selectScope) register(exposed string, st scopeTable) {
 	key := strings.ToLower(exposed)
 	s.aliases[key] = st
-	if st.virtual != nil && !st.virtual.IsLinks {
+	if st.virtual != nil && !st.virtual.IsLinks && !st.virtual.IsMedia && !st.virtual.IsFieldTerms {
 		s.colTables = append(s.colTables, st)
 	}
 }
@@ -385,21 +501,27 @@ func (c *compiler) registerMacro(ac *AuthorizedCollection, query, profile string
 		return 0, fmt.Errorf("%w: delphi_score() query string must not be empty", ErrInvalid)
 	}
 	prof := strings.TrimSpace(profile)
-	key := ac.Collection.Name + "\x00" + q + "\x00" + prof
-	if idx, ok := c.macroIndex[key]; ok {
-		return idx, nil
-	}
-	if len(c.macros) >= MaxSearchMacros {
-		return 0, fmt.Errorf("%w: at most %d distinct delphi_score() macros are permitted per query", ErrInvalid, MaxSearchMacros)
-	}
-	idx := len(c.macros)
-	c.macroIndex[key] = idx
-	c.macros = append(c.macros, SearchMacro{
+	return c.registerGenericMacro(SearchMacro{
+		Kind:       "score",
 		Collection: ac.Collection.Name,
 		AuthCol:    ac,
 		Query:      q,
 		Profile:    prof,
 	})
+}
+
+func (c *compiler) registerGenericMacro(m SearchMacro) (int, error) {
+	key := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d\x00%.6f",
+		m.Kind, m.Collection, m.Query, m.Profile, m.Field, m.MatchMode, m.TargetExternalID, m.Hops, m.K, m.Threshold)
+	if idx, ok := c.macroIndex[key]; ok {
+		return idx, nil
+	}
+	if len(c.macros) >= MaxSearchMacros {
+		return 0, fmt.Errorf("%w: at most %d distinct semantic SQL macros are permitted per query", ErrInvalid, MaxSearchMacros)
+	}
+	idx := len(c.macros)
+	c.macroIndex[key] = idx
+	c.macros = append(c.macros, m)
 	return idx, nil
 }
 
@@ -1334,9 +1456,22 @@ func (c *compiler) compileFuncCall(fc *FuncCallExpr, scope *selectScope) (string
 	}
 	lower := strings.ToLower(fc.Name)
 
-	// High-level hybrid search macro: delphi_score(...)
-	if lower == "delphi_score" {
+	// High-level semantic SQL macros (Pillar 3)
+	switch lower {
+	case "delphi_score":
 		return c.compileDelphiScoreMacro(fc, scope)
+	case "delphi_match":
+		return c.compileDelphiMatchMacro(fc, scope)
+	case "delphi_similar":
+		return c.compileDelphiSimilarMacro(fc, scope)
+	case "delphi_neighbors":
+		return c.compileDelphiNeighborsMacro(fc, scope)
+	case "delphi_cluster":
+		return c.compileDelphiClusterMacro(fc, scope)
+	case "delphi_deduplicate":
+		return c.compileDelphiDeduplicateMacro(fc, scope)
+	case "delphi_fuzzy":
+		return c.compileDelphiFuzzyMacro(fc, scope)
 	}
 
 	// Zero-argument clock functions

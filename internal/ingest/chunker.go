@@ -15,12 +15,18 @@ const (
 
 // Chunk is one normalized passage ready for persistence and embedding.
 type Chunk struct {
-	ChunkIndex int
-	ChunkID    string
-	Text       string
-	TokenCount int
-	InputHash  string
-	Provenance map[string]string
+	ChunkIndex  int
+	ChunkID     string
+	Text        string
+	TokenCount  int
+	InputHash   string
+	Modality    string
+	MediaIndex  *int
+	MediaURI    *string
+	MediaMime   *string
+	MediaSHA256 *string
+	Locator     map[string]any
+	Provenance  map[string]string
 }
 
 // EstimateTokens provides a fast deterministic token estimate (~1.3 tokens/word).
@@ -45,6 +51,29 @@ func ComputeChunkInputHash(embedModel, title, chunkText string) string {
 	h.Write([]byte(title))
 	h.Write([]byte{0})
 	h.Write([]byte(chunkText))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ComputeMultimodalChunkInputHash computes the effective embedding input hash for any modality.
+// For plain text passages, it matches ComputeChunkInputHash byte-for-byte so existing text vectors reuse cleanly.
+func ComputeMultimodalChunkInputHash(embedModel, modality, title, chunkText, mediaSHA256, mediaURI, locatorJSON string) string {
+	if modality == "" || modality == "text" {
+		return ComputeChunkInputHash(embedModel, title, chunkText)
+	}
+	h := sha256.New()
+	h.Write([]byte(embedModel))
+	h.Write([]byte{0})
+	h.Write([]byte(modality))
+	h.Write([]byte{0})
+	h.Write([]byte(title))
+	h.Write([]byte{0})
+	h.Write([]byte(chunkText))
+	h.Write([]byte{0})
+	h.Write([]byte(mediaSHA256))
+	h.Write([]byte{0})
+	h.Write([]byte(mediaURI))
+	h.Write([]byte{0})
+	h.Write([]byte(locatorJSON))
 	return hex.EncodeToString(h.Sum(nil))
 }
 

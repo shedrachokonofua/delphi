@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/events"
 	"github.com/shedrachokonofua/delphi/internal/filter"
+	"github.com/shedrachokonofua/delphi/internal/fuzzy"
+	"github.com/shedrachokonofua/delphi/internal/media"
 )
 
 var (
@@ -32,16 +35,33 @@ type LinkInput struct {
 }
 
 type MediaInput struct {
-	URI        string  `json:"uri"`
-	MimeType   string  `json:"mime_type"`
-	Caption    *string `json:"caption,omitempty"`
-	Transcript *string `json:"transcript,omitempty"`
+	MediaID    string         `json:"media_id,omitempty"`
+	URI        string         `json:"uri"`
+	MimeType   string         `json:"mime_type"`
+	SHA256     string         `json:"sha256,omitempty"`
+	Modality   string         `json:"modality,omitempty"` // image | pdf_page | audio_segment | video_segment
+	Width      int            `json:"width,omitempty"`
+	Height     int            `json:"height,omitempty"`
+	DurationMs int            `json:"duration_ms,omitempty"`
+	PageCount  int            `json:"page_count,omitempty"`
+	Locator    map[string]any `json:"locator,omitempty"`
+	Enrich     string         `json:"enrich,omitempty"` // auto | never | force
+	Caption    *string        `json:"caption,omitempty"`
+	Transcript *string        `json:"transcript,omitempty"`
 }
 
 type ExplicitChunkInput struct {
 	ChunkID    string
 	Text       string
 	Provenance map[string]string
+}
+
+// FieldTermInput indexes one searchable metadata value or multivalued alias (with optional canonical entity ID)
+// into record_field_terms_cN for pg_trgm + B-tree field-scoped fuzzy matching.
+type FieldTermInput struct {
+	Field       string
+	Value       string
+	CanonicalID string
 }
 
 type UpsertInput struct {
@@ -56,6 +76,7 @@ type UpsertInput struct {
 	Title            *string
 	Text             *string
 	Fields           map[string]string
+	FieldTerms       []FieldTermInput
 	Tags             []string
 	Chunks           []ExplicitChunkInput
 	Links            []LinkInput
@@ -410,6 +431,7 @@ func (s *Service) upsertRecordTx(
 	if in.Media == nil {
 		mediaJSON = []byte("[]")
 	}
+	mediaModalities := collectMediaModalities(in.Media)
 
 	titleStr := ""
 	if in.Title != nil {
@@ -421,20 +443,20 @@ func (s *Service) upsertRecordTx(
 	}
 
 	// Fast path: metadata-only edit (content_hash unchanged & not previously deleted)
-	if hasExisting && !existingDeleted && existingContentHash == in.ContentHash && (existingSetID != nil || (in.SkipEmbedding && len(in.Chunks) == 0)) {
+	if hasExisting && !existingDeleted && existingContentHash == in.ContentHash && (existingSetID != nil || (in.SkipEmbedding && len(in.Chunks) == 0 && len(in.Media) == 0)) {
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`
 			UPDATE %s
 			SET parent_external_id = $2, epoch_seq = $3, version = $4, write_seq = $5,
 			    meta_hash = $6, skip_embedding = $7, valid_from = $8, valid_until = $9,
 			    group_key = $10, occurred_at = $11, slot_k1 = $12, slot_k2 = $13, slot_k3 = $14, slot_k4 = $15,
 			    slot_b1 = $16, slot_b2 = $17, slot_i1 = $18, slot_i2 = $19, actor_label = $20,
-			    tags = $21, fields = $22, media = $23, updated_at = now()
+			    tags = $21, fields = $22, media = $23, media_modalities = $24, updated_at = now()
 			WHERE id = $1`, col.RecordsTable()),
 			existingID, in.ParentExternalID, epochSeq, in.Version, writeSeq,
 			in.MetaHash, in.SkipEmbedding, in.ValidFrom, in.ValidUntil,
 			slots.groupKey, slots.occurredAt, slots.k1, slots.k2, slots.k3, slots.k4,
 			slots.b1, slots.b2, slots.i1, slots.i2, slots.actorLabel,
-			slots.tags, fieldsJSON, mediaJSON,
+			slots.tags, fieldsJSON, mediaJSON, mediaModalities,
 		); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("update metadata-only record: %w", err)
 		}
@@ -452,6 +474,9 @@ func (s *Service) upsertRecordTx(
 			}
 		}
 		if err := s.replaceLinksTx(ctx, tx, col.ID, in.ExternalID, in.Links); err != nil {
+			return nil, events.RecordIndexedEvent{}, false, err
+		}
+		if err := s.replaceFieldTermsTx(ctx, tx, col, existingID, in); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, err
 		}
 		semStatus := "reused"
@@ -496,10 +521,11 @@ func (s *Service) upsertRecordTx(
 		}
 	}
 
-	// Build chunks (skip auto-chunking when skip_embedding=true and caller didn't supply explicit chunks,
+	// Build chunks (skip auto-chunking when skip_embedding=true and caller didn't supply explicit chunks or media,
 	// avoiding duplicate passages + passages BM25 index storage for record-only lexical corpora like bulk mail).
 	var chunks []Chunk
-	if !in.SkipEmbedding || len(in.Chunks) > 0 {
+	needsEnrich := false
+	if !in.SkipEmbedding || len(in.Chunks) > 0 || len(in.Media) > 0 {
 		if in.Chunking == "explicit" || len(in.Chunks) > 0 {
 			for idx, c := range in.Chunks {
 				cid := c.ChunkID
@@ -516,11 +542,74 @@ func (s *Service) upsertRecordTx(
 					Text:       c.Text,
 					TokenCount: EstimateTokens(c.Text),
 					InputHash:  ComputeChunkInputHash(embedModel, titleStr, c.Text),
+					Modality:   "text",
 					Provenance: prov,
 				})
 			}
 		} else {
 			chunks = ChunkText(embedModel, titleStr, bodyStr)
+			for i := range chunks {
+				chunks[i].Modality = "text"
+			}
+		}
+		// Append modality-typed media passages (caller caption/transcript is BM25-searchable on commit!)
+		for mi, m := range in.Media {
+			mod := media.InferModality(m.MimeType, m.Modality)
+			var parts []string
+			if m.Caption != nil && strings.TrimSpace(*m.Caption) != "" {
+				parts = append(parts, strings.TrimSpace(*m.Caption))
+			}
+			if m.Transcript != nil && strings.TrimSpace(*m.Transcript) != "" {
+				parts = append(parts, strings.TrimSpace(*m.Transcript))
+			}
+			mText := strings.Join(parts, "\n")
+			cid := strings.TrimSpace(m.MediaID)
+			if cid == "" {
+				cid = fmt.Sprintf("m%d", mi)
+			}
+			loc := m.Locator
+			if loc == nil {
+				loc = map[string]any{}
+			}
+			if m.Width > 0 {
+				loc["width"] = m.Width
+			}
+			if m.Height > 0 {
+				loc["height"] = m.Height
+			}
+			if m.DurationMs > 0 {
+				loc["duration_ms"] = m.DurationMs
+			}
+			if m.PageCount > 0 {
+				loc["page_count"] = m.PageCount
+			}
+			locBytes, _ := json.Marshal(loc)
+			mIdx := mi
+			mURI := m.URI
+			mMime := m.MimeType
+			var mSHA *string
+			if strings.TrimSpace(m.SHA256) != "" {
+				s := strings.TrimSpace(m.SHA256)
+				mSHA = &s
+			}
+			prov := map[string]string{"modality": mod, "media_mime": mMime}
+			chunks = append(chunks, Chunk{
+				ChunkIndex:  len(chunks),
+				ChunkID:     cid,
+				Text:        mText,
+				TokenCount:  EstimateTokens(mText),
+				InputHash:   ComputeMultimodalChunkInputHash(embedModel, mod, titleStr, mText, m.SHA256, mURI, string(locBytes)),
+				Modality:    mod,
+				MediaIndex:  &mIdx,
+				MediaURI:    &mURI,
+				MediaMime:   &mMime,
+				MediaSHA256: mSHA,
+				Locator:     loc,
+				Provenance:  prov,
+			})
+			if shouldEnrichMedia(col.Enrichment, mod, m) {
+				needsEnrich = true
+			}
 		}
 	}
 
@@ -535,15 +624,15 @@ func (s *Service) upsertRecordTx(
 			    valid_from = $9, valid_until = $10, group_key = $11, occurred_at = $12,
 			    slot_k1 = $13, slot_k2 = $14, slot_k3 = $15, slot_k4 = $16,
 			    slot_b1 = $17, slot_b2 = $18, slot_i1 = $19, slot_i2 = $20,
-			    actor_label = $21, tags = $22, fields = $23, media = $24,
-			    title = $25, body = $26, updated_at = now()
+			    actor_label = $21, tags = $22, fields = $23, media = $24, media_modalities = $25,
+			    title = $26, body = $27, updated_at = now()
 			WHERE id = $1`, col.RecordsTable()),
 			recordID, in.ParentExternalID, epochSeq, in.Version, writeSeq,
 			in.ContentHash, in.MetaHash, in.SkipEmbedding,
 			in.ValidFrom, in.ValidUntil, slots.groupKey, slots.occurredAt,
 			slots.k1, slots.k2, slots.k3, slots.k4,
 			slots.b1, slots.b2, slots.i1, slots.i2,
-			slots.actorLabel, slots.tags, fieldsJSON, mediaJSON,
+			slots.actorLabel, slots.tags, fieldsJSON, mediaJSON, mediaModalities,
 			in.Title, in.Text,
 		); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("update record: %w", err)
@@ -555,16 +644,16 @@ func (s *Service) upsertRecordTx(
 				content_hash, meta_hash, deleted, skip_embedding,
 				valid_from, valid_until, group_key, occurred_at,
 				slot_k1, slot_k2, slot_k3, slot_k4, slot_b1, slot_b2, slot_i1, slot_i2,
-				actor_label, tags, fields, media, title, body
+				actor_label, tags, fields, media, media_modalities, title, body
 			) VALUES (
 				$1,$2,$3,$4,$5,$6,$7,$8,false,$9,$10,$11,$12,$13,
-				$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27
+				$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28
 			) RETURNING id`, col.RecordsTable()),
 			col.ID, in.ExternalID, in.ParentExternalID, epochSeq, in.Version, writeSeq,
 			in.ContentHash, in.MetaHash, in.SkipEmbedding,
 			in.ValidFrom, in.ValidUntil, slots.groupKey, slots.occurredAt,
 			slots.k1, slots.k2, slots.k3, slots.k4, slots.b1, slots.b2, slots.i1, slots.i2,
-			slots.actorLabel, slots.tags, fieldsJSON, mediaJSON, in.Title, in.Text,
+			slots.actorLabel, slots.tags, fieldsJSON, mediaJSON, mediaModalities, in.Title, in.Text,
 		).Scan(&recordID); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("insert record: %w", err)
 		}
@@ -586,21 +675,30 @@ func (s *Service) upsertRecordTx(
 
 		for _, ch := range chunks {
 			provJSON, _ := json.Marshal(ch.Provenance)
+			locJSON := []byte("{}")
+			if len(ch.Locator) > 0 {
+				locJSON, _ = json.Marshal(ch.Locator)
+			}
+			mod := ch.Modality
+			if mod == "" {
+				mod = "text"
+			}
 			var passageID int64
 			if err := tx.QueryRow(ctx, fmt.Sprintf(`
-				INSERT INTO %s (collection_id, set_id, record_id, chunk_index, chunk_id, chunk_input_hash, token_count, chunk_text, provenance)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+				INSERT INTO %s (collection_id, set_id, record_id, chunk_index, chunk_id, chunk_input_hash, token_count, chunk_text, provenance, modality, media_index, media_uri, media_mime, media_sha256, locator)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 				RETURNING id`, col.PassagesTable()),
 				col.ID, newSetID, recordID, ch.ChunkIndex, ch.ChunkID, ch.InputHash, ch.TokenCount, ch.Text, provJSON,
+				mod, ch.MediaIndex, ch.MediaURI, ch.MediaMime, ch.MediaSHA256, locJSON,
 			).Scan(&passageID); err != nil {
 				return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("insert passage: %w", err)
 			}
 			if !in.SkipEmbedding {
 				if cached, ok := reusable[ch.InputHash]; ok {
 					if _, err := tx.Exec(ctx, fmt.Sprintf(`
-						INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags)
-						VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12)`, col.BitsTable()),
-						activeGen, passageID, recordID, cached.bits, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil, slots.k1, slots.k2, slots.b1, slots.tags,
+						INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags, modality)
+						VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12,$13)`, col.BitsTable()),
+						activeGen, passageID, recordID, cached.bits, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil, slots.k1, slots.k2, slots.b1, slots.tags, mod,
 					); err != nil {
 						return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("reuse passage_bits: %w", err)
 					}
@@ -640,6 +738,16 @@ func (s *Service) upsertRecordTx(
 
 	if hasExisting || len(in.Links) > 0 {
 		if err := s.replaceLinksTx(ctx, tx, col.ID, in.ExternalID, in.Links); err != nil {
+			return nil, events.RecordIndexedEvent{}, false, err
+		}
+	}
+	if err := s.replaceFieldTermsTx(ctx, tx, col, recordID, in); err != nil {
+		return nil, events.RecordIndexedEvent{}, false, err
+	}
+	// Pillar 4: Deterministic inferred link extraction ([[col:ext_id]], [[ext_id]], delphi://col/ext_id)
+	// stored strictly under provenance='inferred' so source-provided links are never overwritten.
+	if inferred := extractInferredLinks(titleStr+"\n"+bodyStr, in.ExternalID); hasExisting || len(inferred) > 0 {
+		if err := s.replaceInferredLinksTx(ctx, tx, col.ID, in.ExternalID, inferred); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, err
 		}
 	}
@@ -697,6 +805,31 @@ func (s *Service) upsertRecordTx(
 		); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("enqueue dual-write jobs: %w", err)
 		}
+	}
+
+	// Enqueue async multimodal enrich job (P2) when media requires OCR/captioning or ASR
+	enrichKey := fmt.Sprintf("enrich:c%d:r%d", col.ID, recordID)
+	if needsEnrich && newSetID > 0 {
+		ePayload, _ := json.Marshal(map[string]any{"set_id": newSetID})
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO jobs (priority, job_kind, dedupe_key, collection_id, generation_id, record_id, epoch_seq, record_version, payload, status)
+			VALUES (2, 'enrich', $1, $2, $3, $4, $5, $6, $7::jsonb, 'pending')
+			ON CONFLICT (dedupe_key) DO UPDATE SET
+				epoch_seq = EXCLUDED.epoch_seq,
+				record_version = EXCLUDED.record_version,
+				payload = EXCLUDED.payload,
+				status = 'pending',
+				lease_token = NULL,
+				lease_until = NULL,
+				attempts = 0,
+				last_error = '',
+				available_at = now()`,
+			enrichKey, col.ID, activeGen, recordID, epochSeq, in.Version, ePayload,
+		); err != nil {
+			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("enqueue enrich job: %w", err)
+		}
+	} else if hasExisting {
+		_, _ = tx.Exec(ctx, `DELETE FROM jobs WHERE dedupe_key = $1`, enrichKey)
 	}
 
 	// Enqueue declarative derived.* auto-tagger P2 jobs if configured on collection
@@ -769,6 +902,170 @@ func (s *Service) replaceLinksTx(ctx context.Context, tx pgx.Tx, srcColID int, s
 			srcColID, srcExtID, dstColID, ln.TargetExternalID, ln.Relation, w,
 		); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+var (
+	wikiLinkRe   = regexp.MustCompile(`\[\[([a-zA-Z0-9._:/-]+)\]\]`)
+	delphiURIRef = regexp.MustCompile(`delphi://([a-zA-Z0-9._-]+)/([a-zA-Z0-9._:/-]+)`)
+)
+
+func extractInferredLinks(text, selfExternalID string) []LinkInput {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []LinkInput
+	add := func(colName, extID string) {
+		extID = strings.TrimRight(strings.TrimSpace(extID), ".,;:!?)")
+		colName = strings.TrimSpace(colName)
+		if extID == "" || (colName == "" && extID == selfExternalID) {
+			return
+		}
+		key := colName + "|" + extID
+		if seen[key] || len(out) >= 32 {
+			return
+		}
+		seen[key] = true
+		out = append(out, LinkInput{
+			TargetCollection: colName,
+			TargetExternalID: extID,
+			Relation:         "inferred_ref",
+			Weight:           0.7,
+		})
+	}
+	for _, m := range wikiLinkRe.FindAllStringSubmatch(text, -1) {
+		raw := m[1]
+		if idx := strings.Index(raw, ":"); idx > 0 && idx < len(raw)-1 {
+			add(raw[:idx], raw[idx+1:])
+		} else {
+			add("", raw)
+		}
+	}
+	for _, m := range delphiURIRef.FindAllStringSubmatch(text, -1) {
+		add(m[1], m[2])
+	}
+	return out
+}
+
+func (s *Service) replaceInferredLinksTx(ctx context.Context, tx pgx.Tx, srcColID int, srcExtID string, links []LinkInput) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM record_links WHERE src_collection_id = $1 AND src_external_id = $2 AND provenance = 'inferred'`, srcColID, srcExtID); err != nil {
+		return err
+	}
+	for _, ln := range links {
+		if ln.TargetExternalID == "" || ln.Relation == "" {
+			continue
+		}
+		dstColID := srcColID
+		if ln.TargetCollection != "" {
+			if err := tx.QueryRow(ctx, `SELECT id FROM collections WHERE name = $1`, ln.TargetCollection).Scan(&dstColID); err != nil {
+				continue
+			}
+		}
+		w := ln.Weight
+		if w <= 0 {
+			w = 0.7
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO record_links (src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation, weight, provenance)
+			VALUES ($1, $2, $3, $4, $5, $6, 'inferred')
+			ON CONFLICT (src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation)
+			DO NOTHING`,
+			srcColID, srcExtID, dstColID, ln.TargetExternalID, ln.Relation, w,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// replaceFieldTermsTx atomically syncs normalized field values & multivalued aliases into record_field_terms_cN.
+func (s *Service) replaceFieldTermsTx(ctx context.Context, tx pgx.Tx, col *db.Collection, recordID int64, in UpsertInput) error {
+	type termRow struct {
+		field string
+		raw   string
+		norm  string
+		canon *string
+	}
+	seen := map[string]bool{}
+	var rows []termRow
+
+	addTerm := func(field, raw, canonID string, def db.FieldDef) {
+		field = strings.TrimSpace(field)
+		raw = strings.TrimSpace(raw)
+		if field == "" || raw == "" {
+			return
+		}
+		normVal := fuzzy.Normalize(raw, fuzzy.OptionsFromFieldDef(def))
+		if normVal == "" {
+			return
+		}
+		canonID = strings.TrimSpace(canonID)
+		key := field + "\x00" + normVal + "\x00" + canonID
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		var cp *string
+		if canonID != "" {
+			c := canonID
+			cp = &c
+		}
+		rows = append(rows, termRow{field: field, raw: raw, norm: normVal, canon: cp})
+	}
+
+	// 1. Explicit FieldTerms (supports multivalued aliases + per-alias canonical_id)
+	for _, ft := range in.FieldTerms {
+		def := col.FieldSchema[ft.Field]
+		canon := ft.CanonicalID
+		if canon == "" && def.Fuzzy != nil && def.Fuzzy.CanonicalField != "" {
+			canon = in.Fields[def.Fuzzy.CanonicalField]
+		}
+		addTerm(ft.Field, ft.Value, canon, def)
+	}
+
+	// 2. Declared fuzzy-enabled fields from in.Fields (supports scalar string OR JSON string array)
+	for fname, def := range col.FieldSchema {
+		if !def.IsFuzzyEnabled() {
+			continue
+		}
+		canon := ""
+		if def.Fuzzy != nil && def.Fuzzy.CanonicalField != "" {
+			canon = in.Fields[def.Fuzzy.CanonicalField]
+		}
+		raw, ok := in.Fields[fname]
+		if !ok || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, "[") {
+			var arr []string
+			if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
+				for _, v := range arr {
+					addTerm(fname, v, canon, def)
+				}
+				continue
+			}
+		}
+		addTerm(fname, trimmed, canon, def)
+	}
+
+	// Always clear prior terms on update so removed aliases never linger
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.FieldTermsTable()), recordID); err != nil {
+		return fmt.Errorf("clear field terms: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	for _, r := range rows {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`
+			INSERT INTO %s (collection_id, record_id, field_name, raw_value, norm_value, canonical_id)
+			VALUES ($1, $2, $3, $4, $5, $6)`, col.FieldTermsTable()),
+			col.ID, recordID, r.field, r.raw, r.norm, r.canon,
+		); err != nil {
+			return fmt.Errorf("insert field term %s: %w", r.field, err)
 		}
 	}
 	return nil
@@ -868,6 +1165,9 @@ func (s *Service) tombstoneRecordTx(ctx context.Context, tx pgx.Tx, col *db.Coll
 		return err
 	}
 	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.PassageSetsTable()), recID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.FieldTermsTable()), recID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM record_links WHERE src_collection_id = $1 AND src_external_id = $2`, col.ID, externalID); err != nil {
@@ -1283,6 +1583,38 @@ func (s *Service) CommitReconcileSession(ctx context.Context, col *db.Collection
 		PendingDeletes: int64(len(dels)),
 		ExpiresAt:      expiresAt,
 	}, nil
+}
+
+func collectMediaModalities(items []MediaInput) []string {
+	if len(items) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, m := range items {
+		mod := media.InferModality(m.MimeType, m.Modality)
+		if !seen[mod] {
+			seen[mod] = true
+			out = append(out, mod)
+		}
+	}
+	return out
+}
+
+func shouldEnrichMedia(cfg db.EnrichmentConfig, mod string, m MediaInput) bool {
+	if strings.EqualFold(strings.TrimSpace(m.Enrich), "never") || strings.TrimSpace(m.URI) == "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(m.Enrich), "force") {
+		return true
+	}
+	if media.IsVisualModality(mod) && cfg.AutoCaptionImages {
+		return m.Caption == nil || strings.TrimSpace(*m.Caption) == ""
+	}
+	if (mod == "audio_segment" || mod == "video_segment") && cfg.AutoTranscribeAudio {
+		return m.Transcript == nil || strings.TrimSpace(*m.Transcript) == ""
+	}
+	return false
 }
 
 // Helper to suppress unused import warning if strings used later
