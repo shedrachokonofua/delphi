@@ -119,11 +119,16 @@ func TestProcessPayloadErrorRouting(t *testing.T) {
 		t.Fatalf("malformed json must go directly to DLQ, got %v", dec.outcome)
 	}
 
-	// 2. Missing collection -> immediate DLQ.
+	// 2. Missing collection -> retried with back-off (it may be created by a delphi.control.* message on
+	// another stream), then DLQ once MaxDeliver is exhausted.
 	raw, _ := json.Marshal(NATSIngestMessage{ExternalID: "id-1"})
 	dec = c.processPayload(context.Background(), "delphi.ingest.no-such-col.upsert", raw, 1)
+	if dec.outcome != outcomeRetry || dec.delay != time.Second {
+		t.Fatalf("missing collection must be retried first, got outcome=%v delay=%v", dec.outcome, dec.delay)
+	}
+	dec = c.processPayload(context.Background(), "delphi.ingest.no-such-col.upsert", raw, NATSIngestMaxDeliver)
 	if dec.outcome != outcomeDLQ {
-		t.Fatalf("missing collection must go directly to DLQ, got %v", dec.outcome)
+		t.Fatalf("missing collection must DLQ after MaxDeliver, got %v", dec.outcome)
 	}
 
 	// 3. Transient DB error -> retry with exponential backoff on attempts < MaxDeliver.
@@ -137,5 +142,44 @@ func TestProcessPayloadErrorRouting(t *testing.T) {
 	dec = c.processPayload(context.Background(), "delphi.ingest.orion-notes.upsert", raw, NATSIngestMaxDeliver)
 	if dec.outcome != outcomeDLQ {
 		t.Fatalf("exhausted attempts must route to DLQ, got %v", dec.outcome)
+	}
+}
+
+func TestParseControlSubject(t *testing.T) {
+	cases := []struct {
+		subject, col, op string
+		ok               bool
+	}{
+		{"delphi.control.orion.notes.upsert", "orion.notes", "upsert", true},
+		{"delphi.control.pop.app.todos.reconcile", "pop.app.todos", "reconcile", true},
+		{"delphi.control.orion-notes.delete", "orion-notes", "delete", true},
+		{"delphi.control.orion.notes.drop", "", "", false},
+		{"delphi.control.upsert", "", "", false},
+		{"delphi.ingest.orion.notes.upsert", "", "", false},
+	}
+	for _, tc := range cases {
+		col, op, ok := parseControlSubject(tc.subject)
+		if ok != tc.ok || col != tc.col || op != tc.op {
+			t.Errorf("parseControlSubject(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.subject, col, op, ok, tc.col, tc.op, tc.ok)
+		}
+	}
+}
+
+func TestMultiTokenIngestSubject(t *testing.T) {
+	col, op, ok := parseIngestSubject("delphi.ingest.pop.app.todos.delete")
+	if !ok || col != "pop.app.todos" || op != "delete" {
+		t.Fatalf("got col=%q op=%q ok=%v", col, op, ok)
+	}
+}
+
+func TestVersionedDeleteUsesTombstoningPathFlag(t *testing.T) {
+	be := &fakeIngestBackend{collections: map[string]*db.Collection{"c": {ID: 1, Name: "c", SourceEpoch: "epoch-1"}}}
+	c := &NATSConsumer{backend: be}
+	raw, _ := json.Marshal(NATSIngestMessage{ExternalID: "x", Version: 7})
+	if dec := c.processPayload(context.Background(), "delphi.ingest.c.upsert", raw, 1); dec.outcome != outcomeAck {
+		t.Fatalf("upsert outcome %v", dec.outcome)
+	}
+	if be.lastUpsert == nil || !be.lastUpsert.EnforceReconcileFloor {
+		t.Fatalf("JetStream upserts must enforce the fenced reconcile floor")
 	}
 }

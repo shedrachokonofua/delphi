@@ -253,6 +253,18 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	var m7 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0007_pg_delphi')`).Scan(&m7); err != nil {
+		return err
+	}
+	if !m7 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0007SQL); err != nil {
+			return fmt.Errorf("0007_pg_delphi.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0007_pg_delphi') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
 	if err := ensureReadOnlyRoleGrants(ctx, conn); err != nil {
 		return fmt.Errorf("ensure delphi_readonly grants: %w", err)
 	}

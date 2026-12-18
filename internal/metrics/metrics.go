@@ -29,6 +29,7 @@ var (
 	defaultDurationBuckets = []float64{0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 	judgeDurationBuckets   = []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 	fuzzyCandidateBuckets  = []float64{0, 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000}
+	ingestLagBuckets       = []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300}
 	fuzzySimBuckets        = []float64{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0}
 
 	knownJobKinds    = []string{"embed", "tag", "eval"}
@@ -148,13 +149,15 @@ func newCounterVec(name, help string, labelNames ...string) *counterVec {
 	}
 }
 
-func (c *counterVec) inc(labelValues ...string) {
+func (c *counterVec) inc(labelValues ...string) { c.add(1, labelValues...) }
+
+func (c *counterVec) add(n uint64, labelValues ...string) {
 	if len(labelValues) != len(c.labelNames) {
 		return
 	}
 	key := strings.Join(labelValues, "\x00")
 	c.mu.Lock()
-	c.values[key]++
+	c.values[key] += n
 	if _, ok := c.labelsByK[key]; !ok {
 		cp := make([]string, len(labelValues))
 		copy(cp, labelValues)
@@ -321,6 +324,12 @@ type Registry struct {
 	fuzzyDuration   *histogramVec
 	fuzzyCandidates *histogramVec
 	fuzzyTopSim     *histogramVec
+	natsIngest      *counterVec
+	natsIngestLag   *histogramVec
+	reconcileItems  *counterVec
+
+	labelMu    sync.RWMutex
+	knownLabel map[string]map[string]struct{}
 
 	profileMu    sync.RWMutex
 	knownProfile map[string]struct{}
@@ -414,6 +423,23 @@ func NewRegistry(src DBStatsSource) *Registry {
 			fuzzySimBuckets,
 			"op",
 		),
+		natsIngest: newCounterVec(
+			"delphi_nats_ingest_messages_total",
+			"JetStream ingest/control messages handled, grouped by stream, collection, producer source (Delphi-Source header), op, and outcome (ack|retry|dlq).",
+			"stream", "collection", "source", "op", "outcome",
+		),
+		natsIngestLag: newHistogramVec(
+			"delphi_nats_ingest_lag_seconds",
+			"Producer-to-applied lag in seconds: Delphi-Produced-At header (else JetStream publish time) to successful apply, grouped by collection and source.",
+			ingestLagBuckets,
+			"collection", "source",
+		),
+		reconcileItems: newCounterVec(
+			"delphi_reconcile_items_total",
+			"Fenced (pg_delphi) reconcile outcomes grouped by collection and kind (checked|repaired|orphaned).",
+			"collection", "kind",
+		),
+		knownLabel:   make(map[string]map[string]struct{}),
 		knownProfile: make(map[string]struct{}),
 		dbSource:     src,
 		dbCacheTTL:   defaultDBCacheTTL,
@@ -445,6 +471,62 @@ func (r *Registry) normalizeProfile(profile string) string {
 	}
 	r.knownProfile[profile] = struct{}{}
 	return profile
+}
+
+// capLabel bounds label cardinality per dimension (collections, sources) to maxProfileLabelCap
+// distinct values; the rest collapse into "other".
+func (r *Registry) capLabel(dim, v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "unknown"
+	}
+	r.labelMu.RLock()
+	known := r.knownLabel[dim]
+	_, ok := known[v]
+	n := len(known)
+	r.labelMu.RUnlock()
+	if ok {
+		return v
+	}
+	if n >= maxProfileLabelCap*2 {
+		return "other"
+	}
+	r.labelMu.Lock()
+	defer r.labelMu.Unlock()
+	if r.knownLabel[dim] == nil {
+		r.knownLabel[dim] = make(map[string]struct{})
+	}
+	if _, ok := r.knownLabel[dim][v]; ok {
+		return v
+	}
+	if len(r.knownLabel[dim]) >= maxProfileLabelCap*2 {
+		return "other"
+	}
+	r.knownLabel[dim][v] = struct{}{}
+	return v
+}
+
+// ObserveNATSIngest records one JetStream ingest/control message outcome and, when lag > 0 on ack,
+// its producer-to-applied lag.
+func (r *Registry) ObserveNATSIngest(stream, collection, source, op, outcome string, lag time.Duration) {
+	if r == nil {
+		return
+	}
+	col := r.capLabel("collection", collection)
+	src := r.capLabel("source", source)
+	r.natsIngest.inc(stream, col, src, op, outcome)
+	if outcome == "ack" && lag > 0 {
+		r.natsIngestLag.observe(lag.Seconds(), col, src)
+	}
+}
+
+// AddReconcileItems records fenced reconcile counts (checked | repaired | orphaned).
+func (r *Registry) AddReconcileItems(collection, kind string, n int) {
+	if r == nil || n <= 0 {
+		return
+	}
+	col := r.capLabel("collection", collection)
+	r.reconcileItems.add(uint64(n), col, kind)
 }
 
 // ObserveHTTP records one HTTP request's count and duration.
@@ -621,6 +703,9 @@ func (r *Registry) Render(ctx context.Context) []byte {
 	r.fuzzyDuration.writePrometheus(&buf)
 	r.fuzzyCandidates.writePrometheus(&buf)
 	r.fuzzyTopSim.writePrometheus(&buf)
+	r.natsIngest.writePrometheus(&buf)
+	r.natsIngestLag.writePrometheus(&buf)
+	r.reconcileItems.writePrometheus(&buf)
 
 	if r.dbSource != nil {
 		cols, jobs, ok := r.cachedDBCounts(ctx)

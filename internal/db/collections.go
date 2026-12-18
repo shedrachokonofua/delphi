@@ -1008,3 +1008,7 @@ func (s *Store) GetFreshness(ctx context.Context, col *Collection) (Freshness, e
 	}
 	return f, nil
 }
+
+// ValidCollectionName reports whether name is an acceptable collection name (also used to reject
+// malformed NATS subjects up front instead of retrying a lookup that can never succeed).
+func ValidCollectionName(name string) bool { return validColRe.MatchString(name) }

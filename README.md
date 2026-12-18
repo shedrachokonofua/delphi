@@ -346,6 +346,7 @@ flowchart LR
 ```
 
 - **Database isolation & zero-downtime swaps:** Collections and embedding generations use PostgreSQL `LIST` partitioning with leaf-level foreign keys so dropping a collection or retiring an old embedding generation is a fast `DETACH PARTITION CONCURRENTLY` + `DROP TABLE`.
+- **Postgres tables become searchable with one SQL call:** [`pg_delphi`](extensions/pg_delphi/README.md) maps rows inside the writing transaction and publishes them through `pg_jetstream` onto the `delphi.ingest.*` / `delphi.control.*` JetStream contract. Postgres stays the source of truth, Delphi a rebuildable read model; outages only add lag. Producers set `Delphi-Source`, `Delphi-Produced-At` and `traceparent` headers, which feed `delphi_nats_ingest_lag_seconds{collection,source}` and continue the trace.
 - **Event-driven workflows stay decoupled:** When `DELPHI_NATS_URL` is set, Delphi publishes `delphi.record.indexed.<collection>` messages to NATS (with optional mTLS) so downstream apps can build alerting, notifications, or percolator pipelines in the application layer.
 
 ---
@@ -374,6 +375,10 @@ flowchart LR
 | `DELPHI_ADMIN_PRINCIPALS` | *(empty)* | Comma-separated `issuer\|sub` or `role:<name>` admin principals |
 | `DELPHI_CORS_ORIGINS` | *(empty)* | Comma-separated browser origins allowed for direct OIDC search |
 | `DELPHI_NATS_URL` | *(empty)* | Optional NATS URL (`tls://...`) + `DELPHI_NATS_TLS_{CERT,KEY,CA}` |
+| `DELPHI_NATS_INGEST_ENABLED` | `true` | Consume `delphi.ingest.<collection>.upsert\|delete` from JetStream stream `DELPHI_INGEST` (DLQ `DELPHI_INGEST_DLQ`) |
+| `DELPHI_NATS_INGEST_CONCURRENCY` | `8` | Ingest workers; version fencing makes concurrent apply order-independent |
+| `DELPHI_NATS_CONTROL_ENABLED` | `false` | Consume `delphi.control.<collection>.upsert\|delete\|reconcile` (stream `DELPHI_CONTROL`, serial): collection lifecycle and fenced reconcile from [pg_delphi](extensions/pg_delphi/README.md). Lets NATS-authorized publishers create collections |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | *(empty — tracing off)* | OTLP/HTTP trace export. HTTP server spans, one consumer span per JetStream message continuing the producer's `traceparent`, and `trace_id`/`span_id` on every log line. Standard `OTEL_*` variables apply |
 | `DELPHI_INSECURE_DEV_AUTH` | `false` | Local dev only (`true` in `docker-compose.yml`); accepts `dev:<iss>\|<sub>\|<roles>[\|<json-claims>]` tokens |
 
 </details>
@@ -390,6 +395,10 @@ nix develop --command task test
 
 # Run the full 17-stage live PostgreSQL 18 integration test suite (Docker)
 nix develop --command task test:e2e
+
+# pg_delphi: SQL suites on PG19, and PG19 -> NATS 2.15 -> Delphi end to end
+nix develop --command task pg-delphi:test
+nix develop --command task pg-delphi:e2e
 
 # Regenerate OpenAPI 3.0.3 & 3.1 specs and run the 5-language codegen gate
 nix develop --command task m0:codegen

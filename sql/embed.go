@@ -19,3 +19,6 @@ var Migration0005SQL string
 
 //go:embed 0006_fuzzy_field_terms.sql
 var Migration0006SQL string
+
+//go:embed 0007_pg_delphi.sql
+var Migration0007SQL string

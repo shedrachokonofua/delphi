@@ -14,6 +14,10 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -25,7 +29,18 @@ const (
 	NATSIngestMaxDeliver    = 5
 	NATSIngestAckWait       = 30 * time.Second
 	NATSIngestMaxAckPending = 64
+
+	// Producer headers (all optional, additive to the v1 contract).
+	HeaderSource      = "Delphi-Source"      // <cluster>/<db>/<schema.table> (pg_delphi) or any producer id
+	HeaderProducedAt  = "Delphi-Produced-At" // RFC3339Nano time the producer built the record (lag metric)
+	HeaderTraceParent = "traceparent"        // W3C trace context; continued by the consumer span
 )
+
+// IngestMetrics is the optional metrics sink for JetStream consumers (implemented by *metrics.Registry).
+type IngestMetrics interface {
+	ObserveNATSIngest(stream, collection, source, op, outcome string, lag time.Duration)
+	AddReconcileItems(collection, kind string, n int)
+}
 
 // NATSIngestMessage is the JetStream wire payload published on
 // `delphi.ingest.<collection>.upsert` or `delphi.ingest.<collection>.delete`.
@@ -62,6 +77,9 @@ type DLQEnvelope struct {
 	Attempts        uint64          `json:"attempts"`
 	FailedAt        time.Time       `json:"failed_at"`
 	Payload         json.RawMessage `json:"payload"`
+	// Source and TraceParent echo the producer's Delphi-Source / traceparent headers for triage.
+	Source      string `json:"source,omitempty"`
+	TraceParent string `json:"traceparent,omitempty"`
 }
 
 // DLQRedriveResult summarizes one `POST /v1/admin/ingest/dlq/redrive` call.
@@ -91,7 +109,12 @@ func (b storeIngestBackend) UpsertRecord(ctx context.Context, col *db.Collection
 	return b.svc.UpsertRecord(ctx, col, in)
 }
 
+// DeleteRecord on the JetStream path tombstones unseen records when the producer supplies a version,
+// so a delete that overtakes its upsert (concurrent/redelivered consumption) still wins the fence.
 func (b storeIngestBackend) DeleteRecord(ctx context.Context, col *db.Collection, externalID string, sourceEpoch *string, version *int64) (*UpsertOutput, error) {
+	if version != nil {
+		return b.svc.DeleteRecordTombstoning(ctx, col, externalID, sourceEpoch, *version)
+	}
 	return b.svc.DeleteRecord(ctx, col, externalID, sourceEpoch, version)
 }
 
@@ -102,6 +125,8 @@ type NATSConsumer struct {
 	backend     ingestBackend
 	concurrency int
 	logger      *slog.Logger
+	// Metrics is optional; nil disables consumer metrics.
+	Metrics IngestMetrics
 }
 
 func NewNATSConsumer(nc *nats.Conn, store *db.Store, svc *Service, concurrency int, logger *slog.Logger) *NATSConsumer {
@@ -131,16 +156,25 @@ func parseIngestSubject(subject string) (collection, op string, ok bool) {
 	}
 	collection = rest[:lastDot]
 	op = rest[lastDot+1:]
-	if op != "upsert" && op != "delete" {
+	if !db.ValidCollectionName(collection) || (op != "upsert" && op != "delete") {
 		return "", "", false
 	}
 	return collection, op, true
 }
 
+// errCollectionNotFound marks a missing target collection. It is retried with back-off (then DLQ'd after
+// MaxDeliver) because collections may be created by delphi.control.* messages on a different stream,
+// which carries no ordering guarantee relative to delphi.ingest.*.
+var errCollectionNotFound = errors.New("collection not found")
+
 // isPermanentIngestError returns true when retrying the exact same payload will never succeed.
 func isPermanentIngestError(err error) bool {
+	if errors.Is(err, errCollectionNotFound) {
+		return false
+	}
 	return errors.Is(err, ErrBadRequest) ||
 		errors.Is(err, ErrConflict) ||
+		errors.Is(err, ErrMassDeleteStop) ||
 		errors.Is(err, db.ErrNotFound) ||
 		errors.Is(err, db.ErrBadRequest)
 }
@@ -180,12 +214,10 @@ func (c *NATSConsumer) EnsureStreams(ctx context.Context) (jetstream.JetStream, 
 	ingestStream, err := ensureStreamWithFallback(ctx, js, jetstream.StreamConfig{
 		Name:        NATSIngestStream,
 		Description: "Event-driven Delphi record ingest (upsert/delete)",
-		Subjects: []string{
-			"delphi.ingest.*.upsert",
-			"delphi.ingest.*.delete",
-			"delphi.ingest.*.*.upsert",
-			"delphi.ingest.*.*.delete",
-		},
+		// Superset of the original `delphi.ingest.*[.*].{upsert,delete}` filters so collection names with
+		// any number of dot tokens (e.g. pop.<app>.<collection>) are captured; parseIngestSubject still
+		// rejects unknown ops into the DLQ.
+		Subjects:   []string{NATSIngestSubjectPrefix + ">"},
 		Storage:    jetstream.FileStorage,
 		Retention:  jetstream.LimitsPolicy,
 		MaxAge:     7 * 24 * time.Hour,
@@ -198,7 +230,7 @@ func (c *NATSConsumer) EnsureStreams(ctx context.Context) (jetstream.JetStream, 
 	if _, err := ensureStreamWithFallback(ctx, js, jetstream.StreamConfig{
 		Name:        NATSIngestDLQStream,
 		Description: "Dead-letter queue for failed Delphi ingest messages",
-		Subjects:    []string{NATSIngestDLQPrefix + ">"},
+		Subjects:    []string{NATSIngestDLQPrefix + ">", NATSControlDLQPrefix + ">"},
 		Storage:     jetstream.FileStorage,
 		Retention:   jetstream.LimitsPolicy,
 		MaxAge:      30 * 24 * time.Hour,
@@ -362,6 +394,9 @@ func (c *NATSConsumer) processPayload(ctx context.Context, subject string, data 
 
 	col, err := c.backend.GetCollectionByName(ctx, collection)
 	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			err = fmt.Errorf("%w: %q", errCollectionNotFound, collection)
+		}
 		return c.classifyError(collection, op, payload.ExternalID, err, delivered)
 	}
 
@@ -389,6 +424,8 @@ func (c *NATSConsumer) processPayload(ctx context.Context, subject string, data 
 			Media:            payload.Media,
 			Chunking:         payload.Chunking,
 			SkipEmbedding:    payload.SkipEmbedding,
+			// Producers on this path are at-least-once and may be reordered: honour the fenced reconcile floor.
+			EnforceReconcileFloor: true,
 		})
 		if err != nil {
 			return c.classifyError(collection, op, payload.ExternalID, err, delivered)
@@ -450,48 +487,119 @@ func (c *NATSConsumer) handleJetStreamMsg(ctx context.Context, js jetstream.JetS
 	if meta != nil && meta.NumDelivered > 0 {
 		delivered = meta.NumDelivered
 	}
+	hdr := msg.Headers()
+	source := hdr.Get(HeaderSource)
+
+	collection, op, _ := parseIngestSubject(msg.Subject())
+	ctx, span := startConsumerSpan(ctx, hdr, NATSIngestStream, msg.Subject(), collection, op, source, delivered)
+	defer span.End()
 
 	opCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
 	dec := c.processPayload(opCtx, msg.Subject(), msg.Data(), delivered)
+	if dec.externalID != "" {
+		span.SetAttributes(attribute.String("delphi.external_id", dec.externalID))
+	}
 	switch dec.outcome {
 	case outcomeAck:
 		if err := msg.Ack(); err != nil {
-			c.logger.Warn("delphi ingest ack failed", "subject", msg.Subject(), "err", err)
+			c.logger.WarnContext(ctx, "delphi ingest ack failed", "subject", msg.Subject(), "err", err)
 		}
+		c.observe(NATSIngestStream, dec.collection, source, dec.op, "ack", producerLag(hdr, meta))
 	case outcomeRetry:
-		c.logger.Warn("delphi ingest transient error; scheduling retry",
+		span.RecordError(dec.err)
+		c.logger.WarnContext(ctx, "delphi ingest transient error; scheduling retry",
 			"subject", msg.Subject(),
+			"source", source,
 			"external_id", dec.externalID,
 			"attempt", delivered,
 			"delay", dec.delay,
 			"err", dec.err,
 		)
 		if err := msg.NakWithDelay(dec.delay); err != nil {
-			c.logger.Warn("delphi ingest nak failed", "subject", msg.Subject(), "err", err)
+			c.logger.WarnContext(ctx, "delphi ingest nak failed", "subject", msg.Subject(), "err", err)
 		}
+		c.observe(NATSIngestStream, dec.collection, source, dec.op, "retry", 0)
 	case outcomeDLQ:
-		c.logger.Error("delphi ingest message routed to DLQ",
+		span.RecordError(dec.err)
+		span.SetStatus(codes.Error, "routed to DLQ")
+		c.logger.ErrorContext(ctx, "delphi ingest message routed to DLQ",
 			"subject", msg.Subject(),
+			"source", source,
 			"collection", dec.collection,
 			"external_id", dec.externalID,
 			"attempt", delivered,
 			"err", dec.err,
 		)
-		if err := c.publishDLQ(opCtx, js, msg, dec, delivered); err != nil {
+		if err := c.publishDLQ(opCtx, js, msg, dec, delivered, NATSIngestDLQPrefix); err != nil {
 			// Never drop on DLQ publish failure: nak so JetStream retries forwarding to DLQ.
-			c.logger.Error("delphi ingest DLQ publish failed; nakking", "subject", msg.Subject(), "err", err)
+			c.logger.ErrorContext(ctx, "delphi ingest DLQ publish failed; nakking", "subject", msg.Subject(), "err", err)
 			_ = msg.NakWithDelay(5 * time.Second)
 			return
 		}
 		if err := msg.Term(); err != nil {
-			c.logger.Warn("delphi ingest term failed", "subject", msg.Subject(), "err", err)
+			c.logger.WarnContext(ctx, "delphi ingest term failed", "subject", msg.Subject(), "err", err)
 		}
+		c.observe(NATSIngestStream, dec.collection, source, dec.op, "dlq", 0)
 	}
 }
 
-func (c *NATSConsumer) publishDLQ(ctx context.Context, js jetstream.JetStream, msg jetstream.Msg, dec ingestDecision, attempts uint64) error {
+func (c *NATSConsumer) observe(stream, collection, source, op, outcome string, lag time.Duration) {
+	if c.Metrics == nil {
+		return
+	}
+	if collection == "" {
+		collection = "unknown"
+	}
+	c.Metrics.ObserveNATSIngest(stream, collection, source, op, outcome, lag)
+}
+
+// startConsumerSpan continues the producer's W3C trace (traceparent header) with a CONSUMER span
+// following OTel messaging semantic conventions.
+func startConsumerSpan(ctx context.Context, hdr nats.Header, stream, subject, collection, op, source string, delivered uint64) (context.Context, trace.Span) {
+	ctx = telemetry.ExtractNATSHeaders(ctx, hdr)
+	name := "process " + stream
+	if collection != "" {
+		name = "process delphi.ingest." + collection + "." + op
+	}
+	attrs := []attribute.KeyValue{
+		attribute.String("messaging.system", "nats"),
+		attribute.String("messaging.operation.type", "process"),
+		attribute.String("messaging.destination.name", subject),
+		attribute.String("messaging.consumer.group.name", stream),
+		attribute.Int64("messaging.nats.delivered", int64(delivered)),
+		attribute.String("delphi.collection", collection),
+		attribute.String("delphi.op", op),
+	}
+	if source != "" {
+		attrs = append(attrs, attribute.String("delphi.source", source))
+	}
+	return telemetry.Tracer("delphi.ingest").Start(ctx, name,
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(attrs...),
+	)
+}
+
+// producerLag measures producer-built-at (Delphi-Produced-At) to now, falling back to the JetStream
+// stored timestamp. Returns 0 when unknown.
+func producerLag(hdr nats.Header, meta *jetstream.MsgMetadata) time.Duration {
+	if v := hdr.Get(HeaderProducedAt); v != "" {
+		if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+			if d := time.Since(t); d > 0 {
+				return d
+			}
+		}
+	}
+	if meta != nil && !meta.Timestamp.IsZero() {
+		if d := time.Since(meta.Timestamp); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func (c *NATSConsumer) publishDLQ(ctx context.Context, js jetstream.JetStream, msg jetstream.Msg, dec ingestDecision, attempts uint64, dlqPrefix string) error {
 	rawPayload := json.RawMessage(msg.Data())
 	if !json.Valid(rawPayload) {
 		quoted, _ := json.Marshal(string(msg.Data()))
@@ -506,6 +614,8 @@ func (c *NATSConsumer) publishDLQ(ctx context.Context, js jetstream.JetStream, m
 		Attempts:        attempts,
 		FailedAt:        time.Now().UTC(),
 		Payload:         rawPayload,
+		Source:          msg.Headers().Get(HeaderSource),
+		TraceParent:     msg.Headers().Get(HeaderTraceParent),
 	}
 	body, err := json.Marshal(env)
 	if err != nil {
@@ -515,7 +625,13 @@ func (c *NATSConsumer) publishDLQ(ctx context.Context, js jetstream.JetStream, m
 	if col == "" {
 		col = "unknown"
 	}
-	_, err = js.Publish(ctx, NATSIngestDLQPrefix+col, body)
+	out := nats.NewMsg(dlqPrefix + col)
+	out.Data = body
+	telemetry.InjectNATSHeaders(ctx, out.Header)
+	if src := msg.Headers().Get(HeaderSource); src != "" {
+		out.Header.Set(HeaderSource, src)
+	}
+	_, err = js.PublishMsg(ctx, out)
 	return err
 }
 
@@ -548,9 +664,9 @@ func (c *NATSConsumer) RedriveDLQ(ctx context.Context, collection string, limit 
 		return res, nil
 	}
 
-	filterSubject := NATSIngestDLQPrefix + ">"
+	filterSubject := "delphi.dlq.>"
 	if collection != "" {
-		filterSubject = NATSIngestDLQPrefix + collection
+		filterSubject = "delphi.dlq.*." + collection
 	}
 
 	seq := info.State.FirstSeq
@@ -570,7 +686,9 @@ func (c *NATSConsumer) RedriveDLQ(ctx context.Context, collection string, limit 
 			res.Skipped++
 			continue
 		}
-		if _, _, ok := parseIngestSubject(env.OriginalSubject); !ok {
+		_, _, ingestOK := parseIngestSubject(env.OriginalSubject)
+		_, _, controlOK := parseControlSubject(env.OriginalSubject)
+		if !ingestOK && !controlOK {
 			res.Skipped++
 			continue
 		}

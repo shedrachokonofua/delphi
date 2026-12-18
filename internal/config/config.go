@@ -38,6 +38,9 @@ type Config struct {
 	NATSTLSCACert         string
 	NATSIngestEnabled     bool
 	NATSIngestConcurrency int
+	// NATSControlEnabled runs the serial DELPHI_CONTROL consumer (collection control + fenced reconcile
+	// from pg_delphi). Opt-in: it creates a new stream and lets NATS publishers create collections.
+	NATSControlEnabled bool
 	OIDCIssuers        []OIDCProviderConfig
 	OIDCIssuerPatterns []OIDCProviderConfig
 	AdminSubjects      map[string]bool // "iss|sub" or "role:<name>"
@@ -76,6 +79,7 @@ func LoadFromEnv() Config {
 		NATSTLSKey:            strings.TrimSpace(os.Getenv("DELPHI_NATS_TLS_KEY")),
 		NATSTLSCACert:         strings.TrimSpace(os.Getenv("DELPHI_NATS_TLS_CA")),
 		NATSIngestEnabled:     envBool("DELPHI_NATS_INGEST_ENABLED", true),
+		NATSControlEnabled:    envBool("DELPHI_NATS_CONTROL_ENABLED", false),
 		NATSIngestConcurrency: clampInt(envInt("DELPHI_NATS_INGEST_CONCURRENCY", 8), 1, 64),
 		AdminSubjects:    map[string]bool{},
 		AllowInsecureDev: envBool("DELPHI_INSECURE_DEV_AUTH", false),

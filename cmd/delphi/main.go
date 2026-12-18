@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
+	"github.com/shedrachokonofua/delphi/internal/telemetry"
 	"github.com/shedrachokonofua/delphi/internal/worker"
 )
 
@@ -36,7 +38,7 @@ func main() {
 	dump31 := flag.String("dump-openapi-31", "", "Write OpenAPI 3.1 JSON to path and exit")
 	flag.Parse()
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(telemetry.NewTraceHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	slog.SetDefault(logger)
 	cfg := config.LoadFromEnv()
 
@@ -77,6 +79,12 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	shutdownTelemetry, err := telemetry.Setup(ctx, telemetry.DefaultServiceName, buildVersion())
+	if err != nil {
+		logger.Warn("opentelemetry setup failed; continuing without trace export", "err", err)
+	}
+	defer func() { _ = shutdownTelemetry(context.Background()) }()
 
 	store, err := db.Open(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
 	if err != nil {
@@ -127,7 +135,13 @@ func main() {
 	if cfg.NATSIngestEnabled {
 		if np, ok := pub.(*events.NATSPublisher); ok && np.Conn() != nil {
 			natsConsumer = ingest.NewNATSConsumer(np.Conn(), store, ing, cfg.NATSIngestConcurrency, logger)
+			natsConsumer.Metrics = reg
 			go natsConsumer.Run(ctx)
+			if cfg.NATSControlEnabled {
+				ctrl := ingest.NewControlConsumer(np.Conn(), store, ing, logger)
+				ctrl.Metrics = reg
+				go ctrl.Run(ctx)
+			}
 		}
 	}
 	eng := search.NewEngine(store, sched, localJudge, decisionJudge, geminiJudge, jevJudge)
@@ -195,7 +209,7 @@ func main() {
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           handler,
+		Handler:           telemetry.WrapHTTPHandler(handler),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -234,4 +248,21 @@ func main() {
 		logger.Error("http server error", "err", err)
 		os.Exit(1)
 	}
+}
+
+// buildVersion reports the module build version (vcs revision when built from git) for service.version.
+func buildVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	for _, kv := range info.Settings {
+		if kv.Key == "vcs.revision" && len(kv.Value) >= 12 {
+			return kv.Value[:12]
+		}
+	}
+	if info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return ""
 }

@@ -1,0 +1,191 @@
+asyncapi: 3.1.0
+info:
+  title: Delphi JetStream contract
+  version: 1.1.0
+  description: |
+    Messages Delphi consumes from NATS JetStream. The HTTP API is in openapi-3.1.json.
+
+    - Ingest (`DELPHI_INGEST`, durable `delphi-ingest-worker`, 8 concurrent workers): record upserts
+      and tombstones, fenced by `version`. Apply order does not matter: a version lower than the
+      stored one is ignored, and an equal version is idempotent.
+    - Control (`DELPHI_CONTROL`, durable `delphi-control-worker`, strictly serial; requires
+      `DELPHI_NATS_CONTROL_ENABLED=true`): collection lifecycle and fenced reconcile sessions.
+
+    Exhausted or permanently invalid messages go to `DELPHI_INGEST_DLQ` as a `DLQEnvelope`.
+    Redrive them with `POST /v1/admin/ingest/dlq/redrive`.
+
+    Producers set `Nats-Msg-Id` (deduped for 10 minutes), `Delphi-Source`, and optionally
+    `Delphi-Produced-At` and `traceparent`. The reference producer is `extensions/pg_delphi`.
+  license: { name: Proprietary }
+defaultContentType: application/json
+
+servers:
+  aether:
+    host: nats.nats.svc.cluster.local:4222
+    protocol: nats
+    description: Authorization is by NATS subject permissions; give each producer only its own collections' subjects.
+
+channels:
+  ingestUpsert:
+    address: delphi.ingest.{collection}.upsert
+    parameters: { collection: { $ref: '#/components/parameters/collection' } }
+    messages: { upsert: { $ref: '#/components/messages/IngestUpsert' } }
+  ingestDelete:
+    address: delphi.ingest.{collection}.delete
+    parameters: { collection: { $ref: '#/components/parameters/collection' } }
+    messages: { delete: { $ref: '#/components/messages/IngestDelete' } }
+  controlUpsert:
+    address: delphi.control.{collection}.upsert
+    parameters: { collection: { $ref: '#/components/parameters/collection' } }
+    messages: { upsert: { $ref: '#/components/messages/CollectionUpsert' } }
+  controlDelete:
+    address: delphi.control.{collection}.delete
+    parameters: { collection: { $ref: '#/components/parameters/collection' } }
+    messages: { delete: { $ref: '#/components/messages/CollectionDelete' } }
+  controlReconcile:
+    address: delphi.control.{collection}.reconcile
+    parameters: { collection: { $ref: '#/components/parameters/collection' } }
+    messages: { reconcile: { $ref: '#/components/messages/Reconcile' } }
+  deadLetter:
+    address: delphi.dlq.{kind}.{collection}
+    parameters:
+      kind: { enum: [ingest, control] }
+      collection: { $ref: '#/components/parameters/collection' }
+    messages: { dlq: { $ref: '#/components/messages/DeadLetter' } }
+
+operations:
+  consumeIngestUpsert: { action: receive, channel: { $ref: '#/channels/ingestUpsert' } }
+  consumeIngestDelete: { action: receive, channel: { $ref: '#/channels/ingestDelete' } }
+  consumeControlUpsert: { action: receive, channel: { $ref: '#/channels/controlUpsert' } }
+  consumeControlDelete: { action: receive, channel: { $ref: '#/channels/controlDelete' } }
+  consumeReconcile: { action: receive, channel: { $ref: '#/channels/controlReconcile' } }
+  publishDeadLetter: { action: send, channel: { $ref: '#/channels/deadLetter' } }
+
+components:
+  parameters:
+    collection:
+      description: 'Collection name: ^[a-z0-9][a-z0-9._-]{0,62}$. Dots are part of the name (multi-token subject).'
+
+  messageTraits:
+    producer:
+      headers:
+        type: object
+        required: [Delphi-Source]
+        properties:
+          Nats-Msg-Id: { type: string, description: 'JetStream dedupe key. pg_jetstream uses <sysid>:<commit_lsn>:<seq>.' }
+          Delphi-Source:
+            type: string
+            description: 'Producer identity: claims collections (managed_by), labels metrics and DLQ entries. pg_delphi uses <cluster>/<db>/<schema.table>. Required on control subjects.'
+          Delphi-Produced-At: { type: string, format: date-time, description: 'Feeds delphi_nats_ingest_lag_seconds.' }
+          traceparent: { type: string, description: 'W3C trace context. Delphi continues the trace with a consumer span.' }
+
+  messages:
+    IngestUpsert:
+      traits: [{ $ref: '#/components/messageTraits/producer' }]
+      payload: { $ref: '#/components/schemas/IngestRecord' }
+    IngestDelete:
+      traits: [{ $ref: '#/components/messageTraits/producer' }]
+      payload:
+        type: object
+        required: [external_id]
+        properties:
+          collection: { type: string }
+          op: { const: delete }
+          external_id: { type: string }
+          version: { type: integer, format: int64, description: 'When set, leaves a versioned tombstone even if the record was never seen, so a late older upsert cannot resurrect it.' }
+          source_epoch: { type: string }
+    CollectionUpsert:
+      traits: [{ $ref: '#/components/messageTraits/producer' }]
+      payload:
+        type: object
+        properties:
+          collection: { type: string }
+          op: { const: upsert }
+          description: { type: string }
+          field_schema:
+            type: object
+            additionalProperties: { $ref: '#/components/schemas/FieldDef' }
+            description: Merged into the existing schema. Fields not listed are kept, slots are preserved, and profiles, trust domain and egress never change.
+    CollectionDelete:
+      traits: [{ $ref: '#/components/messageTraits/producer' }]
+      payload:
+        type: object
+        required: [confirm]
+        properties:
+          collection: { type: string }
+          op: { const: delete }
+          confirm: { type: string, description: Must equal the collection name. The sender must be the collection's managed_by source. }
+          allow_mass_delete: { type: boolean, description: Required while the collection still has live records. }
+    Reconcile:
+      traits: [{ $ref: '#/components/messageTraits/producer' }]
+      payload:
+        type: object
+        required: [phase, session_id]
+        properties:
+          collection: { type: string }
+          op: { const: reconcile }
+          phase: { enum: [open, page, commit] }
+          session_id: { type: string, format: uuid }
+          fence_version: { type: integer, format: int64, description: 'open: every page record has a version above this; at commit, live records at or below it that no page listed are tombstoned.' }
+          max_delete_pct: { type: integer, default: 20 }
+          force: { type: boolean, description: open. Rewrite every listed record even when its hashes match. }
+          page_seq: { type: integer, description: 'page: 1, 2, ... contiguous. External ids are strictly ascending (bytewise) within and across pages.' }
+          records: { type: array, items: { $ref: '#/components/schemas/IngestRecord' } }
+          expected_count: { type: integer, format: int64, description: 'commit: total records listed.' }
+          allow_mass_delete: { type: boolean, description: 'commit: skip the max_delete_pct guard.' }
+    DeadLetter:
+      payload:
+        type: object
+        required: [original_subject, collection, op, error, attempts, failed_at, payload]
+        properties:
+          original_subject: { type: string }
+          collection: { type: string }
+          op: { type: string }
+          external_id: { type: string }
+          error: { type: string }
+          attempts: { type: integer }
+          failed_at: { type: string, format: date-time }
+          payload: { description: The original message body. }
+          source: { type: string }
+          traceparent: { type: string }
+
+  schemas:
+    IngestRecord:
+      type: object
+      required: [external_id, version]
+      properties:
+        collection: { type: string }
+        op: { const: upsert }
+        external_id: { type: string }
+        version: { type: integer, format: int64, description: Monotonic per record. Lower versions are ignored, and versions at or below the collection's reconcile floor are stale. }
+        content_hash: { type: string, description: Hash of title, text and links. A change triggers re-embedding. }
+        meta_hash: { type: string, description: Hash of fields, tags and parent. A change on its own reuses the existing embeddings. }
+        source_epoch: { type: string }
+        parent_external_id: { type: string }
+        title: { type: string }
+        text: { type: string }
+        fields: { type: object, additionalProperties: { type: string } }
+        tags: { type: array, items: { type: string } }
+        links:
+          type: array
+          items:
+            type: object
+            required: [target_collection, target_external_id, relation]
+            properties:
+              target_collection: { type: string }
+              target_external_id: { type: string }
+              relation: { type: string }
+              weight: { type: number }
+        valid_from: { type: string, format: date-time }
+        valid_until: { type: string, format: date-time }
+        skip_embedding: { type: boolean }
+        chunking: { type: string }
+    FieldDef:
+      type: object
+      required: [type]
+      properties:
+        type: { enum: [keyword, 'keyword[]', bool, int64, timestamptz, trgm_text, 'trgm_text[]'] }
+        filterable: { type: boolean }
+        facetable: { type: boolean }
+        sortable: { type: boolean }
+        slot: { type: string }

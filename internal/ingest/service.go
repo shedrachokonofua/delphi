@@ -83,6 +83,9 @@ type UpsertInput struct {
 	Media            []MediaInput
 	Chunking         string
 	SkipEmbedding    bool
+	// EnforceReconcileFloor ignores (as stale) upserts whose version is <= the collection's fenced
+	// reconcile floor. Set by the JetStream consumer only; see fenced.go.
+	EnforceReconcileFloor bool
 }
 
 type UpsertOutput struct {
@@ -233,17 +236,27 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 	var epochSeq, writeSeq, activeGen int64
 	var activeEpoch string
 	var taggersRaw []byte
+	var floor *int64
 	if err := tx.QueryRow(ctx, `
-		SELECT source_epoch, epoch_seq, active_generation, auto_taggers
+		SELECT source_epoch, epoch_seq, active_generation, auto_taggers, reconcile_floor_version
 		FROM collections
 		WHERE id = $1
 		FOR SHARE`,
 		col.ID,
-	).Scan(&activeEpoch, &epochSeq, &activeGen, &taggersRaw); err != nil {
+	).Scan(&activeEpoch, &epochSeq, &activeGen, &taggersRaw, &floor); err != nil {
 		return nil, err
 	}
 	if activeEpoch != in.SourceEpoch {
 		return nil, fmt.Errorf("%w: source_epoch rotated concurrently", ErrConflict)
+	}
+	if in.EnforceReconcileFloor && FloorBlocks(floor, in.Version) {
+		return &UpsertOutput{
+			ExternalID:     in.ExternalID,
+			Status:         "ignored_stale",
+			Version:        in.Version,
+			SemanticStatus: "skipped",
+			GenerationID:   activeGen,
+		}, nil
 	}
 	if err := tx.QueryRow(ctx, `SELECT nextval('delphi_write_seq')`).Scan(&writeSeq); err != nil {
 		return nil, err
@@ -395,32 +408,31 @@ func (s *Service) upsertRecordTx(
 		return nil, events.RecordIndexedEvent{}, false, err
 	}
 
-	if hasExisting {
-		if existingEpoch > epochSeq || (existingEpoch == epochSeq && in.Version < existingVer) {
-			return &UpsertOutput{
-				ExternalID:     in.ExternalID,
-				Status:         "ignored_stale",
-				Version:        existingVer,
-				WriteSeq:       existingWriteSeq,
-				LexicalVisible: !existingDeleted,
-				SemanticStatus: "ready",
-				GenerationID:   activeGen,
-			}, events.RecordIndexedEvent{}, false, nil
-		}
-		if existingEpoch == epochSeq && in.Version == existingVer {
-			if existingContentHash == in.ContentHash && existingMetaHash == in.MetaHash && !existingDeleted {
-				return &UpsertOutput{
-					ExternalID:     in.ExternalID,
-					Status:         "unchanged",
-					Version:        existingVer,
-					WriteSeq:       existingWriteSeq,
-					LexicalVisible: true,
-					SemanticStatus: "ready",
-					GenerationID:   activeGen,
-				}, events.RecordIndexedEvent{}, false, nil
-			}
-			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("%w: same version %d with differing hash", ErrConflict, in.Version)
-		}
+	cur := RecordState{Exists: hasExisting, Epoch: existingEpoch, Version: existingVer,
+		ContentHash: existingContentHash, MetaHash: existingMetaHash, Deleted: existingDeleted}
+	switch DecideUpsert(cur, epochSeq, in.Version, in.ContentHash, in.MetaHash) {
+	case VerdictStale:
+		return &UpsertOutput{
+			ExternalID:     in.ExternalID,
+			Status:         "ignored_stale",
+			Version:        existingVer,
+			WriteSeq:       existingWriteSeq,
+			LexicalVisible: !existingDeleted,
+			SemanticStatus: "ready",
+			GenerationID:   activeGen,
+		}, events.RecordIndexedEvent{}, false, nil
+	case VerdictUnchanged:
+		return &UpsertOutput{
+			ExternalID:     in.ExternalID,
+			Status:         "unchanged",
+			Version:        existingVer,
+			WriteSeq:       existingWriteSeq,
+			LexicalVisible: true,
+			SemanticStatus: "ready",
+			GenerationID:   activeGen,
+		}, events.RecordIndexedEvent{}, false, nil
+	case VerdictConflict:
+		return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("%w: same version %d with differing hash", ErrConflict, in.Version)
 	}
 
 	fieldsJSON, _ := json.Marshal(in.Fields)
@@ -1114,20 +1126,18 @@ func (s *Service) DeleteRecord(ctx context.Context, col *db.Collection, external
 		return nil, err
 	}
 
-	newVer := existingVer + 1
-	if version != nil {
-		if existingEpoch == epochSeq && *version < existingVer {
-			return &UpsertOutput{
-				ExternalID:     externalID,
-				Status:         "ignored_stale",
-				Version:        existingVer,
-				WriteSeq:       existingWriteSeq,
-				LexicalVisible: !existingDeleted,
-				SemanticStatus: "skipped",
-				GenerationID:   activeGen,
-			}, nil
-		}
-		newVer = *version
+	cur := RecordState{Exists: true, Epoch: existingEpoch, Version: existingVer, Deleted: existingDeleted}
+	newVer := DeleteVersion(cur, version)
+	if DecideDelete(cur, epochSeq, version, false) == VerdictStale {
+		return &UpsertOutput{
+			ExternalID:     externalID,
+			Status:         "ignored_stale",
+			Version:        existingVer,
+			WriteSeq:       existingWriteSeq,
+			LexicalVisible: !existingDeleted,
+			SemanticStatus: "skipped",
+			GenerationID:   activeGen,
+		}, nil
 	}
 
 	if err := s.tombstoneRecordTx(ctx, tx, col, recID, externalID, epochSeq, newVer, writeSeq); err != nil {
