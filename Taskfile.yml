@@ -29,6 +29,46 @@ tasks:
         DELPHI_TEST_DSN="postgres://delphi:delphi@127.0.0.1:15439/delphi?sslmode=disable" \
           go test -v -race ./internal/e2e
 
+  verify:
+    desc: Formal checks, MR bound — exhaustive Go model, rapid, fuzz seeds, Quint simulation (docs/invariants.md)
+    cmds:
+      - go test ./internal/ingest -run 'Verification|Property|Fuzz' -count=1 -rapid.checks=2000 -v
+      - npx -y @informalsystems/quint@0.35.0 run extensions/pg_delphi/spec/pg_delphi.qnt --main=pg_delphi --invariant=safety --witnesses=reconciledQuiescent reconcileRepairedSomething --max-steps=40 --max-samples=20000
+      - bash -c '! npx -y @informalsystems/quint@0.35.0 run extensions/pg_delphi/spec/pg_delphi.qnt --main=pg_delphi_nowait --invariant=safety --max-steps=40 --max-samples=20000 >/dev/null 2>&1' && echo "mutation pg_delphi_nowait caught"
+      - bash -c '! npx -y @informalsystems/quint@0.35.0 run extensions/pg_delphi/spec/pg_delphi.qnt --main=pg_delphi_early_version --invariant=safety --max-steps=40 --max-samples=20000 >/dev/null 2>&1' && echo "mutation pg_delphi_early_version caught"
+
+  verify:deep:
+    desc: Formal checks, nightly bound — Go model 4 ops, rapid 50k, fuzzing, Apalache bounded model checking (needs a JVM)
+    cmds:
+      - VERIFY_DEEP=1 go test ./internal/ingest -run 'Verification|Property' -count=1 -rapid.checks=50000 -timeout 60m -v
+      - for f in FuzzParseIngestSubject FuzzParseControlSubject FuzzDecodeMessages; do go test ./internal/ingest -run '^$' -fuzz "^$f\$" -fuzztime 2m || exit 1; done
+      - npx -y @informalsystems/quint@0.35.0 verify extensions/pg_delphi/spec/pg_delphi.qnt --main=pg_delphi --invariant=safety --max-steps=8
+
+  pg-delphi:test:
+    desc: pg_delphi SQL suites on PostgreSQL 19 (aether-postgres:19.0, pg_jetstream SQL stub)
+    cmds:
+      - bash extensions/pg_delphi/test/run_sql.sh
+
+  pg-delphi:e2e:
+    desc: pg_delphi end to end — PG19 + pg_jetstream + pg_delphi -> NATS 2.15 -> Delphi (writes extensions/pg_delphi/test/e2e-report.json)
+    deps: [m0:pg-build]
+    cmds:
+      - bash extensions/pg_delphi/test/e2e.sh
+
+  pg-delphi:package:
+    desc: Package pg_delphi at a commit (REF, default HEAD) as dist/pg_delphi-<version>.tar.gz + .sha256 for aether-postgres to pin
+    vars:
+      REF: '{{.REF | default "HEAD"}}'
+    cmds:
+      - |
+        set -euo pipefail
+        v=$(git show {{.REF}}:extensions/pg_delphi/pg_delphi.control | sed -n "s/^default_version = '\(.*\)'/\1/p")
+        c=$(git rev-parse --short=12 {{.REF}})
+        mkdir -p dist
+        # git archive of a commit is byte-reproducible: the same REF always yields the same sha256.
+        git archive --format=tar.gz --prefix="pg_delphi-$v/" -o "dist/pg_delphi-$v-$c.tar.gz" {{.REF}}:extensions/pg_delphi
+        (cd dist && { command -v sha256sum >/dev/null && sha256sum "pg_delphi-$v-$c.tar.gz" || shasum -a 256 "pg_delphi-$v-$c.tar.gz"; } | tee "pg_delphi-$v-$c.tar.gz.sha256")
+
   m0:codegen:
     desc: Run the 5-language OpenAPI 3.0.3 client codegen + compile + roundtrip gate
     deps: [m0:openapi]

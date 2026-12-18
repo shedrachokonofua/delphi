@@ -1,0 +1,7 @@
+# TEST STUB ONLY. Mirrors pg_jetstream 0.1.0's SQL surface (publish/status/roles/role_subjects) using an
+# outbox table drained by a test relay (package jsstub). Never install outside tests.
+comment = 'pg_jetstream SQL-surface stub for pg_delphi tests'
+default_version = '0.1.0'
+schema = 'jetstream'
+relocatable = false
+superuser = true

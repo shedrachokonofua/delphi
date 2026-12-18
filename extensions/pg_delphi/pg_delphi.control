@@ -1,0 +1,7 @@
+# pg_delphi: make a Postgres table searchable in Delphi with one SQL call.
+comment = 'One-call table onboarding into Delphi over pg_jetstream (delphi.ingest / delphi.control contract)'
+default_version = '0.1.0'
+schema = 'delphi'
+relocatable = false
+requires = 'pg_jetstream'
+superuser = true

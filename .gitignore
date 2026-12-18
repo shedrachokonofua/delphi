@@ -3,3 +3,5 @@ bin/
 clients/generated/
 *.log
 .DS_Store
+dist/
+extensions/pg_delphi/test/e2e-report.json
