@@ -20,6 +20,7 @@ include:
           export GOCACHE="$CI_PROJECT_DIR/.gocache"
           go vet ./...
           go test -race $(go list ./... | grep -v /internal/e2e)
+          task verify
           go run ./cmd/delphi --dump-openapi-30 "$GOTMPDIR/openapi-3.0.json"
           diff -u api/openapi-3.0.json "$GOTMPDIR/openapi-3.0.json"
           gitleaks detect --no-banner --redact
@@ -107,3 +108,23 @@ publish:clients:
       trusted-public-keys = nix-cache.home.shdr.ch:BA5cmYbaozhF1DkvUP1pD1dTiV8B/xMv2HSj/ve5XmI= aether:sKnCiTyMC76DhWv4pS0/8qjABTey/YJ1fA/evBUn1Xc= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
   script:
     - nix develop --command bash -c 'bash scripts/publish-clients.sh'
+
+# Nightly formal verification (docs: extensions/pg_delphi/docs/invariants.md). Needs a scheduled
+# pipeline with VERIFY_NIGHTLY=1. Apalache needs a JVM, which only this job installs.
+verify-nightly:
+  stage: test
+  image: docker.io/nixos/nix:2.36.1@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $VERIFY_NIGHTLY == "1"
+  timeout: 90m
+  variables:
+    NIX_CONFIG: |
+      experimental-features = nix-command flakes
+  script:
+    - nix develop --command bash -c 'nix shell nixpkgs#jdk21_headless --command task verify:deep 2>&1 | tee verification.log'
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - verification.log
+      - internal/ingest/testdata/
