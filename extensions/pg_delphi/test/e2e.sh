@@ -3,6 +3,8 @@
 #   PG_SOURCE_IMAGE   PG19 image that has (or will get) the extensions   (default aether-postgres:19.0)
 #   DELPHI_PG_IMAGE   Delphi's database image (pg_textsearch/bm25)
 #   PG_JETSTREAM=stub use the SQL-surface stub + test relay instead of a real pg_jetstream in the image
+#   PG_JETSTREAM_SO   a pg_jetstream.so built for the image's PG19 (+ PG_JETSTREAM_SRC, its source tree for
+#                     the control/SQL files) to install when the image does not ship pg_jetstream yet
 #   KEEP=1            leave containers running
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -20,9 +22,25 @@ cleanup
 docker run -d --name $p-nats -p 127.0.0.1:54222:4222 -v "$here/nats/nats.conf:/etc/nats/nats.conf:ro" "$NATS_IMAGE" -c /etc/nats/nats.conf >/dev/null
 docker run -d --name $p-delphi -p 127.0.0.1:54532:5432 -e POSTGRES_USER=delphi -e POSTGRES_PASSWORD=delphi -e POSTGRES_DB=delphi \
   "$DELPHI_PG_IMAGE" postgres -c shared_preload_libraries=pg_textsearch -c pg_textsearch.memory_limit=64MB >/dev/null
-docker run -d --name $p-src -p 127.0.0.1:54533:5432 --entrypoint /bin/sh -v "$here/pg-run.sh:/pg-run.sh:ro" "$PG_SOURCE_IMAGE" \
-  /pg-run.sh -c cluster_name=pgd-e2e -c wal_level=logical -c shared_preload_libraries=pg_jetstream \
-  -c pg_jetstream.nats_url=nats://pgsource:pgsource@$(docker inspect -f '{{.NetworkSettings.IPAddress}}' $p-nats):4222 >/dev/null 2>&1 || true
+nats_ip="$(docker inspect -f '{{.NetworkSettings.IPAddress}}' $p-nats)"
+# Real pg_jetstream: the worker probes DELPHI_INGEST on connect (Delphi creates it; the worker retries until
+# then) and publishes to any subject the NATS user may publish to.
+docker create --name $p-src -p 127.0.0.1:54533:5432 --entrypoint /bin/sh "$PG_SOURCE_IMAGE" /pg-run.sh \
+  -c cluster_name=pgd-e2e -c wal_level=logical -c max_replication_slots=8 -c max_wal_senders=8 \
+  -c shared_preload_libraries=pg_jetstream -c "output_plugin_libraries=pgoutput, pg_jetstream" \
+  -c pg_jetstream.databases=pgd -c pg_jetstream.stream_name=DELPHI_INGEST \
+  -c pg_jetstream.reconnect_min_ms=200 -c pg_jetstream.reconnect_max_ms=2000 \
+  -c "pg_jetstream.nats_urls=nats://pgsource:pgsource@$nats_ip:4222" >/dev/null
+docker cp -q "$here/pg-run.sh" $p-src:/pg-run.sh
+if [[ -n "${PG_JETSTREAM_SO:-}" && "$PG_JETSTREAM" != stub ]]; then
+  lib="$(docker run --rm --entrypoint pg_config "$PG_SOURCE_IMAGE" --pkglibdir)"
+  share="$(docker run --rm --entrypoint pg_config "$PG_SOURCE_IMAGE" --sharedir)/extension"
+  docker cp -q "$PG_JETSTREAM_SO" "$p-src:$lib/pg_jetstream.so"
+  docker cp -q "$PG_JETSTREAM_SRC/pg_jetstream.control" "$p-src:$share/"
+  for f in "$PG_JETSTREAM_SRC"/sql/pg_jetstream--*.sql; do docker cp -q "$f" "$p-src:$share/"; done
+fi
+docker start $p-src >/dev/null 2>&1 || true
+sleep 1
 
 has_real() { docker exec $p-src sh -c 'ls "$(pg_config --pkglibdir)"/pg_jetstream.so' >/dev/null 2>&1; }
 if [[ "$PG_JETSTREAM" == stub ]] || { [[ "$PG_JETSTREAM" == auto ]] && ! has_real; }; then
@@ -39,6 +57,16 @@ install() { docker cp -q "$1" "$p-src:/tmp/$(basename "$1")"; docker exec -u 0 $
 install "$ext/pg_delphi.control"; install "$ext/sql/pg_delphi--0.1.0.sql"
 if [[ -n "${stub:-}" ]]; then install "$here/jetstream_stub/pg_jetstream.control"; install "$here/jetstream_stub/pg_jetstream--0.1.0.sql"; fi
 docker exec $p-src psql -U postgres -qc 'CREATE DATABASE pgd' >/dev/null
+if [[ -z "${stub:-}" ]]; then
+  echo "pg_delphi e2e: using the real pg_jetstream"
+  docker exec $p-src psql -U postgres -d pgd -qc 'CREATE EXTENSION pg_jetstream' >/dev/null
+  # Messages are captured only once the database's slot exists.
+  for i in $(seq 1 120); do
+    [[ "$(docker exec $p-src psql -U postgres -d pgd -Atc "SELECT count(*) FROM pg_replication_slots WHERE database = 'pgd'")" == 1 ]] && break
+    [[ $i == 120 ]] && { echo "pg_jetstream slot never appeared"; docker logs --tail 40 $p-src; exit 1; }
+    sleep 0.5
+  done
+fi
 
 cd "$root"
 DELPHI_TEST_DSN="postgres://delphi:delphi@127.0.0.1:54532/delphi?sslmode=disable" \

@@ -772,6 +772,22 @@ func TestPGDelphiEndToEnd(t *testing.T) {
 				return n == 0
 			})
 			h.waitConverged(tbl, col, 30*time.Second)
+		} else {
+			// pg_jetstream worker crash mid-stream: it restarts from the slot's confirmed LSN, re-sends
+			// what was in flight with the same Nats-Msg-Id, and JetStream drops the duplicates.
+			var pid int
+			if err := h.src.QueryRow(ctx, `SELECT worker_pid FROM jetstream.status WHERE database = current_database()`).Scan(&pid); err != nil || pid == 0 {
+				t.Fatalf("pg_jetstream worker pid: %d %v", pid, err)
+			}
+			h.mustExec(`UPDATE public.notes SET body = body || ' worker-crash' WHERE id BETWEEN 300 AND 320`)
+			h.mustExec(`SELECT pg_terminate_backend($1)`, pid)
+			h.mustExec(`UPDATE public.notes SET body = body || ' after-worker-crash' WHERE id BETWEEN 321 AND 340`)
+			h.waitFor("pg_jetstream worker restarted", 60*time.Second, func() bool {
+				var np int
+				_ = h.src.QueryRow(ctx, `SELECT COALESCE(worker_pid, 0) FROM jetstream.status WHERE database = current_database() AND connected`).Scan(&np)
+				return np != 0 && np != pid
+			})
+			h.waitConverged(tbl, col, 60*time.Second)
 		}
 
 		if c := os.Getenv("PG_DELPHI_NATS_CONTAINER"); c != "" {
