@@ -20,6 +20,9 @@ CREATE TABLE jetstream.stub_outbox (
   id bigserial PRIMARY KEY, subject text NOT NULL, payload text NOT NULL, headers jsonb NOT NULL,
   traceparent text, created_at timestamptz NOT NULL DEFAULT clock_timestamp());
 
+CREATE FUNCTION jetstream.stub_emit(msg jsonb) RETURNS text LANGUAGE sql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$ SELECT pg_logical_emit_message(true, 'jetstream', msg::text)::text $$;
+
 CREATE FUNCTION jetstream.publish(subject text, payload jsonb, headers jsonb DEFAULT '{}'::jsonb,
                                   raw boolean DEFAULT false, qualify boolean DEFAULT NULL)
 RETURNS text LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
@@ -52,7 +55,12 @@ BEGIN
                ELSE jsonb_build_object('specversion', '1.0', 'type', 'pg_jetstream.publish', 'data', payload)::text END;
   INSERT INTO jetstream.stub_outbox (subject, payload, headers, traceparent)
   VALUES (subj, body, COALESCE(headers, '{}'::jsonb), NULLIF(current_setting('jetstream.traceparent', true), ''));
-  RETURN pg_current_wal_lsn()::text;
+  -- Same transactional logical message pg_jetstream writes (envelope.rs LogicalMessage::Publish),
+  -- so WAL-level checks such as aether-postgres tests/pg_delphi.sh run unchanged against the stub.
+  RETURN jetstream.stub_emit(jsonb_build_object(
+    'kind', 'publish', 'subject', subject, 'payload', payload, 'headers', COALESCE(headers, '{}'::jsonb),
+    'raw', raw, 'qualify', COALESCE(qualify, false),
+    'traceparent', NULLIF(current_setting('jetstream.traceparent', true), '')));
 END $$;
 REVOKE EXECUTE ON FUNCTION jetstream.publish(text, jsonb, jsonb, boolean, boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION jetstream.publish(text, jsonb, jsonb, boolean, boolean) TO jetstream_publisher;
