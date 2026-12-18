@@ -5,3 +5,4 @@ clients/generated/
 .DS_Store
 dist/
 extensions/pg_delphi/test/e2e-report.json
+_apalache-out/
