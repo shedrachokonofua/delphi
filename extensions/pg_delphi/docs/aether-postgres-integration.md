@@ -14,7 +14,7 @@ task pg-delphi:package REF=<COMMIT>     # dist/pg_delphi-0.1.0-<commit>.tar.gz +
 cp dist/pg_delphi-0.1.0-<commit>.tar.gz ~/projects/aether-postgres/build/pg-delphi.tar.gz
 ```
 
-`git archive` of a commit is byte-reproducible, so the checksum is stable for that commit.
+The archive's timestamps are pinned to the commit time, so a commit always yields the same tar. The gzip bytes can differ between git versions, so pin the tarball you commit to `build/`, not one rebuilt elsewhere.
 
 ## 2. Dockerfile stanza
 

@@ -65,8 +65,9 @@ tasks:
         v=$(git show {{.REF}}:extensions/pg_delphi/pg_delphi.control | sed -n "s/^default_version = '\(.*\)'/\1/p")
         c=$(git rev-parse --short=12 {{.REF}})
         mkdir -p dist
-        # git archive of a commit is byte-reproducible: the same REF always yields the same sha256.
-        git archive --format=tar.gz --prefix="pg_delphi-$v/" -o "dist/pg_delphi-$v-$c.tar.gz" {{.REF}}:extensions/pg_delphi
+        # A tree-ish archive is stamped with the current time unless --mtime pins it: use the commit time,
+        # so one REF always yields the same tar (and, with the same git, the same .tar.gz sha256).
+        git archive --format=tar.gz --mtime="$(git log -1 --format=%cI {{.REF}})" --prefix="pg_delphi-$v/" -o "dist/pg_delphi-$v-$c.tar.gz" "{{.REF}}:extensions/pg_delphi"
         (cd dist && { command -v sha256sum >/dev/null && sha256sum "pg_delphi-$v-$c.tar.gz" || shasum -a 256 "pg_delphi-$v-$c.tar.gz"; } | tee "pg_delphi-$v-$c.tar.gz.sha256")
 
   m0:codegen:
