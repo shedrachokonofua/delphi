@@ -23,19 +23,44 @@ Watch these metrics:
 ## 2. NATS (once per database)
 
 Each database's pg_jetstream connects as its own NATS user. That user may publish only the
-subjects of its own collections. It also needs whatever JetStream API subjects pg_jetstream's own
-integration guide lists, and `_INBOX.>` so it can receive PubAcks:
+subjects of its own collections, plus the one JetStream API call pg_jetstream makes on connect
+(a lookup of the stream named by `pg_jetstream.stream_name`), and it subscribes to `_INBOX.>` for
+replies and PubAcks:
 
 ```
-pg-app: publish allow ["delphi.ingest.app.>", "delphi.control.app.>", <pg_jetstream's $JS.API needs>],
-        subscribe allow ["_INBOX.>"]
+{ nkey: U..., permissions: {
+    publish:   { allow: ["delphi.ingest.app.>", "delphi.control.app.>", "$JS.API.STREAM.INFO.DELPHI_INGEST"] },
+    subscribe: { allow: ["_INBOX.>"] } } }
 ```
+
+pg_jetstream authenticates only with an nkey seed (`pg_jetstream.nats_nkey_file`) or a creds file
+(`pg_jetstream.nats_creds_file`). It ignores `user:password@` in `pg_jetstream.nats_urls`, and a
+wrong setup shows up as a stream-lookup *timeout* in `jetstream.status.last_error` (NATS logs
+`authentication error`).
 
 A publisher outside these subjects gets a permissions violation and never reaches Delphi; the e2e
 test asserts this. Use one user per database, never a shared one: the NATS user is the boundary
 that keeps one tenant from writing another's collections.
 
 ## 3. Postgres (once per database)
+
+Server settings (tested with pg_jetstream 0.2.0):
+
+```
+wal_level = logical
+shared_preload_libraries = 'pg_jetstream'
+output_plugin_libraries = 'pgoutput, pg_jetstream'
+pg_jetstream.databases = 'app'                      # must already exist, see below
+pg_jetstream.nats_urls = 'tls://nats.nats.svc.cluster.local:4222'
+pg_jetstream.nats_nkey_file = '/etc/pg_jetstream/app.nk'
+pg_jetstream.stream_name = 'DELPHI_INGEST'          # probed on connect; publishes may go to any stream
+```
+
+Only list a database in `pg_jetstream.databases` once it exists. In pg_jetstream 0.2.0 (01f37a3), a
+worker that exits with an error is restarted both by the postmaster and by the launcher, and the
+copies fight over the slot (`replication slot ... is active for PID n`) without delivering. If
+that happens, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_type =
+'pg_jetstream_db'` brings it back to one worker.
 
 ```sql
 CREATE EXTENSION pg_jetstream;   -- if not already present

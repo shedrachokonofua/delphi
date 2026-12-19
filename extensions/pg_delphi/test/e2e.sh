@@ -15,11 +15,20 @@ DELPHI_PG_IMAGE="${DELPHI_PG_IMAGE:-delphi-test-pg18:m0}"   # task m0:pg-build
 NATS_IMAGE="${NATS_IMAGE:-nats:2.15-alpine}"
 PG_JETSTREAM="${PG_JETSTREAM:-auto}"
 p=pgd-e2e
-cleanup() { [[ "${KEEP:-}" == 1 ]] || docker rm -f $p-src $p-delphi $p-nats >/dev/null 2>&1 || true; }
+run=""
+remove() { docker rm -f $p-src $p-delphi $p-nats >/dev/null 2>&1 || true; }
+cleanup() { rm -rf "$run"; [[ "${KEEP:-}" == 1 ]] || remove; }
 trap cleanup EXIT
-cleanup
+remove; run="$(mktemp -d)"
 
-docker run -d --name $p-nats -p 127.0.0.1:54222:4222 -v "$here/nats/nats.conf:/etc/nats/nats.conf:ro" "$NATS_IMAGE" -c /etc/nats/nats.conf >/dev/null
+# Per-run nkey for the source database's pg_jetstream worker (never committed).
+mkdir -p "$run/pg_jetstream"
+nats auth nkey gen user --output="$run/pg_jetstream/pgsource.nk" >/dev/null
+chmod 755 "$run/pg_jetstream"; chmod 644 "$run/pg_jetstream/pgsource.nk"   # test-only key, read by uid 26
+sed "s/PGSOURCE_NKEY_PUBLIC/$(nats auth nkey show "$run/pg_jetstream/pgsource.nk")/" "$here/nats/nats.conf" > "$run/nats.conf"
+docker create --name $p-nats -p 127.0.0.1:54222:4222 "$NATS_IMAGE" -c /etc/nats/nats.conf >/dev/null
+docker cp -q "$run/nats.conf" $p-nats:/etc/nats/nats.conf
+docker start $p-nats >/dev/null
 docker run -d --name $p-delphi -p 127.0.0.1:54532:5432 -e POSTGRES_USER=delphi -e POSTGRES_PASSWORD=delphi -e POSTGRES_DB=delphi \
   "$DELPHI_PG_IMAGE" postgres -c shared_preload_libraries=pg_textsearch -c pg_textsearch.memory_limit=64MB >/dev/null
 nats_ip="$(docker inspect -f '{{.NetworkSettings.IPAddress}}' $p-nats)"
@@ -28,10 +37,11 @@ nats_ip="$(docker inspect -f '{{.NetworkSettings.IPAddress}}' $p-nats)"
 docker create --name $p-src -p 127.0.0.1:54533:5432 --entrypoint /bin/sh "$PG_SOURCE_IMAGE" /pg-run.sh \
   -c cluster_name=pgd-e2e -c wal_level=logical -c max_replication_slots=8 -c max_wal_senders=8 \
   -c shared_preload_libraries=pg_jetstream -c "output_plugin_libraries=pgoutput, pg_jetstream" \
-  -c pg_jetstream.databases=pgd -c pg_jetstream.stream_name=DELPHI_INGEST \
+  -c pg_jetstream.stream_name=DELPHI_INGEST \
   -c pg_jetstream.reconnect_min_ms=200 -c pg_jetstream.reconnect_max_ms=2000 \
-  -c "pg_jetstream.nats_urls=nats://pgsource:pgsource@$nats_ip:4222" >/dev/null
+  -c "pg_jetstream.nats_urls=nats://$nats_ip:4222" -c pg_jetstream.nats_nkey_file=/etc/pg_jetstream/pgsource.nk >/dev/null
 docker cp -q "$here/pg-run.sh" $p-src:/pg-run.sh
+docker cp -q "$run/pg_jetstream" $p-src:/etc/pg_jetstream
 if [[ -n "${PG_JETSTREAM_SO:-}" && "$PG_JETSTREAM" != stub ]]; then
   lib="$(docker run --rm --entrypoint pg_config "$PG_SOURCE_IMAGE" --pkglibdir)"
   share="$(docker run --rm --entrypoint pg_config "$PG_SOURCE_IMAGE" --sharedir)/extension"
@@ -60,6 +70,10 @@ docker exec $p-src psql -U postgres -qc 'CREATE DATABASE pgd' >/dev/null
 if [[ -z "${stub:-}" ]]; then
   echo "pg_delphi e2e: using the real pg_jetstream"
   docker exec $p-src psql -U postgres -d pgd -qc 'CREATE EXTENSION pg_jetstream' >/dev/null
+  # Point the worker at pgd only now that it exists: pg_jetstream 0.2.0 (01f37a3) multiplies workers
+  # for a configured database whose worker exits (postmaster bgw_restart_time plus launcher respawn),
+  # and the copies fight over the slot.
+  docker exec $p-src psql -U postgres -qc "ALTER SYSTEM SET pg_jetstream.databases = 'pgd'" -c 'SELECT pg_reload_conf()' >/dev/null
   # Messages are captured only once the database's slot exists.
   for i in $(seq 1 120); do
     [[ "$(docker exec $p-src psql -U postgres -d pgd -Atc "SELECT count(*) FROM pg_replication_slots WHERE database = 'pgd'")" == 1 ]] && break

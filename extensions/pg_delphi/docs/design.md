@@ -231,18 +231,20 @@ pg_jetstream's default `oversize_policy = error` would fail the user's write. To
 
 ## Measured
 
-On an Apple-silicon Colima VM with 4 vCPU and 4 GB, running PG19, NATS 2.15 and Delphi in process:
+End to end with the real pg_jetstream 0.2.0 (01f37a3, built for PG 19.0-2.pgdg13+1), NATS 2.15 and
+Delphi in process, on an Apple-silicon Colima VM (6 vCPU, 8 GB):
 
 | What | Result |
 |---|---|
-| Commit → searchable (hybrid search hit) | p50 46 ms, p95 55 ms, max 56 ms (10 edits) |
-| Backfill, 3 000 rows under 4 concurrent writers | 0.9 s of SQL; converged 4.2 s after the start |
-| Reconcile, 3 000 rows of about 3 KB, 4 drifts repaired | 2.9 s total (Delphi applied in 1.8 s) |
-| Trigger overhead per row UPDATE | 125 µs vs 15 µs plain. Map + build record is 50 µs; most of the rest is the stub's outbox INSERT, which real pg_jetstream replaces with a WAL message. |
+| Commit → searchable (hybrid search hit) | p50 196 ms, p95 199 ms, max 203 ms (10 edits) |
+| Backfill, 2 900 rows under 4 concurrent writers (740 writes) | 0.7 s of SQL; converged 5.9 s after the start |
+| Reconcile, 3 000 rows of about 3 KB, 4 drifts repaired | 3.0 s total (Delphi applied in 1.8 s) |
+| Trigger overhead per row UPDATE (stub outbox) | 125 µs vs 15 µs plain; map + build record is 50 µs |
 | Average record size (20-column test table, 1 KB text) | 1.5 KB |
 
-These numbers were measured with the pg_jetstream SQL stub plus a Go relay (see Gaps). Real
-pg_jetstream adds WAL decoding and a PubAck round trip to the latency.
+Almost all of the commit → searchable time is pg_jetstream's poll interval
+(`pg_jetstream.worker_interval_ms`, default 200 ms). The same suite on the SQL stub with an
+eagerly polling relay measures p50 46 ms, so lowering the interval is the lever if that matters.
 
 ## Gaps and deviations from the spec
 
@@ -251,12 +253,18 @@ pg_jetstream adds WAL decoding and a PubAck round trip to the latency.
 - **Delphi-side apply lag is not visible in `delphi.status`.** Postgres cannot see Delphi.
   `delphi.status` shows publish lag into NATS (pg_jetstream). Apply lag is the Delphi metric
   `delphi_nats_ingest_lag_seconds{collection,source}`.
-- **The e2e ran against the pg_jetstream SQL-surface stub.** The stub has the same `publish()`
-  signature, `Nats-*` header rule, `role_subjects` ACL, raw/qualify semantics and status columns,
-  plus a Go relay that sends with Nats-Msg-Id `<sysid>:stub:<id>`. The real pg_jetstream image did
-  not build within Colima's 4 GB (rustc ran out of memory), and that repository is another agent's
-  uncommitted work. `task pg-delphi:e2e` uses the real extension automatically when the image has
-  `pg_jetstream.so`.
+- **The e2e runs against the real pg_jetstream** when the source image has it, or when `e2e.sh` is
+  given a build (`PG_JETSTREAM_SO`, `PG_JETSTREAM_SRC`); all 11 scenarios pass with 0.2.0. The
+  worker-crash scenario kills the pg_jetstream worker mid-stream and checks redelivery. The SQL
+  suites and the stub mode (`PG_JETSTREAM=stub`) keep the stub, because they assert on exactly what
+  is published.
+- **pg_jetstream 0.2.0 multiplies workers after an error exit.** Each database worker is registered
+  with `bgw_restart_time = 5`, so the postmaster restarts it, and the launcher also re-spawns it
+  after 3 s. Listing a database before it exists produced six workers fighting over one slot,
+  delivering nothing. `e2e.sh` avoids it by enabling the database after `CREATE DATABASE`; the fix
+  belongs in pg_jetstream (`BGW_NEVER_RESTART`, or a per-database lock taken at worker start).
+- **pg_jetstream ignores URL credentials.** It authenticates with an nkey or creds file only; the
+  e2e generates a per-run nkey for the source's NATS user.
 - **Commit order versus outbox-id order.** With the stub, messages leave in outbox-id order;
   pg_jetstream sends in commit order. Version fencing makes the end state the same either way,
   which the shuffled replay demonstrates.
