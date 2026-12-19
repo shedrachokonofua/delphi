@@ -194,48 +194,17 @@ func retryDelay(attempt uint64) time.Duration {
 	return delay
 }
 
-func ensureStreamWithFallback(ctx context.Context, js jetstream.JetStream, cfg jetstream.StreamConfig) (jetstream.Stream, error) {
-	cfg.Replicas = 3
-	stream, err := js.CreateOrUpdateStream(ctx, cfg)
-	if err == nil {
-		return stream, nil
-	}
-	// Single-node / dev clusters cannot satisfy Replicas=3.
-	cfg.Replicas = 1
-	return js.CreateOrUpdateStream(ctx, cfg)
-}
-
 // EnsureStreams idempotently creates/updates `DELPHI_INGEST` and `DELPHI_INGEST_DLQ`.
 func (c *NATSConsumer) EnsureStreams(ctx context.Context) (jetstream.JetStream, jetstream.Stream, error) {
 	js, err := jetstream.New(c.nc)
 	if err != nil {
 		return nil, nil, fmt.Errorf("init jetstream: %w", err)
 	}
-	ingestStream, err := ensureStreamWithFallback(ctx, js, jetstream.StreamConfig{
-		Name:        NATSIngestStream,
-		Description: "Event-driven Delphi record ingest (upsert/delete)",
-		// Superset of the original `delphi.ingest.*[.*].{upsert,delete}` filters so collection names with
-		// any number of dot tokens (e.g. pop.<app>.<collection>) are captured; parseIngestSubject still
-		// rejects unknown ops into the DLQ.
-		Subjects:   []string{NATSIngestSubjectPrefix + ">"},
-		Storage:    jetstream.FileStorage,
-		Retention:  jetstream.LimitsPolicy,
-		MaxAge:     7 * 24 * time.Hour,
-		MaxBytes:   256 * 1024 * 1024,
-		Duplicates: 10 * time.Minute,
-	})
+	ingestStream, err := ensureStream(ctx, js, ingestStreamConfig(), c.logger)
 	if err != nil {
 		return nil, nil, fmt.Errorf("ensure stream %s: %w", NATSIngestStream, err)
 	}
-	if _, err := ensureStreamWithFallback(ctx, js, jetstream.StreamConfig{
-		Name:        NATSIngestDLQStream,
-		Description: "Dead-letter queue for failed Delphi ingest messages",
-		Subjects:    []string{NATSIngestDLQPrefix + ">", NATSControlDLQPrefix + ">"},
-		Storage:     jetstream.FileStorage,
-		Retention:   jetstream.LimitsPolicy,
-		MaxAge:      30 * 24 * time.Hour,
-		MaxBytes:    128 * 1024 * 1024,
-	}); err != nil {
+	if _, err := ensureStream(ctx, js, dlqStreamConfig(), c.logger); err != nil {
 		return nil, nil, fmt.Errorf("ensure stream %s: %w", NATSIngestDLQStream, err)
 	}
 	return js, ingestStream, nil

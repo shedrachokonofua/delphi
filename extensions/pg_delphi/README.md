@@ -137,6 +137,7 @@ fails the user's write, the same way a CHECK constraint does.
 - **No resurrection.** A delete that overtakes its upsert leaves a versioned tombstone, so the late upsert is dropped. (INV-DELPHI-03)
 - **No pointless re-embedding.** Text, title and links feed `content_hash`; fields, tags and parent feed `meta_hash`. A metadata-only change updates filters and facets and reuses the existing embeddings.
 - **Safe deletes.** TRUNCATE becomes an empty fenced reconcile, which Delphi refuses past `max_delete_pct` unless you run `CALL delphi.reconcile(tbl, allow_mass_delete => true)`. Dropping a collection requires `confirm`, the same source, and either an empty collection or `allow_mass_delete`. (INV-PGD-04)
+- **Backpressure, not loss.** Delphi's ingest and control streams are interest-retention with `Discard: New`, replicated to 3 servers. If Delphi falls behind until a stream is full, NATS refuses new publishes; pg_jetstream keeps its slot and retries, so the backlog waits in WAL and nothing is dropped. (INV-DELPHI-07)
 - **Self-healing.** A daily fenced reconcile repairs drift from any cause: lost NATS data, dead-lettered messages, restored backups, or mappings that read other rows. It never overwrites anything written after its fence. (INV-DELPHI-04)
 - **Bounded messages.** No record or page exceeds 85% of `pg_jetstream.max_message_bytes`. (INV-PGD-06)
 
@@ -214,7 +215,7 @@ Almost all of the commit-to-searchable time is pg_jetstream's poll interval
 
 ```sh
 task pg-delphi:test      # 4 SQL suites on PG19, each in a fresh database
-task pg-delphi:e2e       # PG19 + pg_jetstream + pg_delphi -> NATS 2.15 (mTLS) -> Delphi, 11 scenarios
+task pg-delphi:e2e       # PG19 + pg_jetstream + pg_delphi -> NATS 2.15 (mTLS) -> Delphi, 12 scenarios
 task verify              # exhaustive model check, property tests, fuzz seeds, Quint (about 7 s)
 task verify:deep         # nightly bounds, plus Apalache bounded model checking
 task pg-delphi:package   # dist/pg_delphi-<version>-<commit>.tar.gz + .sha256 (reproducible)
@@ -229,6 +230,7 @@ The e2e scenarios cover:
 - permission rejection at both layers;
 - drift repair;
 - crash and restart of Delphi, NATS, pg_jetstream's worker and a backfill;
+- a full ingest stream refusing the publisher, then catching up with nothing lost;
 - the guarded TRUNCATE;
 - unsync;
 - parity with Orion's notes indexer.

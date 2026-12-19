@@ -240,6 +240,7 @@ Delphi in process, on an Apple-silicon Colima VM (6 vCPU, 8 GB):
 | Backfill, 2 900 rows under 4 concurrent writers (740 writes) | 0.7 s of SQL; converged 5.9 s after the start |
 | Reconcile, 3 000 rows of about 3 KB, 4 drifts repaired | 3.0 s total (Delphi applied in 1.8 s) |
 | Trigger overhead per row UPDATE (stub outbox) | 125 µs vs 15 µs plain; map + build record is 50 µs |
+| Full ingest stream (publishes refused, consumer paused), recovery after space frees | converged 1.9 s later, no reconcile, nothing in the DLQ |
 | Average record size (20-column test table, 1 KB text) | 1.5 KB |
 
 Almost all of the commit → searchable time is pg_jetstream's poll interval
@@ -254,7 +255,7 @@ eagerly polling relay measures p50 46 ms, so lowering the interval is the lever 
   `delphi.status` shows publish lag into NATS (pg_jetstream). Apply lag is the Delphi metric
   `delphi_nats_ingest_lag_seconds{collection,source}`.
 - **The e2e runs against the real pg_jetstream** when the source image has it, or when `e2e.sh` is
-  given a build (`PG_JETSTREAM_SO`, `PG_JETSTREAM_SRC`); all 11 scenarios pass with 0.2.0. The
+  given a build (`PG_JETSTREAM_SO`, `PG_JETSTREAM_SRC`); all 12 scenarios pass with 0.2.0. The
   worker-crash scenario kills the pg_jetstream worker mid-stream and checks redelivery. The SQL
   suites and the stub mode (`PG_JETSTREAM=stub`) keep the stub, because they assert on exactly what
   is published.

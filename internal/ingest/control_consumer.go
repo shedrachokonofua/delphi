@@ -118,16 +118,7 @@ func (c *ControlConsumer) EnsureStream(ctx context.Context) (jetstream.JetStream
 	if err != nil {
 		return nil, nil, fmt.Errorf("init jetstream: %w", err)
 	}
-	stream, err := ensureStreamWithFallback(ctx, js, jetstream.StreamConfig{
-		Name:        NATSControlStream,
-		Description: "Delphi collection control plane + fenced reconcile (pg_delphi)",
-		Subjects:    []string{NATSControlSubjectPrefix + ">"},
-		Storage:     jetstream.FileStorage,
-		Retention:   jetstream.LimitsPolicy,
-		MaxAge:      7 * 24 * time.Hour,
-		MaxBytes:    512 * 1024 * 1024,
-		Duplicates:  10 * time.Minute,
-	})
+	stream, err := ensureStream(ctx, js, controlStreamConfig(), c.logger)
 	if err != nil {
 		return nil, nil, fmt.Errorf("ensure stream %s: %w", NATSControlStream, err)
 	}
@@ -158,7 +149,7 @@ func (c *ControlConsumer) Run(ctx context.Context) {
 }
 
 func (c *ControlConsumer) runOnce(ctx context.Context) error {
-	if _, _, err := (&NATSConsumer{nc: c.nc}).EnsureStreams(ctx); err != nil { // shared DLQ stream
+	if _, _, err := (&NATSConsumer{nc: c.nc, logger: c.logger}).EnsureStreams(ctx); err != nil { // shared DLQ stream
 		return err
 	}
 	js, stream, err := c.EnsureStream(ctx)

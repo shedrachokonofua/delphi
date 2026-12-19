@@ -129,6 +129,7 @@ curl -X PUT "$DELPHI/v1/collections/app.items/grants" -H "Authorization: Bearer 
 |---|---|
 | Search is behind | `delphi.status.jetstream_lag_seconds` shows lag into NATS; the Delphi metric `delphi_nats_ingest_lag_seconds` shows lag into the index. |
 | Messages are in the DLQ | Inspect `DELPHI_INGEST_DLQ` (`delphi.dlq.>`). After fixing the cause, `POST /v1/admin/ingest/dlq/redrive`. A guarded TRUNCATE lands here on purpose. |
+| Delphi is down or far behind | Nothing is lost. When `DELPHI_INGEST` fills, NATS refuses publishes and pg_jetstream holds its slot, so WAL grows on the source instead (`jetstream.status.lag_bytes`, `last_error` shows `maximum ... exceeded`). Keep `max_slot_wal_keep_size` large enough for your longest expected Delphi outage; if the slot is invalidated anyway, re-run `CALL delphi.reconcile(...)` once it is recreated. |
 | You suspect drift | `CALL delphi.reconcile('public.items');` repairs any drift, rewriting only records that differ. |
 | You changed the mapping | Re-run `delphi.sync(...)` with the new arguments. It re-backfills and the new hashes overwrite. |
 | You emptied the table on purpose | `CALL delphi.reconcile('public.items', allow_mass_delete => true);` |

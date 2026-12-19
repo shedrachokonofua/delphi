@@ -870,6 +870,75 @@ func TestPGDelphiEndToEnd(t *testing.T) {
 		report["backfill_crash_checkpoint_rows"] = cp
 	})
 
+	run("full_stream_pushes_back_without_loss", func(t *testing.T) {
+		// DELPHI_INGEST is interest-retention + DiscardNew: when it is full the publisher is refused,
+		// keeps its position (slot / outbox) and retries, so nothing is dropped. With DiscardOld the
+		// evicted updates would only come back through a reconcile; this test runs none.
+		s, err := h.js.Stream(ctx, ingest.NATSIngestStream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := s.Info(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig := info.Config
+		if orig.Retention != jetstream.InterestPolicy || orig.Discard != jetstream.DiscardNew {
+			t.Fatalf("ingest stream policy = %v/%v, want interest/new", orig.Retention, orig.Discard)
+		}
+		report["ingest_stream_replicas"] = orig.Replicas
+		dlq0 := h.dlqCount()
+
+		if _, err := h.js.PauseConsumer(ctx, ingest.NATSIngestStream, ingest.NATSIngestDurable, time.Now().Add(10*time.Minute)); err != nil {
+			t.Fatalf("pause consumer: %v", err)
+		}
+		full := orig
+		full.MaxMsgs = int64(info.State.Msgs) + 5
+		if _, err := h.js.UpdateStream(ctx, full); err != nil {
+			t.Fatalf("shrink stream: %v", err)
+		}
+		restored := false
+		restore := func() {
+			if restored {
+				return
+			}
+			restored = true
+			if _, err := h.js.UpdateStream(ctx, orig); err != nil {
+				t.Errorf("restore stream: %v", err)
+			}
+			if _, err := h.js.ResumeConsumer(ctx, ingest.NATSIngestStream, ingest.NATSIngestDurable); err != nil {
+				t.Errorf("resume consumer: %v", err)
+			}
+		}
+		t.Cleanup(restore)
+
+		for i := 0; i < 40; i++ { // 40 transactions, 8x what the stream will accept
+			h.mustExec(`UPDATE public.notes SET body = body || ' backpressure' WHERE id = $1`, 500+i)
+		}
+		h.waitFor("stream full", 30*time.Second, func() bool {
+			i, err := s.Info(ctx)
+			return err == nil && int64(i.State.Msgs) >= full.MaxMsgs
+		})
+		if !h.stub {
+			var lastErr string
+			h.waitFor("pg_jetstream reports the refusal", 30*time.Second, func() bool {
+				_ = h.src.QueryRow(ctx, `SELECT COALESCE(last_error, '') FROM jetstream.status WHERE database = current_database()`).Scan(&lastErr)
+				return strings.Contains(lastErr, "maximum")
+			})
+			report["backpressure_publisher_error"] = lastErr
+		}
+		if i, _ := s.Info(ctx); int64(i.State.Msgs) > full.MaxMsgs {
+			t.Fatalf("stream holds %d > MaxMsgs %d", i.State.Msgs, full.MaxMsgs)
+		}
+
+		restore()
+		took := h.waitConverged(tbl, col, 90*time.Second)
+		report["backpressure_recovery_ms"] = took.Milliseconds()
+		if d := h.dlqCount(); d != dlq0 {
+			t.Fatalf("DLQ grew %d -> %d during backpressure", dlq0, d)
+		}
+	})
+
 	run("truncate_is_guarded_then_explicit", func(t *testing.T) {
 		live := func() int {
 			n := 0
