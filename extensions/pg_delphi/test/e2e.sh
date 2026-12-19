@@ -16,32 +16,47 @@ NATS_IMAGE="${NATS_IMAGE:-nats:2.15-alpine}"
 PG_JETSTREAM="${PG_JETSTREAM:-auto}"
 p=pgd-e2e
 run=""
-remove() { docker rm -f $p-src $p-delphi $p-nats >/dev/null 2>&1 || true; }
+remove() { docker rm -f $p-src $p-delphi $p-nats >/dev/null 2>&1 || true; docker network rm $p-net >/dev/null 2>&1 || true; }
 cleanup() { rm -rf "$run"; [[ "${KEEP:-}" == 1 ]] || remove; }
 trap cleanup EXIT
 remove; run="$(mktemp -d)"
 
-# Per-run nkey for the source database's pg_jetstream worker (never committed).
-mkdir -p "$run/pg_jetstream"
-nats auth nkey gen user --output="$run/pg_jetstream/pgsource.nk" >/dev/null
-chmod 755 "$run/pg_jetstream"; chmod 644 "$run/pg_jetstream/pgsource.nk"   # test-only key, read by uid 26
-sed "s/PGSOURCE_NKEY_PUBLIC/$(nats auth nkey show "$run/pg_jetstream/pgsource.nk")/" "$here/nats/nats.conf" > "$run/nats.conf"
-docker create --name $p-nats -p 127.0.0.1:54222:4222 "$NATS_IMAGE" -c /etc/nats/nats.conf >/dev/null
-docker cp -q "$run/nats.conf" $p-nats:/etc/nats/nats.conf
+# Keyless NATS auth, as in Aether: a per-run CA stands in for step-ca, and every client is mapped by
+# the SPIFFE URI in its certificate (verify_and_map). Nothing here is a password, nkey or creds file.
+tls="$run/tls"; mkdir -p "$tls"
+ec() { openssl ecparam -name prime256v1 -genkey -noout -out "$1" 2>/dev/null; }
+ec "$tls/ca.key"
+openssl req -x509 -new -sha256 -key "$tls/ca.key" -subj /CN=pg-delphi-e2e-ca -days 1 -out "$tls/ca.crt" 2>/dev/null
+issue() { # name subjectAltName extendedKeyUsage
+  ec "$tls/$1.key"
+  openssl req -new -sha256 -key "$tls/$1.key" -subj "/CN=$1" -out "$tls/$1.csr" 2>/dev/null
+  printf 'subjectAltName=%s\nextendedKeyUsage=%s\nkeyUsage=digitalSignature\n' "$2" "$3" > "$tls/$1.ext"
+  openssl x509 -req -sha256 -in "$tls/$1.csr" -CA "$tls/ca.crt" -CAkey "$tls/ca.key" -CAcreateserial -days 1 \
+    -extfile "$tls/$1.ext" -out "$tls/$1.crt" 2>/dev/null
+}
+issue server "DNS:$p-nats,DNS:localhost,IP:127.0.0.1" serverAuth
+issue delphi "URI:spiffe://e2e.test/nats/delphi/server" clientAuth
+issue pgsource "URI:spiffe://e2e.test/nats/delphi/source/pgd" clientAuth
+issue other "URI:spiffe://e2e.test/nats/delphi/source/other" clientAuth
+chmod 755 "$tls"; chmod 644 "$tls"/*   # test-only, read by the nats and postgres (uid 26) users
+docker network create $p-net >/dev/null 2>&1 || true
+docker create --name $p-nats --network $p-net -p 127.0.0.1:54222:4222 "$NATS_IMAGE" -c /etc/nats/nats.conf >/dev/null
+docker cp -q "$here/nats/nats.conf" $p-nats:/etc/nats/nats.conf
+docker cp -q "$tls" $p-nats:/etc/nats/tls
 docker start $p-nats >/dev/null
 docker run -d --name $p-delphi -p 127.0.0.1:54532:5432 -e POSTGRES_USER=delphi -e POSTGRES_PASSWORD=delphi -e POSTGRES_DB=delphi \
   "$DELPHI_PG_IMAGE" postgres -c shared_preload_libraries=pg_textsearch -c pg_textsearch.memory_limit=64MB >/dev/null
-nats_ip="$(docker inspect -f '{{.NetworkSettings.IPAddress}}' $p-nats)"
 # Real pg_jetstream: the worker probes DELPHI_INGEST on connect (Delphi creates it; the worker retries until
 # then) and publishes to any subject the NATS user may publish to.
-docker create --name $p-src -p 127.0.0.1:54533:5432 --entrypoint /bin/sh "$PG_SOURCE_IMAGE" /pg-run.sh \
+docker create --name $p-src --network $p-net -p 127.0.0.1:54533:5432 --entrypoint /bin/sh "$PG_SOURCE_IMAGE" /pg-run.sh \
   -c cluster_name=pgd-e2e -c wal_level=logical -c max_replication_slots=8 -c max_wal_senders=8 \
   -c shared_preload_libraries=pg_jetstream -c "output_plugin_libraries=pgoutput, pg_jetstream" \
   -c pg_jetstream.stream_name=DELPHI_INGEST \
   -c pg_jetstream.reconnect_min_ms=200 -c pg_jetstream.reconnect_max_ms=2000 \
-  -c "pg_jetstream.nats_urls=nats://$nats_ip:4222" -c pg_jetstream.nats_nkey_file=/etc/pg_jetstream/pgsource.nk >/dev/null
+  -c "pg_jetstream.nats_urls=tls://$p-nats:4222" -c pg_jetstream.nats_tls_ca_file=/etc/pg_jetstream/ca.crt \
+  -c pg_jetstream.nats_tls_cert_file=/etc/pg_jetstream/pgsource.crt -c pg_jetstream.nats_tls_key_file=/etc/pg_jetstream/pgsource.key >/dev/null
 docker cp -q "$here/pg-run.sh" $p-src:/pg-run.sh
-docker cp -q "$run/pg_jetstream" $p-src:/etc/pg_jetstream
+docker cp -q "$tls" $p-src:/etc/pg_jetstream
 if [[ -n "${PG_JETSTREAM_SO:-}" && "$PG_JETSTREAM" != stub ]]; then
   lib="$(docker run --rm --entrypoint pg_config "$PG_SOURCE_IMAGE" --pkglibdir)"
   share="$(docker run --rm --entrypoint pg_config "$PG_SOURCE_IMAGE" --sharedir)/extension"
@@ -85,8 +100,9 @@ fi
 cd "$root"
 DELPHI_TEST_DSN="postgres://delphi:delphi@127.0.0.1:54532/delphi?sslmode=disable" \
 PG_DELPHI_SOURCE_DSN="postgres://postgres@127.0.0.1:54533/pgd?sslmode=disable" \
-DELPHI_TEST_NATS_URL="nats://delphi:delphi@127.0.0.1:54222" \
-DELPHI_TEST_NATS_LIMITED_URL="nats://other:other@127.0.0.1:54222" \
+DELPHI_TEST_NATS_URL="tls://127.0.0.1:54222" \
+DELPHI_TEST_NATS_LIMITED_URL="tls://127.0.0.1:54222" \
+PG_DELPHI_NATS_TLS_DIR="$tls" \
 PG_DELPHI_NATS_CONTAINER="$p-nats" \
 PG_DELPHI_E2E_REPORT="${PG_DELPHI_E2E_REPORT:-$ext/test/e2e-report.json}" \
   go test ./internal/e2e/ -run 'TestPGDelphi' -count=1 -v -timeout 20m "$@"

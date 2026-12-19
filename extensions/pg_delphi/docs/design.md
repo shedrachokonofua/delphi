@@ -263,8 +263,10 @@ eagerly polling relay measures p50 46 ms, so lowering the interval is the lever 
   after 3 s. Listing a database before it exists produced six workers fighting over one slot,
   delivering nothing. `e2e.sh` avoids it by enabling the database after `CREATE DATABASE`; the fix
   belongs in pg_jetstream (`BGW_NEVER_RESTART`, or a per-database lock taken at worker start).
-- **pg_jetstream ignores URL credentials.** It authenticates with an nkey or creds file only; the
-  e2e generates a per-run nkey for the source's NATS user.
+- **NATS auth is keyless.** The e2e runs NATS with mTLS and `verify_and_map`, as Aether does: a
+  per-run CA issues certificates whose only identity is a SPIFFE URI (Delphi, the source database,
+  another tenant), and pg_jetstream connects with just `nats_tls_*` files. pg_jetstream ignores
+  URL credentials, so passwords were never an option.
 - **Commit order versus outbox-id order.** With the stub, messages leave in outbox-id order;
   pg_jetstream sends in commit order. Version fencing makes the end state the same either way,
   which the shuffled replay demonstrates.

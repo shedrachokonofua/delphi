@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -78,6 +79,19 @@ type pgdHarness struct {
 	ingestOn func()
 }
 
+// natsIdentity returns the client-certificate options for one of e2e.sh's SPIFFE identities
+// (delphi, pgsource, other). NATS maps the certificate's URI to the user: there is no secret.
+func natsIdentity(name string) []nats.Option {
+	dir := os.Getenv("PG_DELPHI_NATS_TLS_DIR")
+	if dir == "" {
+		return nil
+	}
+	return []nats.Option{
+		nats.RootCAs(filepath.Join(dir, "ca.crt")),
+		nats.ClientCert(filepath.Join(dir, name+".crt"), filepath.Join(dir, name+".key")),
+	}
+}
+
 func newPGDHarness(t *testing.T) *pgdHarness {
 	t.Helper()
 	dsn, srcDSN, natsURL := os.Getenv("DELPHI_TEST_DSN"), os.Getenv("PG_DELPHI_SOURCE_DSN"), os.Getenv("DELPHI_TEST_NATS_URL")
@@ -123,7 +137,7 @@ func newPGDHarness(t *testing.T) *pgdHarness {
 	}
 
 	// NATS: purge Delphi's streams so every run starts from an empty log.
-	if h.nc, err = nats.Connect(natsURL, nats.Name("pg-delphi-e2e")); err != nil {
+	if h.nc, err = nats.Connect(natsURL, append(natsIdentity("delphi"), nats.Name("pg-delphi-e2e"))...); err != nil {
 		t.Fatalf("nats connect: %v", err)
 	}
 	t.Cleanup(h.nc.Close)
@@ -670,12 +684,12 @@ func TestPGDelphiEndToEnd(t *testing.T) {
 			return
 		}
 		perm := make(chan error, 1)
-		lc, err := nats.Connect(limited, nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, e error) {
+		lc, err := nats.Connect(limited, append(natsIdentity("other"), nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, e error) {
 			select {
 			case perm <- e:
 			default:
 			}
-		}))
+		}))...)
 		if err != nil {
 			t.Fatal(err)
 		}

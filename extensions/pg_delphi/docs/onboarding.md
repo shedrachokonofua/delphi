@@ -7,7 +7,7 @@ This guide assumes a database on aether-postgres 19 whose image has `pg_jetstrea
 ## 1. Delphi (once per environment)
 
 ```sh
-DELPHI_NATS_URL=tls://nats.nats.svc.cluster.local:4222
+DELPHI_NATS_URL=tls://aether-nats.events.svc.cluster.local:4222
 DELPHI_NATS_INGEST_ENABLED=true      # default
 DELPHI_NATS_CONTROL_ENABLED=true     # opt-in: collection control + fenced reconcile
 OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector.observability:4318   # optional tracing
@@ -22,21 +22,25 @@ Watch these metrics:
 
 ## 2. NATS (once per database)
 
-Each database's pg_jetstream connects as its own NATS user. That user may publish only the
-subjects of its own collections, plus the one JetStream API call pg_jetstream makes on connect
-(a lookup of the stream named by `pg_jetstream.stream_name`), and it subscribes to `_INBOX.>` for
-replies and PubAcks:
+Each database's pg_jetstream connects as its own NATS user, with **no secret**: like every other
+Aether client, it authenticates with a short-lived step-ca client certificate, and NATS
+(`verify_and_map: true`) maps the SPIFFE URI in that certificate to the user. The user may publish
+only its own collections' subjects plus the one JetStream API call pg_jetstream makes on connect (a
+lookup of the stream named by `pg_jetstream.stream_name`), and subscribes to `_INBOX.>` for replies:
 
-```
-{ nkey: U..., permissions: {
-    publish:   { allow: ["delphi.ingest.app.>", "delphi.control.app.>", "$JS.API.STREAM.INFO.DELPHI_INGEST"] },
-    subscribe: { allow: ["_INBOX.>"] } } }
+```hcl
+# aether tofu/k8s-platform/events_nats.tf, account DELPHI (where Delphi's streams live)
+{ user = "spiffe://aether.shdr.ch/nats/delphi/source/app", permissions = {
+    publish   = { allow = ["delphi.ingest.app.>", "delphi.control.app.>", "$JS.API.STREAM.INFO.DELPHI_INGEST"] }
+    subscribe = { allow = ["_INBOX.>"] } } }
 ```
 
-pg_jetstream authenticates only with an nkey seed (`pg_jetstream.nats_nkey_file`) or a creds file
-(`pg_jetstream.nats_creds_file`). It ignores `user:password@` in `pg_jetstream.nats_urls`, and a
-wrong setup shows up as a stream-lookup *timeout* in `jetstream.status.last_error` (NATS logs
-`authentication error`).
+The certificate comes from cert-manager through the database namespace's `StepIssuer`, exactly as
+Delphi's own `delphi-nats-tls` does (`duration = "24h"`, `renewBefore = "8h"`,
+`usages = ["client auth"]`, `uris = [<the SPIFFE ID above>]`). Mount the secret into the CNPG pods
+with `spec.projectedVolumeTemplate` (it appears under `/projected/`), and allow the CNPG pods to
+reach NATS on 4222 in the Cilium policy. pg_jetstream re-reads the certificate files on every
+(re)connect, and NATS checks certificates only at the handshake, so rotation needs no restart.
 
 A publisher outside these subjects gets a permissions violation and never reaches Delphi; the e2e
 test asserts this. Use one user per database, never a shared one: the NATS user is the boundary
@@ -51,10 +55,17 @@ wal_level = logical
 shared_preload_libraries = 'pg_jetstream'
 output_plugin_libraries = 'pgoutput, pg_jetstream'
 pg_jetstream.databases = 'app'                      # must already exist, see below
-pg_jetstream.nats_urls = 'tls://nats.nats.svc.cluster.local:4222'
-pg_jetstream.nats_nkey_file = '/etc/pg_jetstream/app.nk'
+pg_jetstream.nats_urls = 'tls://aether-nats.events.svc.cluster.local:4222'
+pg_jetstream.nats_tls_ca_file = '/projected/nats/ca.crt'
+pg_jetstream.nats_tls_cert_file = '/projected/nats/tls.crt'
+pg_jetstream.nats_tls_key_file = '/projected/nats/tls.key'
 pg_jetstream.stream_name = 'DELPHI_INGEST'          # probed on connect; publishes may go to any stream
 ```
+
+Leave `nats_nkey_file` and `nats_creds_file` unset: with only the certificate, the SPIFFE identity
+is the NATS user. pg_jetstream ignores `user:password@` in `nats_urls`; an authentication failure
+shows up as a stream-lookup *timeout* in `jetstream.status.last_error`, and NATS logs
+`authentication error`.
 
 Only list a database in `pg_jetstream.databases` once it exists. In pg_jetstream 0.2.0 (01f37a3), a
 worker that exits with an error is restarted both by the postmaster and by the launcher, and the

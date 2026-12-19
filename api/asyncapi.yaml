@@ -21,9 +21,14 @@ defaultContentType: application/json
 
 servers:
   aether:
-    host: nats.nats.svc.cluster.local:4222
+    host: aether-nats.events.svc.cluster.local:4222
     protocol: nats
-    description: Authorization is by NATS subject permissions; give each producer only its own collections' subjects.
+    description: >-
+      Keyless TLS 1.3 mTLS (verify_and_map): each client presents a short-lived step-ca certificate whose
+      SPIFFE URI is its NATS user. Authorization is by that user's subject permissions; give each producer
+      only its own collections' subjects.
+    security:
+      - $ref: '#/components/securitySchemes/spiffeMTLS'
 
 channels:
   ingestUpsert:
@@ -62,6 +67,10 @@ operations:
   publishDeadLetter: { action: send, channel: { $ref: '#/channels/deadLetter' } }
 
 components:
+  securitySchemes:
+    spiffeMTLS:
+      type: X509
+      description: Client certificate with a SPIFFE URI SAN (spiffe://aether.shdr.ch/nats/...), mapped to the NATS user.
   parameters:
     collection:
       description: 'Collection name: ^[a-z0-9][a-z0-9._-]{0,62}$. Dots are part of the name (multi-token subject).'
