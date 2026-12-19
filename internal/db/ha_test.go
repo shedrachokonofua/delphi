@@ -100,6 +100,21 @@ CREATE TABLE collections (
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE reconcile_sessions (
+  id                 UUID PRIMARY KEY,
+  collection_id      INT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+  epoch_seq          BIGINT NOT NULL,
+  start_write_seq    BIGINT NOT NULL,
+  last_external_id   TEXT,
+  last_page_seq      INT NOT NULL DEFAULT 0,
+  max_delete_pct     SMALLINT NOT NULL DEFAULT 20,
+  status             TEXT NOT NULL CHECK (status IN ('open', 'committed', 'aborted', 'expired')),
+  received_count     BIGINT NOT NULL DEFAULT 0,
+  pending_deletes    BIGINT NOT NULL DEFAULT 0,
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at         TIMESTAMPTZ NOT NULL
+);
+
 CREATE TABLE collection_grants (
   collection_id      INT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
   issuer             TEXT NOT NULL,
@@ -285,8 +300,8 @@ func TestHAMigrationsReadOnlyGrantsAndDDLConcurrency(t *testing.T) {
 	if err := adminPool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatal(err)
 	}
-	if migCount != 6 {
-		t.Fatalf("expected 6 schema_migrations rows, got %d", migCount)
+	if migCount != 7 {
+		t.Fatalf("expected 7 schema_migrations rows, got %d", migCount)
 	}
 
 	// Seed a collection + leaf partitions to verify delphi_readonly grants and concurrent DDL.

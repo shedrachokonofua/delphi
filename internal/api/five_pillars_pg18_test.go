@@ -42,6 +42,8 @@ CREATE TABLE collections (
   epoch_seq          BIGINT NOT NULL DEFAULT 1,
   write_seq          BIGINT NOT NULL DEFAULT 0,
   last_reconciled_at TIMESTAMPTZ,
+  reconcile_floor_version BIGINT,
+  managed_by         TEXT,
   field_schema       JSONB NOT NULL DEFAULT '{}'::jsonb,
   profiles           JSONB NOT NULL DEFAULT '{}'::jsonb,
   enrichment         JSONB NOT NULL DEFAULT '{}'::jsonb,
