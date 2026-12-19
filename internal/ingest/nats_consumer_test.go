@@ -183,3 +183,25 @@ func TestVersionedDeleteUsesTombstoningPathFlag(t *testing.T) {
 		t.Fatalf("JetStream upserts must enforce the fenced reconcile floor")
 	}
 }
+
+// Regression: links and chunks in the documented snake_case wire shape must
+// decode. Untagged structs silently dropped them (Orion and pg_delphi links).
+func TestNATSIngestMessageDecodesLinksAndChunks(t *testing.T) {
+	raw := `{"external_id":"a.md","version":1,
+		"links":[{"target_collection":"orion-notes","target_external_id":"Orion/b.md","relation":"wikilink","weight":0.9}],
+		"chunks":[{"chunk_id":"c1","text":"hello","provenance":{"page":"1"}}]}`
+	var msg NATSIngestMessage
+	if err := json.Unmarshal([]byte(raw), &msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Links) != 1 {
+		t.Fatalf("links = %d, want 1", len(msg.Links))
+	}
+	want := LinkInput{TargetCollection: "orion-notes", TargetExternalID: "Orion/b.md", Relation: "wikilink", Weight: 0.9}
+	if msg.Links[0] != want {
+		t.Fatalf("link = %+v, want %+v", msg.Links[0], want)
+	}
+	if len(msg.Chunks) != 1 || msg.Chunks[0].ChunkID != "c1" || msg.Chunks[0].Text != "hello" || msg.Chunks[0].Provenance["page"] != "1" {
+		t.Fatalf("chunks = %+v", msg.Chunks)
+	}
+}

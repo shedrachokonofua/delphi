@@ -27,11 +27,15 @@ var (
 	ErrMassDeleteStop = errors.New("mass delete guard triggered")
 )
 
+// LinkInput is also the NATS wire shape (api/asyncapi.yaml): the JSON tags are
+// required. Without them encoding/json cannot match `target_external_id` to
+// TargetExternalID (case folding does not drop underscores), every link decodes
+// empty, and replaceLinksTx deletes the record's links and writes none.
 type LinkInput struct {
-	TargetCollection string
-	TargetExternalID string
-	Relation         string
-	Weight           float64
+	TargetCollection string  `json:"target_collection,omitempty"`
+	TargetExternalID string  `json:"target_external_id"`
+	Relation         string  `json:"relation"`
+	Weight           float64 `json:"weight,omitempty"`
 }
 
 type MediaInput struct {
@@ -50,10 +54,11 @@ type MediaInput struct {
 	Transcript *string        `json:"transcript,omitempty"`
 }
 
+// ExplicitChunkInput is also decoded from NATS ingest messages; tags match the REST contract.
 type ExplicitChunkInput struct {
-	ChunkID    string
-	Text       string
-	Provenance map[string]string
+	ChunkID    string            `json:"chunk_id"`
+	Text       string            `json:"text"`
+	Provenance map[string]string `json:"provenance,omitempty"`
 }
 
 // FieldTermInput indexes one searchable metadata value or multivalued alias (with optional canonical entity ID)
