@@ -39,7 +39,11 @@ The certificate comes from cert-manager through the database namespace's `StepIs
 Delphi's own `delphi-nats-tls` does (`duration = "24h"`, `renewBefore = "8h"`,
 `usages = ["client auth"]`, `uris = [<the SPIFFE ID above>]`). Mount the secret into the CNPG pods
 with `spec.projectedVolumeTemplate` (it appears under `/projected/`), and allow the CNPG pods to
-reach NATS on 4222 in the Cilium policy. pg_jetstream re-reads the certificate files on every
+reach NATS on 4222 on **both** sides: the database namespace's egress policy, and the ingress rules
+of the `aether-nats` CiliumNetworkPolicy in `events`, which is default-deny and admits clients by
+pod label. Add a rule for `cnpg.io/cluster = <cluster>` in the database namespace; an app's existing
+rule (for example `app = orion`) does not cover its CNPG pods. Without it, the TCP dial times out and
+pg_jetstream reports `JetStream stream '...' lookup failed: request timed out`. pg_jetstream re-reads the certificate files on every
 (re)connect, and NATS checks certificates only at the handshake, so rotation needs no restart.
 
 A publisher outside these subjects gets a permissions violation and never reaches Delphi; the e2e
@@ -47,6 +51,15 @@ test asserts this. Use one user per database, never a shared one: the NATS user 
 that keeps one tenant from writing another's collections.
 
 ## 3. Postgres (once per database)
+
+CNPG notes, learned on Orion's cutover:
+
+- CNPG rejects a change to `imageName` together with PostgreSQL parameter changes. If the cluster
+  also needs a new image (one that ships pg_jetstream and pg_delphi), apply the image first and the
+  preload, GUCs and failover slots in a second apply.
+- `replicationSlots.highAvailability.synchronizeLogicalDecoding = true` (keeps pg_jetstream's slot
+  across a switchover) also requires the parameter `sync_replication_slots = "on"`; the admission
+  webhook refuses the cluster otherwise. Set `hot_standby_feedback = "on"` too.
 
 Server settings (tested with pg_jetstream 0.2.1):
 
@@ -110,6 +123,11 @@ CALL delphi.backfill('public.items');          -- resumable; safe to re-run afte
 SELECT delphi.enable_maintenance();            -- pg_cron: backfills + daily reconcile
 ```
 
+Without pg_cron, have the application run `CALL delphi.maintain()` every few minutes. `CALL
+delphi.reconcile` and `CALL delphi.maintain` commit per page, so each must be its own top-level
+statement: not inside `BEGIN`, a function, or a multi-statement `psql -c` (which fails with
+`invalid transaction termination`).
+
 ## 5. Grant reads in Delphi
 
 Grant search on the collection to the application's principals. Use `scope_filter` on the field
@@ -136,9 +154,10 @@ curl -X PUT "$DELPHI/v1/collections/app.items/grants" -H "Authorization: Bearer 
 
 ## Orion notes cutover (pilot)
 
-> This section is documentation only. Nothing here has been applied to Orion.
+> Applied to Orion on 2026-12-19: Orion migration `drizzle/0051_notes_pg_delphi.sql` holds the live
+> mapping, and `src/lib/server/notes/pg-sync.ts` the runtime switch and maintenance loop.
 
-Orion currently indexes notes through its own outbox: `src/lib/server/notes/delphi.ts` calls
+Before the cutover, Orion indexed notes through its own outbox: `src/lib/server/notes/delphi.ts` calls
 `noteToRecord` and publishes to `delphi.ingest.orion-notes.*` over NATS. pg_delphi can take this
 over without re-embedding any note, because it reproduces `noteToRecord`'s hash inputs byte for
 byte. The e2e test `orion_notes_pilot_parity` proves this on a synthetic vault with the same
@@ -150,6 +169,10 @@ The pilot mapping, run as the owner of `vault_file`:
 -- Helpers re-implementing Orion's collectTags / outgoingLinks / resolveNoteTarget in SQL.
 -- Copy them verbatim from internal/e2e/pg_delphi_test.go (orionPilotSQL), into Orion's schema:
 --   note_tags(content), url_decode(s), resolve(target, from_path), outgoing(content, from_path)
+-- plus note_updated(content, row_updated), defined in Orion's migration 0051 (not in the e2e
+-- helpers): Orion's makeSummary takes `updated:` and then
+-- `modified:` from the note's frontmatter, and only falls back to the row's updated_at. 1,354 of
+-- 1,389 real notes carry `updated:`, so mapping the column alone would rewrite ~97% of meta hashes.
 
 SELECT delphi.sync('public.vault_file', collection => 'orion-notes',
     external_id => 'path',
@@ -158,7 +181,7 @@ SELECT delphi.sync('public.vault_file', collection => 'orion-notes',
                     ELSE regexp_replace(regexp_replace(path, ''^.*/'', ''''), ''\.md$'', '''') END',
     fields => ARRAY[
       'folder := CASE WHEN position(''/'' IN path) > 0 THEN regexp_replace(path, ''/[^/]*$'', '''') ELSE '''' END',
-      'updated_at timestamptz := to_char(updated_at AT TIME ZONE ''UTC'', ''YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'')'],
+      'updated_at timestamptz := notes_index.note_updated(content, updated_at)'],
     tags   => 'note_tags(content)',
     links  => ARRAY['outgoing(content, path) -> orion-notes as wikilink weight 0.9'],
     "where" => 'path LIKE ''%.md''',
@@ -167,24 +190,37 @@ SELECT delphi.sync('public.vault_file', collection => 'orion-notes',
 
 Steps:
 
-1. **Grants.**
-   - Give Orion's database owner the `role_subjects` rows for `delphi.ingest.orion-notes` and
-     `delphi.control.orion-notes`.
+1. **Grants (superuser).**
+   - `GRANT jetstream_publisher` to Orion's database owner, and give it the `role_subjects` rows
+     for `delphi.ingest.orion-notes` and `delphi.control.orion-notes`.
+   - Move the version fence ahead of the clock:
+     `SELECT setval('delphi.version_seq', floor(extract(epoch from clock_timestamp())*1e6)::bigint + 7*86400*1000000::bigint);`
+     `version_seq` starts at wall-clock microseconds when the extension is created, then advances
+     by one per write. Orion's outbox versions are `Date.now() * 1000`, which keep advancing with
+     the clock. Any outbox publish after CREATE EXTENSION (an old pod during rollout, a leftover
+     outbox row) would therefore outrank every later pg_delphi write, and Delphi would drop
+     pg_delphi's updates to that note as stale. The 7-day margin covers the rollout.
    - Give its NATS user permission to publish those subjects. It already publishes
      `delphi.ingest.orion-notes.>`.
 2. **Stop Orion's outbox publisher and install the sync in the same deploy.**
+   - Orion checks for the sync at runtime (`delphi.syncs` has a row for `vault_file`) and stops
+     publishing notes the moment it exists, dropping any leftover outbox rows instead of sending.
+   - A migration that installs the sync only when pg_delphi exists will no-op if it ships before
+     the extensions do, and migrations never re-run. Either install the extensions first, or
+     re-run its sync statement by hand as the owner.
    - Run `delphi.sync(..., backfill => false)` above. From this commit on, every note write
      publishes through the trigger.
    - The collection already exists, created over REST. pg_delphi's first control upsert claims it
      (`managed_by` is empty) and merges the field schema without touching profiles or egress.
 3. **Converge.** Run `CALL delphi.reconcile('public.vault_file');`.
-   - The fence is a `delphi.version_seq` value. It started at microseconds since the epoch, so it
-     sits above every version Orion ever wrote.
+   - The fence is a `delphi.version_seq` value, above every version Orion wrote once step 1's
+     `setval` has run.
    - Notes whose hashes already match are confirmed without any write. Notes that differ are
      re-sent. Orphans, meaning paths Delphi has that the vault does not, are tombstoned within the
      20% guard.
 4. **Schedule** `SELECT delphi.enable_maintenance();`. The daily reconcile also refreshes the
-   cross-note links described below.
+   cross-note links described below. Orion has no pg_cron: it runs `CALL delphi.maintain()` every
+   5 minutes with `reconcile_every => '1 hour'`, and reconciles right after a vault-wide move.
 5. **Remove** Orion's `noteToRecord` publish path once the dashboards show the source is
    `<cluster>/orion/public.vault_file`.
 
@@ -195,7 +231,8 @@ Differences to know about:
   re-indexing touched notes. With pg_delphi, the daily reconcile repairs it. The parity test asserts
   exactly one stale note after such an insert, and that reconcile fixes it. If staleness of up to a
   day is too much, add a statement trigger that re-touches notes linking to new paths.
-- **Timestamps:** `updated_at` is rendered with millisecond precision to match `toISOString()`.
+- **Timestamps:** `updated_at` comes from frontmatter `updated:`/`modified:` when it is a full
+  `toISOString()` value, else from the row, rendered with millisecond precision.
 - **Message ids:** they now derive from the LSN. Orion's content-hash ids silently dropped an
   A→B→A edit made within 10 minutes; LSN-based ids do not.
 - **YAML parsing:** frontmatter `tags:` supports `[a, b]`, block lists and scalars. Exotic YAML,
