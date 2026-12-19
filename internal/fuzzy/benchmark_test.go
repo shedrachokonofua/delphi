@@ -355,7 +355,7 @@ CREATE INDEX field_entity_aliases_canon_idx ON field_entity_aliases (collection_
 	if r5 < 98.0 {
 		t.Fatalf("expected Recall@5 >= 98%% on 8,308 aliases, got %.1f%%", r5)
 	}
-	if p95 > 100.0 {
+	if p95 > 100.0 && !raceEnabled { // CI runs this under -race, where the budget is meaningless
 		t.Fatalf("expected p95 latency <= 100ms on 8,308 aliases, got %.2fms", p95)
 	}
 }
