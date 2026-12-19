@@ -48,13 +48,14 @@ that keeps one tenant from writing another's collections.
 
 ## 3. Postgres (once per database)
 
-Server settings (tested with pg_jetstream 0.2.0):
+Server settings (tested with pg_jetstream 0.2.1):
 
 ```
 wal_level = logical
 shared_preload_libraries = 'pg_jetstream'
 output_plugin_libraries = 'pgoutput, pg_jetstream'
-pg_jetstream.databases = 'app'                      # must already exist, see below
+pg_jetstream.databases = 'app'
+pg_jetstream.auto_create_stream = off                # Delphi owns its streams
 pg_jetstream.nats_urls = 'tls://aether-nats.events.svc.cluster.local:4222'
 pg_jetstream.nats_tls_ca_file = '/projected/nats/ca.crt'
 pg_jetstream.nats_tls_cert_file = '/projected/nats/tls.crt'
@@ -67,11 +68,9 @@ is the NATS user. pg_jetstream ignores `user:password@` in `nats_urls`; an authe
 shows up as a stream-lookup *timeout* in `jetstream.status.last_error`, and NATS logs
 `authentication error`.
 
-Only list a database in `pg_jetstream.databases` once it exists. In pg_jetstream 0.2.0 (01f37a3), a
-worker that exits with an error is restarted both by the postmaster and by the launcher, and the
-copies fight over the slot (`replication slot ... is active for PID n`) without delivering. If
-that happens, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_type =
-'pg_jetstream_db'` brings it back to one worker.
+Use pg_jetstream 0.2.1 or later: 0.2.0 could start duplicate workers for a database listed
+before it existed. Set `pg_jetstream.auto_create_stream = off`: Delphi creates and owns its
+streams, and the source's NATS user has no stream-create permission anyway.
 
 ```sql
 CREATE EXTENSION pg_jetstream;   -- if not already present

@@ -20,7 +20,7 @@ UPDATE notes ──trigger──► delphi.record() ──jetstream.publish(raw)
                          Delphi ◄── DELPHI_INGEST / DELPHI_CONTROL ◄── NATS JetStream (mTLS)
 ```
 
-**Status:** 0.1.0. It runs on PostgreSQL 19.0 (`aether-postgres:19.0`) with pg_jetstream 0.2.0,
+**Status:** 0.1.0. It runs on PostgreSQL 19.0 (`aether-postgres:19.0`) with pg_jetstream 0.2.1,
 NATS 2.15 and Delphi `main`. Every guarantee below has a test, and the [invariant
 registry](docs/invariants.md) maps each one to code and evidence. The design and its rejected
 alternatives are in [docs/design.md](docs/design.md).
@@ -49,7 +49,8 @@ to a NATS user (`verify_and_map`). No password, nkey or creds file is involved.
 wal_level = logical
 shared_preload_libraries = 'pg_jetstream'
 output_plugin_libraries = 'pgoutput, pg_jetstream'
-pg_jetstream.databases = 'app'                         # list a database only once it exists
+pg_jetstream.databases = 'app'
+pg_jetstream.auto_create_stream = off                   # Delphi owns its streams
 pg_jetstream.nats_urls = 'tls://aether-nats.events.svc.cluster.local:4222'
 pg_jetstream.nats_tls_ca_file = '/projected/nats/ca.crt'
 pg_jetstream.nats_tls_cert_file = '/projected/nats/tls.crt'
@@ -256,7 +257,7 @@ found during development.
 - **Search freshness depends on pg_jetstream's poll interval.** It is about 200 ms by default.
 - **Apply lag lives in Delphi.** Postgres cannot see Delphi, so `delphi.status` shows lag only up to NATS.
 - **Cross-row mappings converge at the next reconcile.** A mapping that reads other rows (such as resolving wiki links by title) only refreshes when the row itself changes.
-- **pg_jetstream 0.2.0 can multiply its workers.** A database worker that exits with an error (for example because the database is listed before it exists) is restarted by both the postmaster and the launcher, and the copies fight over the slot. List a database only once it exists. The fix belongs in pg_jetstream.
+- **Use pg_jetstream 0.2.1 or later.** 0.2.0 could start several workers for one database (for example one listed before it existed), which fought over the slot and delivered nothing.
 - **Bytewise sort.** Tags and links sort bytewise. That differs from JavaScript's UTF-16 sort only for characters outside the Basic Multilingual Plane sorted against U+E000–U+FFFF.
 
 License: Apache-2.0.

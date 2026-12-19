@@ -51,7 +51,8 @@ docker run -d --name $p-delphi -p 127.0.0.1:54532:5432 -e POSTGRES_USER=delphi -
 docker create --name $p-src --network $p-net -p 127.0.0.1:54533:5432 --entrypoint /bin/sh "$PG_SOURCE_IMAGE" /pg-run.sh \
   -c cluster_name=pgd-e2e -c wal_level=logical -c max_replication_slots=8 -c max_wal_senders=8 \
   -c shared_preload_libraries=pg_jetstream -c "output_plugin_libraries=pgoutput, pg_jetstream" \
-  -c pg_jetstream.stream_name=DELPHI_INGEST \
+  -c pg_jetstream.stream_name=DELPHI_INGEST -c pg_jetstream.auto_create_stream=off \
+  -c pg_jetstream.databases=pgd \
   -c pg_jetstream.reconnect_min_ms=200 -c pg_jetstream.reconnect_max_ms=2000 \
   -c "pg_jetstream.nats_urls=tls://$p-nats:4222" -c pg_jetstream.nats_tls_ca_file=/etc/pg_jetstream/ca.crt \
   -c pg_jetstream.nats_tls_cert_file=/etc/pg_jetstream/pgsource.crt -c pg_jetstream.nats_tls_key_file=/etc/pg_jetstream/pgsource.key >/dev/null
@@ -85,16 +86,17 @@ docker exec $p-src psql -U postgres -qc 'CREATE DATABASE pgd' >/dev/null
 if [[ -z "${stub:-}" ]]; then
   echo "pg_delphi e2e: using the real pg_jetstream"
   docker exec $p-src psql -U postgres -d pgd -qc 'CREATE EXTENSION pg_jetstream' >/dev/null
-  # Point the worker at pgd only now that it exists: pg_jetstream 0.2.0 (01f37a3) multiplies workers
-  # for a configured database whose worker exits (postmaster bgw_restart_time plus launcher respawn),
-  # and the copies fight over the slot.
-  docker exec $p-src psql -U postgres -qc "ALTER SYSTEM SET pg_jetstream.databases = 'pgd'" -c 'SELECT pg_reload_conf()' >/dev/null
+  # pgd was listed in pg_jetstream.databases before it existed, so this also covers the 0.2.0
+  # duplicate-worker bug (fixed in 0.2.1): exactly one worker must own the slot below.
   # Messages are captured only once the database's slot exists.
   for i in $(seq 1 120); do
     [[ "$(docker exec $p-src psql -U postgres -d pgd -Atc "SELECT count(*) FROM pg_replication_slots WHERE database = 'pgd'")" == 1 ]] && break
     [[ $i == 120 ]] && { echo "pg_jetstream slot never appeared"; docker logs --tail 40 $p-src; exit 1; }
     sleep 0.5
   done
+  sleep 6 # longer than 0.2.0's bgw_restart_time (5 s): a duplicate would have appeared by now
+  workers="$(docker exec $p-src psql -U postgres -Atc "SELECT count(*) FROM pg_stat_activity WHERE datname = 'pgd' AND backend_type ILIKE '%jetstream%'")"
+  [[ "$workers" == 1 ]] || { echo "expected 1 pg_jetstream worker for pgd, found $workers"; docker logs --tail 40 $p-src; exit 1; }
 fi
 
 cd "$root"

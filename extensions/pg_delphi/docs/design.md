@@ -231,7 +231,7 @@ pg_jetstream's default `oversize_policy = error` would fail the user's write. To
 
 ## Measured
 
-End to end with the real pg_jetstream 0.2.0 (01f37a3, built for PG 19.0-2.pgdg13+1), NATS 2.15 and
+End to end with the real pg_jetstream 0.2.0 (01f37a3, built for PG 19.0-2.pgdg13+1; 0.2.1 measures the same), NATS 2.15 and
 Delphi in process, on an Apple-silicon Colima VM (6 vCPU, 8 GB):
 
 | What | Result |
@@ -255,15 +255,13 @@ eagerly polling relay measures p50 46 ms, so lowering the interval is the lever 
   `delphi.status` shows publish lag into NATS (pg_jetstream). Apply lag is the Delphi metric
   `delphi_nats_ingest_lag_seconds{collection,source}`.
 - **The e2e runs against the real pg_jetstream** when the source image has it, or when `e2e.sh` is
-  given a build (`PG_JETSTREAM_SO`, `PG_JETSTREAM_SRC`); all 12 scenarios pass with 0.2.0. The
+  given a build (`PG_JETSTREAM_SO`, `PG_JETSTREAM_SRC`); all 12 scenarios pass with 0.2.1. The
   worker-crash scenario kills the pg_jetstream worker mid-stream and checks redelivery. The SQL
   suites and the stub mode (`PG_JETSTREAM=stub`) keep the stub, because they assert on exactly what
   is published.
-- **pg_jetstream 0.2.0 multiplies workers after an error exit.** Each database worker is registered
-  with `bgw_restart_time = 5`, so the postmaster restarts it, and the launcher also re-spawns it
-  after 3 s. Listing a database before it exists produced six workers fighting over one slot,
-  delivering nothing. `e2e.sh` avoids it by enabling the database after `CREATE DATABASE`; the fix
-  belongs in pg_jetstream (`BGW_NEVER_RESTART`, or a per-database lock taken at worker start).
+- **pg_jetstream 0.2.0 multiplied workers after an error exit** (postmaster restart plus launcher
+  respawn; six workers fought over one slot). 0.2.1 fixes it with `BGW_NEVER_RESTART` and a PID
+  claim. `e2e.sh` now lists `pgd` before it exists, the old trigger, and asserts exactly one worker.
 - **NATS auth is keyless.** The e2e runs NATS with mTLS and `verify_and_map`, as Aether does: a
   per-run CA issues certificates whose only identity is a SPIFFE URI (Delphi, the source database,
   another tenant), and pg_jetstream connects with just `nats_tls_*` files. pg_jetstream ignores
