@@ -40,24 +40,38 @@ func startLocalPG18(t *testing.T) (string, string) {
 		t.Fatalf("initdb: %v\n%s", err, string(out))
 	}
 	pgCmd := exec.Command(pgBin, "-D", dataDir, "-k", sockDir, "-h", "", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "max_connections=64")
+	logPath := filepath.Join(tmpDir, "postgres.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgCmd.Stdout, pgCmd.Stderr = logFile, logFile
 	if err := pgCmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	exited := make(chan error, 1)
+	go func() { exited <- pgCmd.Wait(); _ = logFile.Close() }()
 	t.Cleanup(func() {
 		_ = pgCmd.Process.Signal(os.Interrupt)
-		done := make(chan error, 1)
-		go func() { done <- pgCmd.Wait() }()
 		select {
-		case <-done:
+		case <-exited:
 		case <-time.After(5 * time.Second):
 			_ = pgCmd.Process.Kill()
-			<-done
+			<-exited
 		}
 	})
 	dsn := fmt.Sprintf("postgres://delphi@localhost/postgres?host=%s&sslmode=disable", url.QueryEscape(sockDir))
 	ctx := context.Background()
-	deadline := time.Now().Add(10 * time.Second)
+	// Under -race, with every package's tests starting at once, a CI runner can take well over 10 s.
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
+		select {
+		case err := <-exited:
+			exited <- err // for the cleanup
+			out, _ := os.ReadFile(logPath)
+			t.Fatalf("ephemeral postgres exited during startup: %v\n%s", err, out)
+		default:
+		}
 		p, err := pgxpool.New(ctx, dsn)
 		if err == nil {
 			if p.Ping(ctx) == nil {
@@ -68,7 +82,8 @@ func startLocalPG18(t *testing.T) (string, string) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatal("ephemeral postgres did not start in time")
+	out, _ := os.ReadFile(logPath)
+	t.Fatalf("ephemeral postgres did not start within 60s\n%s", out)
 	return "", ""
 }
 
