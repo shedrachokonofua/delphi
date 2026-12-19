@@ -21,6 +21,9 @@ import (
 
 func startLocalPG18ForBench(t *testing.T) *pgxpool.Pool {
 	t.Helper()
+	if os.Geteuid() == 0 { // CI runs as root, and initdb refuses to (same as the db and api helpers)
+		t.Skip("skipping local initdb test when running as root")
+	}
 	initdbBin, err := exec.LookPath("initdb")
 	if err != nil {
 		t.Skip("initdb not found in PATH")
