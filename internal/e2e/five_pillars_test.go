@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -489,18 +490,31 @@ func TestDelphiFivePillarsLivePG18(t *testing.T) {
 		t.Fatalf("expected >=3 rows from SQL media table with exhaustive=true, got %d %v", resp.StatusCode, mediaSQL)
 	}
 
-	// Semantic SQL functions: delphi_match, delphi_similar, delphi_cluster, delphi_deduplicate
-	resp, semSQL := doJSON(t, ts, http.MethodPost, "/v1/collections/notes.alpha/sql", readerTok, map[string]any{
-		"sql": `SELECT external_id,
-		               delphi_similar('doc-lexical-1') AS sim,
-		               delphi_cluster(2) AS cluster_id,
-		               delphi_deduplicate(0.99) AS is_canonical
-		        FROM records
-		        WHERE delphi_match('postgresql', 0.0001)
-		        ORDER BY sim DESC`,
+	// Semantic SQL functions: delphi_match, delphi_similar, delphi_cluster, delphi_deduplicate.
+	// Each distinct macro runs a search, so a query may use at most sqlquery.MaxSearchMacros (3).
+	semQueries := []string{
+		`SELECT external_id,
+		        delphi_similar('doc-lexical-1') AS sim,
+		        delphi_cluster(2) AS cluster_id
+		   FROM records
+		  WHERE delphi_match('postgresql', 0.0001)
+		  ORDER BY sim DESC`,
+		`SELECT external_id, delphi_deduplicate(0.99) AS is_canonical
+		   FROM records
+		  WHERE delphi_match('postgresql', 0.0001)`,
+	}
+	for _, q := range semQueries {
+		resp, semSQL := doJSON(t, ts, http.MethodPost, "/v1/collections/notes.alpha/sql", readerTok, map[string]any{"sql": q})
+		if resp.StatusCode != 200 || int(semSQL["row_count"].(float64)) == 0 {
+			t.Fatalf("expected semantic SQL functions to return rows, got %d %v\n%s", resp.StatusCode, semSQL, q)
+		}
+	}
+	resp, tooMany := doJSON(t, ts, http.MethodPost, "/v1/collections/notes.alpha/sql", readerTok, map[string]any{
+		"sql": `SELECT external_id, delphi_similar('doc-lexical-1') AS sim, delphi_cluster(2) AS c, delphi_deduplicate(0.99) AS d
+		          FROM records WHERE delphi_match('postgresql', 0.0001)`,
 	})
-	if resp.StatusCode != 200 || int(semSQL["row_count"].(float64)) == 0 {
-		t.Fatalf("expected semantic SQL functions to return rows, got %d %v", resp.StatusCode, semSQL)
+	if resp.StatusCode != 422 {
+		t.Fatalf("expected 4 distinct semantic macros to be rejected (limit 3), got %d %v", resp.StatusCode, tooMany)
 	}
 
 	// 5. PILLAR 4: Cross-collection 2-hop PPR (enforcing scope_filter!) + inline expand + MMR/max_per_source + stance + citations!
@@ -582,11 +596,18 @@ func TestDelphiFivePillarsLivePG18(t *testing.T) {
 	}
 	sid := ltrSeed["execution"].(map[string]any)["search_id"].(string)
 	hits := ltrSeed["hits"].([]any)
-	if len(hits) < 2 {
-		t.Fatalf("expected >=2 hits for LTR pair construction, got %d", len(hits))
+	// A record can appear as several hits (one per chunk); a pair needs two distinct records.
+	var distinct []string
+	for _, raw := range hits {
+		ext := raw.(map[string]any)["record_external_id"].(string)
+		if !slices.Contains(distinct, ext) {
+			distinct = append(distinct, ext)
+		}
 	}
-	posExt := hits[len(hits)-1].(map[string]any)["record_external_id"].(string)
-	negExt := hits[0].(map[string]any)["record_external_id"].(string)
+	if len(distinct) < 2 {
+		t.Fatalf("expected >=2 distinct records for LTR pair construction, got %v", distinct)
+	}
+	posExt, negExt := distinct[len(distinct)-1], distinct[0]
 
 	for _, fb := range []map[string]any{
 		{"interaction_id": "ltr-pos-1", "search_id": sid, "collection": "notes.alpha", "record_external_id": posExt, "action": "cite", "weight": 2.0},
