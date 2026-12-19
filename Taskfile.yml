@@ -33,9 +33,12 @@ tasks:
     desc: Formal checks, MR bound — exhaustive Go model, rapid, fuzz seeds, Quint simulation (docs/invariants.md)
     cmds:
       - go test ./internal/ingest -run 'Verification|Property|Fuzz' -count=1 -rapid.checks=2000 -v
-      - npx -y @informalsystems/quint@0.35.0 run extensions/pg_delphi/spec/pg_delphi.qnt --main=pg_delphi --invariant=safety --witnesses=reconciledQuiescent reconcileRepairedSomething --max-steps=40 --max-samples=20000
-      - bash -c '! npx -y @informalsystems/quint@0.35.0 run extensions/pg_delphi/spec/pg_delphi.qnt --main=pg_delphi_nowait --invariant=safety --max-steps=40 --max-samples=20000 >/dev/null 2>&1' && echo "mutation pg_delphi_nowait caught"
-      - bash -c '! npx -y @informalsystems/quint@0.35.0 run extensions/pg_delphi/spec/pg_delphi.qnt --main=pg_delphi_early_version --invariant=safety --max-steps=40 --max-samples=20000 >/dev/null 2>&1' && echo "mutation pg_delphi_early_version caught"
+      # --backend=typescript: Quint's prebuilt Rust evaluator cannot execute on the Nix CI runners (ENOENT).
+      - npx -y @informalsystems/quint@0.35.0 run extensions/pg_delphi/spec/pg_delphi.qnt --backend=typescript --main=pg_delphi --invariant=safety --witnesses=reconciledQuiescent reconcileRepairedSomething --max-steps=40 --max-samples=20000
+      # A mutation counts as caught only on an actual invariant violation, not on any failure.
+      - bash -c 'npx -y @informalsystems/quint@0.35.0 run extensions/pg_delphi/spec/pg_delphi.qnt --backend=typescript --main=pg_delphi_nowait --invariant=safety --max-steps=40 --max-samples=20000 2>&1 | grep -q "Invariant violated"' && echo "mutation pg_delphi_nowait caught"
+      # A mutation counts as caught only on an actual invariant violation, not on any failure.
+      - bash -c 'npx -y @informalsystems/quint@0.35.0 run extensions/pg_delphi/spec/pg_delphi.qnt --backend=typescript --main=pg_delphi_early_version --invariant=safety --max-steps=40 --max-samples=20000 2>&1 | grep -q "Invariant violated"' && echo "mutation pg_delphi_early_version caught"
 
   verify:deep:
     desc: Formal checks, nightly bound — Go model 4 ops, rapid 50k, fuzzing, Apalache bounded model checking (needs a JVM)

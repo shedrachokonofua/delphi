@@ -217,7 +217,7 @@ Almost all of the commit-to-searchable time is pg_jetstream's poll interval
 ```sh
 task pg-delphi:test      # 4 SQL suites on PG19, each in a fresh database
 task pg-delphi:e2e       # PG19 + pg_jetstream + pg_delphi -> NATS 2.15 (mTLS) -> Delphi, 12 scenarios
-task verify              # exhaustive model check, property tests, fuzz seeds, Quint (about 7 s)
+task verify              # exhaustive model check, property tests, fuzz seeds, Quint (about 75 s)
 task verify:deep         # nightly bounds, plus Apalache bounded model checking
 task pg-delphi:package   # dist/pg_delphi-<version>-<commit>.tar.gz + .sha256 (reproducible)
 ```
