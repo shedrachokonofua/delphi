@@ -317,6 +317,14 @@ func (m *MultiIssuerVerifier) Verify(ctx context.Context, rawToken string) (*Pri
 			if err := json.Unmarshal([]byte(parts[3]), &rawClaims); err != nil || rawClaims == nil {
 				return nil, fmt.Errorf("%w: invalid dev token claims JSON", ErrUnauthenticated)
 			}
+			if rawAgent, ok := rawClaims["agent"].(string); ok {
+				if agent := strings.TrimSpace(rawAgent); agent != "" {
+					agentRole := "agent:" + agent
+					if !slices.Contains(roles, agentRole) {
+						roles = append(roles, agentRole)
+					}
+				}
+			}
 		}
 		issKey := strings.TrimRight(parts[0], "/")
 		p := &Principal{
@@ -368,6 +376,7 @@ func (m *MultiIssuerVerifier) Verify(ctx context.Context, rawToken string) (*Pri
 
 	var claims struct {
 		Sub         string   `json:"sub"`
+		Agent       string   `json:"agent"`
 		Roles       []string `json:"roles"`
 		Groups      []string `json:"groups"`
 		RealmAccess struct {
@@ -386,6 +395,13 @@ func (m *MultiIssuerVerifier) Verify(ctx context.Context, rawToken string) (*Pri
 	}
 
 	roleSet := map[string]struct{}{}
+	if agent := strings.TrimSpace(claims.Agent); agent != "" {
+		// Workload OIDC issuers (e.g. Daimyo) embed an ephemeral run ID in `sub`
+		// and identify the stable workload in the `agent` claim. Namespace under
+		// `agent:` so grants can target workload agents without colliding with
+		// realm/client roles.
+		roleSet["agent:"+agent] = struct{}{}
+	}
 	for _, r := range claims.Roles {
 		roleSet[r] = struct{}{}
 	}

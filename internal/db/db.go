@@ -285,7 +285,22 @@ func ensureReadOnlyRoleGrants(ctx context.Context, conn *pgxpool.Conn) error {
 	}
 	stmts := []string{
 		`GRANT USAGE ON SCHEMA public TO delphi_readonly`,
-		`GRANT SELECT ON ALL TABLES IN SCHEMA public TO delphi_readonly`,
+		// Grant SELECT only on public tables owned by current_user so shared
+		// superuser extension tables in public (e.g. pg_track_settings_*,
+		// lock_tree_*, ttl_index_table) do not fail startup with SQLSTATE 42501.
+		`DO $$
+DECLARE r record;
+BEGIN
+  FOR r IN
+    SELECT tablename
+    FROM pg_tables
+    WHERE schemaname = 'public'
+      AND tableowner = current_user
+      AND tablename NOT IN ('collection_grants', 'namespace_grants', 'jobs', 'search_feature_logs')
+  LOOP
+    EXECUTE format('GRANT SELECT ON TABLE public.%I TO delphi_readonly', r.tablename);
+  END LOOP;
+END $$`,
 		`REVOKE SELECT ON collection_grants, namespace_grants, jobs, search_feature_logs FROM delphi_readonly`,
 		fmt.Sprintf(`ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA public GRANT SELECT ON TABLES TO delphi_readonly`, pgx.Identifier{curUser}.Sanitize()),
 	}

@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -175,6 +176,23 @@ func TestDynamicOIDCIssuerLazyDiscoveryAndClaims(t *testing.T) {
 		t.Fatalf("expected exactly 1 OIDC discovery call via singleflight+cache, got %d", got)
 	}
 
+	// Workload JWT carrying an ephemeral run `sub` and stable `agent` claim
+	// must surface `agent:<name>` in Roles for role-based namespace/collection grants.
+	agentJWT := signRS256JWT(t, priv, kid, map[string]any{
+		"iss":   srv.URL + "/orgs/acme",
+		"sub":   "org:acme/project:cicada/agent:investigator/run:01TESTULID",
+		"aud":   "delphi",
+		"agent": "investigator",
+		"exp":   now.Add(10 * time.Minute).Unix(),
+	})
+	ap, err := v.Verify(ctx, agentJWT)
+	if err != nil {
+		t.Fatalf("workload agent Verify failed: %v", err)
+	}
+	if !slices.Contains(ap.Roles, "agent:investigator") {
+		t.Fatalf("expected agent:investigator in roles, got %+v", ap.Roles)
+	}
+
 	// Wrong audience must fail
 	badAudJWT := signRS256JWT(t, priv, kid, map[string]any{
 		"iss": srv.URL + "/orgs/acme",
@@ -237,6 +255,15 @@ func TestDevTokenClaimsAndIssuerPattern(t *testing.T) {
 	}
 	if p2.Claims["tenant"] != "t1" {
 		t.Fatalf("expected tenant=t1 in claims, got %+v", p2.Claims)
+	}
+
+	// Dev token with `agent` claim surfaces `agent:<name>` in Roles
+	pAgent, err := v.Verify(context.Background(), `dev:https://daimyo.home.shdr.ch/orgs/personal|run-123||{"agent":"investigator"}`)
+	if err != nil {
+		t.Fatalf("agent dev token failed: %v", err)
+	}
+	if !slices.Contains(pAgent.Roles, "agent:investigator") {
+		t.Fatalf("expected agent:investigator role from dev token, got %+v", pAgent.Roles)
 	}
 
 	// Invalid claims JSON rejected
