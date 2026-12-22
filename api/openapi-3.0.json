@@ -205,6 +205,73 @@
         ],
         "type": "object"
       },
+      "CollectionIngestStatusResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/CollectionIngestStatusResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "dlq_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "failed_jobs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "last_error_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_op": {
+            "type": "string"
+          },
+          "last_source": {
+            "type": "string"
+          },
+          "last_stream": {
+            "type": "string"
+          },
+          "pending_jobs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "record_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "storage_class": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "write_seq": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "storage_class",
+          "record_count",
+          "write_seq",
+          "pending_jobs",
+          "failed_jobs",
+          "dlq_count"
+        ],
+        "type": "object"
+      },
       "CollectionStatusDTO": {
         "additionalProperties": false,
         "properties": {
@@ -270,6 +337,9 @@
             },
             "type": "object"
           },
+          "field_terms_fastupdate": {
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -286,6 +356,9 @@
           "source_epoch": {
             "type": "string"
           },
+          "storage_class": {
+            "type": "string"
+          },
           "synonyms": {
             "additionalProperties": {
               "items": {
@@ -295,6 +368,9 @@
               "type": "array"
             },
             "type": "object"
+          },
+          "text_config": {
+            "type": "string"
           },
           "trust_domain": {
             "type": "string"
@@ -317,6 +393,9 @@
           "write_seq",
           "profile_version",
           "active_generation",
+          "storage_class",
+          "text_config",
+          "field_terms_fastupdate",
           "field_schema",
           "profiles"
         ],
@@ -847,6 +926,9 @@
           "degraded_reason": {
             "type": "string"
           },
+          "fresh": {
+            "type": "boolean"
+          },
           "freshness": {
             "$ref": "#/components/schemas/FreshnessInfo"
           },
@@ -903,6 +985,13 @@
               "split_bits_exact",
               "split_bits_hnsw"
             ],
+            "type": "string"
+          },
+          "waited_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "write_seq": {
             "type": "string"
           }
         },
@@ -3718,6 +3807,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "min_write_seq": {
+            "description": "Optional read-your-writes barrier; wait up to wait_ms until collection write_seq \u003e= min_write_seq.",
+            "pattern": "^[0-9]+$",
+            "type": "string"
+          },
           "mmr_diversity": {
             "format": "double",
             "maximum": 1,
@@ -3814,6 +3908,13 @@
               "ids_only"
             ],
             "type": "string"
+          },
+          "wait_ms": {
+            "description": "Max milliseconds to wait for min_write_seq (0..2000; defaults to 500 when min_write_seq is set).",
+            "format": "int64",
+            "maximum": 2000,
+            "minimum": 0,
+            "type": "integer"
           },
           "where": {
             "$ref": "#/components/schemas/FilterNode",
@@ -4118,6 +4219,9 @@
             },
             "type": "object"
           },
+          "field_terms_fastupdate": {
+            "type": "boolean"
+          },
           "profiles": {
             "additionalProperties": {
               "$ref": "#/components/schemas/QueryProfile"
@@ -4125,6 +4229,14 @@
             "type": "object"
           },
           "source_epoch": {
+            "type": "string"
+          },
+          "storage_class": {
+            "enum": [
+              "full",
+              "lexical_only",
+              "metadata"
+            ],
             "type": "string"
           },
           "synonyms": {
@@ -5571,6 +5683,59 @@
           }
         },
         "summary": "Put collection grant",
+        "tags": [
+          "Collections"
+        ]
+      }
+    },
+    "/v1/collections/{col}/ingest-status": {
+      "get": {
+        "description": "Return persisted DELPHI_INGEST / DELPHI_CONTROL error state, DLQ count, job backlog, and live record count for a collection.",
+        "operationId": "getCollectionIngestStatus",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollectionIngestStatusResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get collection ingest/control status",
         "tags": [
           "Collections"
         ]
