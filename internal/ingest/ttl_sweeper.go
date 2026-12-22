@@ -89,6 +89,9 @@ func (s *Service) SweepExpiredRecords(ctx context.Context, col *db.Collection, b
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
+	if len(evts) > 0 {
+		s.Store.ObserveCollectionWriteSeq(col.ID, evts[len(evts)-1].WriteSeq)
+	}
 	s.Store.InvalidateFreshness(col.ID)
 	if s.Publisher != nil {
 		for _, ev := range evts {

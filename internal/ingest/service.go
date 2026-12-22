@@ -289,6 +289,7 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	s.Store.ObserveCollectionWriteSeq(col.ID, writeSeq)
 	s.Store.InvalidateFreshness(col.ID)
 	if publish && s.Publisher != nil {
 		s.Publisher.PublishRecordIndexed(ev)
@@ -381,6 +382,9 @@ func (s *Service) BatchUpsertRecords(ctx context.Context, col *db.Collection, it
 	}
 
 	if pendingEvents, err := tryBatch(); err == nil {
+		for _, ev := range pendingEvents {
+			s.Store.ObserveCollectionWriteSeq(col.ID, ev.WriteSeq)
+		}
 		s.Store.InvalidateFreshness(col.ID)
 		if s.Publisher != nil {
 			for _, ev := range pendingEvents {
@@ -1169,6 +1173,7 @@ func (s *Service) DeleteRecord(ctx context.Context, col *db.Collection, external
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	s.Store.ObserveCollectionWriteSeq(col.ID, writeSeq)
 	if s.Publisher != nil {
 		s.Publisher.PublishRecordIndexed(events.RecordIndexedEvent{
 			Collection:    col.Name,
@@ -1615,6 +1620,7 @@ func (s *Service) CommitReconcileSession(ctx context.Context, col *db.Collection
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	s.Store.ObserveCollectionWriteSeq(col.ID, writeSeq)
 
 	return &ReconcileSessionState{
 		SessionID:      sessionID,

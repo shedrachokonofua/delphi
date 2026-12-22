@@ -88,3 +88,38 @@ func TestEnsureDefaultSearchPath(t *testing.T) {
 		t.Fatalf("expected explicit search_path=custom preserved, got %q", got)
 	}
 }
+
+func TestEnsureForceCustomPlan(t *testing.T) {
+	cfg, err := pgxpool.ParseConfig("postgres://delphi:delphi@127.0.0.1:5432/delphi?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ensureForceCustomPlan(cfg)
+	if got := cfg.ConnConfig.RuntimeParams["plan_cache_mode"]; got != "force_custom_plan" {
+		t.Fatalf("expected plan_cache_mode=force_custom_plan, got %q", got)
+	}
+
+	custom, err := pgxpool.ParseConfig("postgres://delphi:delphi@127.0.0.1:5432/delphi?sslmode=disable&plan_cache_mode=auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ensureForceCustomPlan(custom)
+	if got := custom.ConnConfig.RuntimeParams["plan_cache_mode"]; got != "auto" {
+		t.Fatalf("expected explicit plan_cache_mode=auto preserved, got %q", got)
+	}
+}
+
+func TestWriteSeqWatermarkMonotonicAndFastPath(t *testing.T) {
+	s := &Store{}
+	s.ObserveCollectionWriteSeq(7, 100)
+	s.ObserveCollectionWriteSeq(7, 50) // must not regress
+	s.ObserveCollectionWriteSeq(7, 250)
+	if got := s.CachedCollectionWriteSeq(7); got != 250 {
+		t.Fatalf("expected watermark 250, got %d", got)
+	}
+	// Fast-path returns immediately with nil Pool when local watermark satisfies minWriteSeq.
+	seq, err := s.GetCollectionWriteSeqAtLeast(t.Context(), &Collection{ID: 7}, 200)
+	if err != nil || seq != 250 {
+		t.Fatalf("expected (250, nil) from fast-path, got (%d, %v)", seq, err)
+	}
+}

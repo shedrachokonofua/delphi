@@ -413,7 +413,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		}
 		var fresh bool
 		currentWriteSeq, waitedMs, fresh = waitForWriteSeq(ctx, req.MinWriteSeq, maxWait, func(qctx context.Context) (int64, error) {
-			return e.Store.GetCollectionWriteSeq(qctx, col)
+			return e.Store.GetCollectionWriteSeqAtLeast(qctx, col, req.MinWriteSeq)
 		})
 		freshPtr = &fresh
 	}
@@ -1324,14 +1324,8 @@ func (e *Engine) runLexicalLeg(
 	asOf *time.Time,
 	cands map[string]*candItem,
 ) ([]string, error) {
-	tx, err := e.Store.Pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback(ctx)
-	// M0 proven: prevents pgx prepared statement generic-plan fallback on pg_textsearch!
-	_, _ = tx.Exec(ctx, `SET LOCAL plan_cache_mode = force_custom_plan`)
-
+	// Pool connections pin plan_cache_mode = force_custom_plan via RuntimeParams,
+	// so BM25 pg_textsearch queries avoid generic-plan fallback in 1 round-trip (no BEGIN/SET LOCAL/ROLLBACK).
 	compiled, err := filter.CompileScoped(col, mandatoryFilter, rootFilter, refinements, "", asOf, "r", "r", 2)
 	if err != nil {
 		return nil, err
@@ -1376,7 +1370,7 @@ func (e *Engine) runLexicalLeg(
 			LIMIT %d`, col.PassagesBM25Idx(), col.PassagesTable(), col.RecordsTable(), compiled.SQL, modWhere, col.PassagesBM25Idx(), candLimit)
 	}
 
-	rows, err := tx.Query(ctx, q, args...)
+	rows, err := e.Store.Pool.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -471,6 +471,7 @@ func (s *Service) CommitFencedReconcile(ctx context.Context, col *db.Collection,
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	s.Store.ObserveCollectionWriteSeq(col.ID, writeSeq)
 	if s.Publisher != nil {
 		for _, ev := range indexed {
 			s.Publisher.PublishRecordIndexed(ev)

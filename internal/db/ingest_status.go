@@ -90,7 +90,8 @@ func (s *Store) GetCollectionIngestStatus(ctx context.Context, collectionName st
 }
 
 // GetCollectionWriteSeq returns the highest committed write_seq for col
-// (max of collections.write_seq and MAX(write_seq) on its records leaf partition).
+// (max of collections.write_seq and MAX(write_seq) on its records leaf partition),
+// updating the in-memory watermark with the observed value.
 func (s *Store) GetCollectionWriteSeq(ctx context.Context, col *Collection) (int64, error) {
 	if s == nil || s.Pool == nil || col == nil {
 		return 0, nil
@@ -104,5 +105,21 @@ func (s *Store) GetCollectionWriteSeq(ctx context.Context, col *Collection) (int
 	if err := s.Pool.QueryRow(ctx, q, col.ID).Scan(&seq); err != nil {
 		return 0, err
 	}
+	s.ObserveCollectionWriteSeq(col.ID, seq)
 	return seq, nil
+}
+
+// GetCollectionWriteSeqAtLeast returns the local atomic watermark immediately when it
+// already satisfies minWriteSeq (zero DB round-trips), falling through to SQL otherwise
+// so cross-pod writes are still observed accurately.
+func (s *Store) GetCollectionWriteSeqAtLeast(ctx context.Context, col *Collection, minWriteSeq int64) (int64, error) {
+	if s == nil || col == nil {
+		return 0, nil
+	}
+	if minWriteSeq > 0 {
+		if cached := s.CachedCollectionWriteSeq(col.ID); cached >= minWriteSeq {
+			return cached, nil
+		}
+	}
+	return s.GetCollectionWriteSeq(ctx, col)
 }

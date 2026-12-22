@@ -52,15 +52,10 @@ func (e *Engine) ScoreExhaustive(
 	}
 
 	// 1. Exhaustive Lexical Leg (BM25 over passages/records, up to maxRecords)
+	// Pool connections pin plan_cache_mode = force_custom_plan via RuntimeParams (no per-query tx needed).
 	if prof.Mode != "semantic" && lexQ != "" {
-		tx, err := e.Store.Pool.Begin(ctx)
-		if err != nil {
-			return nil, err
-		}
-		_, _ = tx.Exec(ctx, `SET LOCAL plan_cache_mode = force_custom_plan`)
 		compiled, cerr := filter.CompileScoped(col, mandatoryFilter, nil, nil, "", nil, "r", "r", 2)
 		if cerr != nil {
-			_ = tx.Rollback(ctx)
 			return nil, cerr
 		}
 		args := append([]any{lexQ}, compiled.Args...)
@@ -88,7 +83,7 @@ func (e *Engine) ScoreExhaustive(
 				col.RecordsBM25Idx(), col.RecordsTable(), compiled.SQL, col.RecordsBM25Idx(), maxRecords,
 			)
 		}
-		rows, qerr := tx.Query(ctx, q, args...)
+		rows, qerr := e.Store.Pool.Query(ctx, q, args...)
 		if qerr == nil {
 			rank := 0
 			for rows.Next() {
@@ -101,7 +96,6 @@ func (e *Engine) ScoreExhaustive(
 			}
 			rows.Close()
 		}
-		_ = tx.Rollback(ctx)
 	}
 
 	// 2. Exhaustive Semantic Vector Leg (binary candidate scan + FP16 exact cosine, up to maxRecords)

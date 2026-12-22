@@ -109,73 +109,81 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 	truncated := false
 	ancestors := []AncestorItem{}
 
-	// 1. Cycle-safe parent chain traversal (nearest parent first, reversed to root->parent)
+	// 1. Cycle-safe parent chain traversal via single WITH RECURSIVE query (nearest parent first, reversed to root->parent)
 	if req.IncludeParent && parentExt != nil && *parentExt != "" {
-		visited := map[string]bool{req.RecordExternalID: true}
-		cur := *parentExt
-		for depth := 0; depth < maxDepth && cur != ""; depth++ {
-			if visited[cur] {
-				break // cycle detected!
-			}
-			visited[cur] = true
-			var pTitle, pBody, nextParent *string
-			parentArgs := append([]any{cur}, compiledScope.Args...)
-			err := a.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
-				SELECT r.title, r.body, r.parent_external_id
-				FROM %s r WHERE r.external_id = $1 AND NOT r.deleted AND (%s)`, col.RecordsTable(), compiledScope.SQL), parentArgs...,
-			).Scan(&pTitle, &pBody, &nextParent)
-			if err != nil {
-				break
-			}
-			excerpt := ""
-			if pBody != nil {
-				excerpt = *pBody
-				if len(excerpt) > 400 {
-					excerpt = excerpt[:400] + "..."
+		ancScopeR, errR := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 4)
+		ancScopeP, errP := filter.CompilePredicateOnly(col, req.MandatoryFilter, "p", "p", 4)
+		if errR == nil && errP == nil {
+			ancArgs := append([]any{req.RecordExternalID, *parentExt, maxDepth}, ancScopeR.Args...)
+			ancRows, err := a.Store.Pool.Query(ctx, fmt.Sprintf(`
+				WITH RECURSIVE anc AS (
+					SELECT r.external_id, r.title, r.body, r.parent_external_id, 1 AS depth, ARRAY[$1::text, r.external_id] AS visited
+					FROM %s r
+					WHERE r.external_id = $2 AND NOT r.deleted AND (%s)
+					UNION ALL
+					SELECT p.external_id, p.title, p.body, p.parent_external_id, a.depth + 1, a.visited || p.external_id
+					FROM anc a
+					JOIN %s p ON p.external_id = a.parent_external_id AND NOT p.deleted AND (%s)
+					WHERE a.parent_external_id IS NOT NULL AND a.depth < $3 AND NOT (p.external_id = ANY(a.visited))
+				)
+				SELECT external_id, title, body
+				FROM anc
+				ORDER BY depth ASC`, col.RecordsTable(), ancScopeR.SQL, col.RecordsTable(), ancScopeP.SQL), ancArgs...)
+			if err == nil {
+				for ancRows.Next() {
+					var cur string
+					var pTitle, pBody *string
+					if serr := ancRows.Scan(&cur, &pTitle, &pBody); serr != nil {
+						break
+					}
+					excerpt := ""
+					if pBody != nil {
+						excerpt = *pBody
+						if len(excerpt) > 400 {
+							excerpt = excerpt[:400] + "..."
+						}
+					}
+					tok := max(1, len(excerpt)/4)
+					if usedTokens+tok > maxTokens {
+						truncated = true
+						break
+					}
+					usedTokens += tok
+					ancestors = append(ancestors, AncestorItem{
+						ExternalID: cur,
+						Title:      pTitle,
+						Excerpt:    excerpt,
+						TokenCount: tok,
+					})
 				}
+				ancRows.Close()
 			}
-			tok := max(1, len(excerpt)/4)
-			if usedTokens+tok > maxTokens {
-				truncated = true
-				break
+			// Reverse so root comes first
+			for i, j := 0, len(ancestors)-1; i < j; i, j = i+1, j-1 {
+				ancestors[i], ancestors[j] = ancestors[j], ancestors[i]
 			}
-			usedTokens += tok
-			ancestors = append(ancestors, AncestorItem{
-				ExternalID: cur,
-				Title:      pTitle,
-				Excerpt:    excerpt,
-				TokenCount: tok,
-			})
-			if nextParent == nil {
-				break
-			}
-			cur = *nextParent
-		}
-		// Reverse so root comes first
-		for i, j := 0, len(ancestors)-1; i < j; i, j = i+1, j-1 {
-			ancestors[i], ancestors[j] = ancestors[j], ancestors[i]
 		}
 	}
 
-	// 2. Load center chunk + ±expand_neighbors from the authoritative active passage_set
+	// 2. Load center chunk + ±expand_neighbors from the authoritative active passage_set in one CTE query
 	chunks := []ChunkItem{}
 	if setID != nil && col.HasPassages() {
-		centerIdx := 0
-		if req.ChunkID != nil && *req.ChunkID != "" {
-			_ = a.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
-				SELECT chunk_index FROM %s WHERE set_id = $1 AND chunk_id = $2`, col.PassagesTable()),
-				*setID, *req.ChunkID,
-			).Scan(&centerIdx)
+		chunkID := ""
+		if req.ChunkID != nil {
+			chunkID = *req.ChunkID
 		}
-		lo := max(0, centerIdx-neighbors)
-		hi := centerIdx + neighbors
-
 		rows, err := a.Store.Pool.Query(ctx, fmt.Sprintf(`
-			SELECT chunk_id, chunk_index, COALESCE(modality,'text'), chunk_text, media_uri, media_mime, locator, token_count, provenance
-			FROM %s
-			WHERE set_id = $1 AND chunk_index >= $2 AND chunk_index <= $3
-			ORDER BY chunk_index ASC`, col.PassagesTable()),
-			*setID, lo, hi)
+			WITH center AS (
+				SELECT CASE
+					WHEN $2 = '' THEN 0
+					ELSE COALESCE((SELECT chunk_index FROM %s WHERE set_id = $1 AND chunk_id = $2 LIMIT 1), 0)
+				END AS idx
+			)
+			SELECT p.chunk_id, p.chunk_index, COALESCE(p.modality,'text'), p.chunk_text, p.media_uri, p.media_mime, p.locator, p.token_count, p.provenance, (p.chunk_index = c.idx) AS is_center
+			FROM %s p, center c
+			WHERE p.set_id = $1 AND p.chunk_index >= GREATEST(0, c.idx - $3) AND p.chunk_index <= c.idx + $3
+			ORDER BY p.chunk_index ASC`, col.PassagesTable(), col.PassagesTable()),
+			*setID, chunkID, neighbors)
 		if err != nil {
 			return nil, err
 		}
@@ -186,7 +194,8 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 			var cidx, tok int
 			var mURI, mMime *string
 			var locRaw, provRaw []byte
-			if err := rows.Scan(&cid, &cidx, &mod, &txt, &mURI, &mMime, &locRaw, &tok, &provRaw); err != nil {
+			var isCenter bool
+			if err := rows.Scan(&cid, &cidx, &mod, &txt, &mURI, &mMime, &locRaw, &tok, &provRaw, &isCenter); err != nil {
 				return nil, err
 			}
 			if len(chunks) > 0 && usedTokens+tok > maxTokens {
@@ -210,7 +219,7 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 				Locator:    loc,
 				TokenCount: tok,
 				Provenance: prov,
-				IsCenter:   cidx == centerIdx,
+				IsCenter:   isCenter,
 			})
 		}
 	}

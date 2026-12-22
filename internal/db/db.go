@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -29,6 +30,8 @@ type Store struct {
 	freshCache    map[string]freshnessCacheEntry
 	genModelMu    sync.RWMutex
 	genModelCache map[int64]string
+	writeSeqMu    sync.RWMutex
+	writeSeqCache map[int]*atomic.Int64
 }
 
 // ensureDefaultSearchPath pins search_path=public when not explicitly configured in the DSN,
@@ -43,6 +46,66 @@ func ensureDefaultSearchPath(cfg *pgxpool.Config) {
 	if strings.TrimSpace(cfg.ConnConfig.RuntimeParams["search_path"]) == "" {
 		cfg.ConnConfig.RuntimeParams["search_path"] = "public"
 	}
+}
+
+// ensureForceCustomPlan sets plan_cache_mode=force_custom_plan on pool connections so BM25
+// pg_textsearch queries avoid generic-plan fallbacks without wrapping every read in a
+// BEGIN / SET LOCAL / ROLLBACK transaction.
+func ensureForceCustomPlan(cfg *pgxpool.Config) {
+	if cfg == nil {
+		return
+	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	if strings.TrimSpace(cfg.ConnConfig.RuntimeParams["plan_cache_mode"]) == "" {
+		cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_custom_plan"
+	}
+}
+
+// ObserveCollectionWriteSeq monotonically advances the in-memory high-watermark for colID.
+func (s *Store) ObserveCollectionWriteSeq(colID int, seq int64) {
+	if s == nil || colID <= 0 || seq <= 0 {
+		return
+	}
+	s.writeSeqMu.RLock()
+	wm := s.writeSeqCache[colID]
+	s.writeSeqMu.RUnlock()
+	if wm == nil {
+		s.writeSeqMu.Lock()
+		if s.writeSeqCache == nil {
+			s.writeSeqCache = map[int]*atomic.Int64{}
+		}
+		wm = s.writeSeqCache[colID]
+		if wm == nil {
+			wm = &atomic.Int64{}
+			s.writeSeqCache[colID] = wm
+		}
+		s.writeSeqMu.Unlock()
+	}
+	for {
+		cur := wm.Load()
+		if seq <= cur {
+			return
+		}
+		if wm.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
+// CachedCollectionWriteSeq returns the highest write_seq observed locally for colID.
+func (s *Store) CachedCollectionWriteSeq(colID int) int64 {
+	if s == nil || colID <= 0 {
+		return 0
+	}
+	s.writeSeqMu.RLock()
+	wm := s.writeSeqCache[colID]
+	s.writeSeqMu.RUnlock()
+	if wm == nil {
+		return 0
+	}
+	return wm.Load()
 }
 
 // Open bootstraps extensions/schema if needed and returns a pgxpool with pgvector types registered.
@@ -73,6 +136,7 @@ func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 	}
 	cfg.MaxConns = maxConns
 	ensureDefaultSearchPath(cfg)
+	ensureForceCustomPlan(cfg)
 	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
 		return pgxvec.RegisterTypes(ctx, conn)
 	}
@@ -88,6 +152,7 @@ func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 		Pool:          pool,
 		freshCache:    map[string]freshnessCacheEntry{},
 		genModelCache: map[int64]string{},
+		writeSeqCache: map[int]*atomic.Int64{},
 	}, nil
 }
 
@@ -123,6 +188,7 @@ func (s *Store) OpenReadOnly(ctx context.Context, dsn string, maxConns int32) er
 	}
 	cfg.MaxConns = maxConns
 	ensureDefaultSearchPath(cfg)
+	ensureForceCustomPlan(cfg)
 	if cfg.ConnConfig.ConnectTimeout == 0 {
 		cfg.ConnConfig.ConnectTimeout = 2 * time.Second
 	}
