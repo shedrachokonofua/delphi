@@ -159,7 +159,7 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 
 	// 2. Load center chunk + ±expand_neighbors from the authoritative active passage_set
 	chunks := []ChunkItem{}
-	if setID != nil {
+	if setID != nil && col.HasPassages() {
 		centerIdx := 0
 		if req.ChunkID != nil && *req.ChunkID != "" {
 			_ = a.Store.Pool.QueryRow(ctx, fmt.Sprintf(`

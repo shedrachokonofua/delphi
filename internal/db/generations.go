@@ -39,6 +39,9 @@ type Generation struct {
 // CreateGeneration provisions a new blue/green embedding generation (new passage_bits_g{id} & passage_vectors_g{id}
 // leaf partitions) and enqueues P2 backfill jobs for all live records without interrupting the active generation.
 func (s *Store) CreateGeneration(ctx context.Context, col *Collection, embedModel, litellmModel, chunkerVersion string) (*Generation, error) {
+	if !col.HasVectors() {
+		return nil, fmt.Errorf("%w: embedding generations are not enabled for storage_class %q", ErrBadRequest, col.EffectiveStorageClass())
+	}
 	if embedModel == "" {
 		embedModel = "qwen3-0.6b-q8-1024d-v1"
 	}
@@ -73,15 +76,15 @@ func (s *Store) CreateGeneration(ctx context.Context, col *Collection, embedMode
 	}
 
 	ddl := []string{
-		fmt.Sprintf(`CREATE TABLE passage_bits_g%d PARTITION OF passage_bits FOR VALUES IN (%d)`, genID, genID),
-		fmt.Sprintf(`CREATE TABLE passage_vectors_g%d PARTITION OF passage_vectors FOR VALUES IN (%d)`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_rec_idx ON passage_bits_g%d (record_id)`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_mod_idx ON passage_bits_g%d (modality)`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k1_idx ON passage_bits_g%d (slot_k1) WHERE slot_k1 IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k2_idx ON passage_bits_g%d (slot_k2) WHERE slot_k2 IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_b1_idx ON passage_bits_g%d (slot_b1) WHERE slot_b1 IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_occ_idx ON passage_bits_g%d (occurred_at DESC) WHERE occurred_at IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_tags_idx ON passage_bits_g%d USING gin (tags)`, genID, genID),
+		fmt.Sprintf(`CREATE TABLE public.passage_bits_g%d PARTITION OF public.passage_bits FOR VALUES IN (%d)`, genID, genID),
+		fmt.Sprintf(`CREATE TABLE public.passage_vectors_g%d PARTITION OF public.passage_vectors FOR VALUES IN (%d)`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_rec_idx ON public.passage_bits_g%d (record_id)`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_mod_idx ON public.passage_bits_g%d (modality)`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k1_idx ON public.passage_bits_g%d (slot_k1) WHERE slot_k1 IS NOT NULL`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k2_idx ON public.passage_bits_g%d (slot_k2) WHERE slot_k2 IS NOT NULL`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_b1_idx ON public.passage_bits_g%d (slot_b1) WHERE slot_b1 IS NOT NULL`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_occ_idx ON public.passage_bits_g%d (occurred_at DESC) WHERE occurred_at IS NOT NULL`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_tags_idx ON public.passage_bits_g%d USING gin (tags)`, genID, genID),
 	}
 	for _, stmt := range ddl {
 		if _, err := tx.Exec(ctx, stmt); err != nil {
@@ -129,9 +132,11 @@ func (s *Store) GetGeneration(ctx context.Context, col *Collection, genID int64)
 	if err != nil {
 		return nil, err
 	}
-	_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, col.PassagesTable())).Scan(&g.TotalPassages)
-	if g.Status != "retiring" {
-		_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM passage_bits_g%d`, genID)).Scan(&g.EmbeddedCount)
+	if col.HasPassages() {
+		_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, col.PassagesTable())).Scan(&g.TotalPassages)
+	}
+	if g.Status != "retiring" && col.HasVectors() {
+		_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM public.passage_bits_g%d`, genID)).Scan(&g.EmbeddedCount)
 	}
 	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE collection_id=$1 AND generation_id=$2 AND job_kind='embed' AND status IN ('pending','processing')`, col.ID, genID).Scan(&g.PendingJobs)
 	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE collection_id=$1 AND generation_id=$2 AND job_kind='embed' AND status='failed'`, col.ID, genID).Scan(&g.FailedJobs)
@@ -143,6 +148,9 @@ func (s *Store) GetGeneration(ctx context.Context, col *Collection, genID int64)
 }
 
 func (s *Store) ListGenerations(ctx context.Context, col *Collection) ([]Generation, error) {
+	if !col.HasVectors() {
+		return []Generation{}, nil
+	}
 	rows, err := s.Pool.Query(ctx, `SELECT id FROM embedding_generations WHERE collection_id = $1 ORDER BY id DESC`, col.ID)
 	if err != nil {
 		return nil, err
@@ -167,6 +175,9 @@ func (s *Store) ListGenerations(ctx context.Context, col *Collection) ([]Generat
 // PromoteGeneration atomically swaps collections.active_generation and marks the prior generation 'ready' for instant rollback.
 // It refuses to promote an incomplete 'building' generation unless force is true.
 func (s *Store) PromoteGeneration(ctx context.Context, col *Collection, genID int64, force ...bool) (*Generation, error) {
+	if !col.HasVectors() {
+		return nil, fmt.Errorf("%w: embedding generations are not enabled for storage_class %q", ErrBadRequest, col.EffectiveStorageClass())
+	}
 	forcePromote := len(force) > 0 && force[0]
 
 	tx, err := s.Pool.Begin(ctx)
@@ -269,9 +280,9 @@ func (s *Store) RetireGeneration(ctx context.Context, col *Collection, genID int
 	_, _ = conn.Exec(ctx, `DELETE FROM jobs WHERE collection_id = $1 AND generation_id = $2`, col.ID, genID)
 
 	// DETACH CONCURRENTLY cannot run inside a multi-statement transaction block!
-	_, _ = conn.Exec(ctx, fmt.Sprintf(`ALTER TABLE passage_bits DETACH PARTITION passage_bits_g%d CONCURRENTLY`, genID))
-	_, _ = conn.Exec(ctx, fmt.Sprintf(`ALTER TABLE passage_vectors DETACH PARTITION passage_vectors_g%d CONCURRENTLY`, genID))
-	_, _ = conn.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS passage_bits_g%d, passage_vectors_g%d`, genID, genID))
+	_, _ = conn.Exec(ctx, fmt.Sprintf(`ALTER TABLE public.passage_bits DETACH PARTITION public.passage_bits_g%d CONCURRENTLY`, genID))
+	_, _ = conn.Exec(ctx, fmt.Sprintf(`ALTER TABLE public.passage_vectors DETACH PARTITION public.passage_vectors_g%d CONCURRENTLY`, genID))
+	_, _ = conn.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS public.passage_bits_g%d, public.passage_vectors_g%d`, genID, genID))
 	_, err = conn.Exec(ctx, `DELETE FROM embedding_generations WHERE id = $1`, genID)
 	return err
 }

@@ -64,17 +64,30 @@ func (e *Engine) ScoreExhaustive(
 			return nil, cerr
 		}
 		args := append([]any{lexQ}, compiled.Args...)
-		q := fmt.Sprintf(`
-			SELECT r.external_id, MIN(p.chunk_text <@> to_bm25query($1, '%s')) AS best_neg_bm25
-			FROM %s p
-			JOIN %s r ON r.id = p.record_id
-			WHERE NOT r.deleted AND (%s)
-			GROUP BY r.external_id
-			HAVING MIN(p.chunk_text <@> to_bm25query($1, '%s')) < 0
-			ORDER BY best_neg_bm25 ASC
-			LIMIT %d`,
-			col.PassagesBM25Idx(), col.PassagesTable(), col.RecordsTable(), compiled.SQL, col.PassagesBM25Idx(), maxRecords,
-		)
+		var q string
+		if col.HasPassages() {
+			q = fmt.Sprintf(`
+				SELECT r.external_id, MIN(p.chunk_text <@> to_bm25query($1, '%s')) AS best_neg_bm25
+				FROM %s p
+				JOIN %s r ON r.id = p.record_id
+				WHERE NOT r.deleted AND (%s)
+				GROUP BY r.external_id
+				HAVING MIN(p.chunk_text <@> to_bm25query($1, '%s')) < 0
+				ORDER BY best_neg_bm25 ASC
+				LIMIT %d`,
+				col.PassagesBM25Idx(), col.PassagesTable(), col.RecordsTable(), compiled.SQL, col.PassagesBM25Idx(), maxRecords,
+			)
+		} else {
+			q = fmt.Sprintf(`
+				SELECT r.external_id, (r.body <@> to_bm25query($1, '%s')) AS best_neg_bm25
+				FROM %s r
+				WHERE NOT r.deleted AND r.body IS NOT NULL AND (%s)
+				  AND (r.body <@> to_bm25query($1, '%s')) < 0
+				ORDER BY best_neg_bm25 ASC
+				LIMIT %d`,
+				col.RecordsBM25Idx(), col.RecordsTable(), compiled.SQL, col.RecordsBM25Idx(), maxRecords,
+			)
+		}
 		rows, qerr := tx.Query(ctx, q, args...)
 		if qerr == nil {
 			rank := 0
@@ -92,7 +105,7 @@ func (e *Engine) ScoreExhaustive(
 	}
 
 	// 2. Exhaustive Semantic Vector Leg (binary candidate scan + FP16 exact cosine, up to maxRecords)
-	if prof.Mode != "lexical" && e.Scheduler != nil && col.ActiveGeneration > 0 {
+	if prof.Mode != "lexical" && e.Scheduler != nil && col.HasVectors() && col.ActiveGeneration > 0 {
 		litellmModel := e.Store.GetGenerationLiteLLMModel(ctx, col.ActiveGeneration)
 		qv, embErr := e.Scheduler.EmbedInteractive(ctx, litellmModel, prof.QueryInstruct, query)
 		if embErr == nil && len(qv) > 0 {

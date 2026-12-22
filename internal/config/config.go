@@ -56,6 +56,8 @@ type Config struct {
 	MediaAuthBearer      string
 	MaxBatchBytes        int64
 	BatchConcurrency     int
+	TTLSweepInterval     time.Duration
+	TTLSweepBatchSize    int
 }
 
 func LoadFromEnv() Config {
@@ -92,6 +94,8 @@ func LoadFromEnv() Config {
 		MediaAuthBearer:      strings.TrimSpace(os.Getenv("DELPHI_MEDIA_AUTH_BEARER")),
 		MaxBatchBytes:        int64(envInt("DELPHI_MAX_BATCH_BYTES", 8*1024*1024)),
 		BatchConcurrency:     envInt("DELPHI_BATCH_CONCURRENCY", 6),
+		TTLSweepInterval:     envDuration("DELPHI_TTL_SWEEP_INTERVAL", 15*time.Minute),
+		TTLSweepBatchSize:    clampInt(envInt("DELPHI_TTL_SWEEP_BATCH_SIZE", 500), 1, 10000),
 	}
 
 	// Parse comma-separated DELPHI_OIDC_ISSUERS="https://auth.example.com/realms/main|delphi,..."
@@ -188,4 +192,20 @@ func clampInt(v, minVal, maxVal int) int {
 		return maxVal
 	}
 	return v
+}
+
+func envDuration(k string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(k))
+	if raw == "" {
+		return def
+	}
+	switch strings.ToLower(raw) {
+	case "0", "off", "false", "disabled":
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return def
+	}
+	return d
 }

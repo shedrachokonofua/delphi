@@ -31,6 +31,20 @@ type Store struct {
 	genModelCache map[int64]string
 }
 
+// ensureDefaultSearchPath pins search_path=public when not explicitly configured in the DSN,
+// preventing collisions when extensions such as pg_delphi create a "delphi" schema.
+func ensureDefaultSearchPath(cfg *pgxpool.Config) {
+	if cfg == nil {
+		return
+	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	if strings.TrimSpace(cfg.ConnConfig.RuntimeParams["search_path"]) == "" {
+		cfg.ConnConfig.RuntimeParams["search_path"] = "public"
+	}
+}
+
 // Open bootstraps extensions/schema if needed and returns a pgxpool with pgvector types registered.
 func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 	if maxConns <= 0 {
@@ -42,6 +56,7 @@ func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 		return nil, fmt.Errorf("parse dsn: %w", err)
 	}
 	bootCfg.MaxConns = 2
+	ensureDefaultSearchPath(bootCfg)
 	bootPool, err := pgxpool.NewWithConfig(ctx, bootCfg)
 	if err != nil {
 		return nil, fmt.Errorf("open bootstrap pool: %w", err)
@@ -57,6 +72,7 @@ func Open(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 		return nil, fmt.Errorf("parse dsn: %w", err)
 	}
 	cfg.MaxConns = maxConns
+	ensureDefaultSearchPath(cfg)
 	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
 		return pgxvec.RegisterTypes(ctx, conn)
 	}
@@ -106,6 +122,7 @@ func (s *Store) OpenReadOnly(ctx context.Context, dsn string, maxConns int32) er
 		return fmt.Errorf("parse readonly dsn: %w", err)
 	}
 	cfg.MaxConns = maxConns
+	ensureDefaultSearchPath(cfg)
 	if cfg.ConnConfig.ConnectTimeout == 0 {
 		cfg.ConnConfig.ConnectTimeout = 2 * time.Second
 	}
@@ -265,6 +282,18 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	var m8 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0008_improvements')`).Scan(&m8); err != nil {
+		return err
+	}
+	if !m8 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0008SQL); err != nil {
+			return fmt.Errorf("0008_improvements.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0008_improvements') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
 	if err := ensureReadOnlyRoleGrants(ctx, conn); err != nil {
 		return fmt.Errorf("ensure delphi_readonly grants: %w", err)
 	}
@@ -296,12 +325,12 @@ BEGIN
     FROM pg_tables
     WHERE schemaname = 'public'
       AND tableowner = current_user
-      AND tablename NOT IN ('collection_grants', 'namespace_grants', 'jobs', 'search_feature_logs')
+      AND tablename NOT IN ('collection_grants', 'namespace_grants', 'jobs', 'search_feature_logs', 'collection_ingest_status')
   LOOP
     EXECUTE format('GRANT SELECT ON TABLE public.%I TO delphi_readonly', r.tablename);
   END LOOP;
 END $$`,
-		`REVOKE SELECT ON collection_grants, namespace_grants, jobs, search_feature_logs FROM delphi_readonly`,
+		`REVOKE SELECT ON collection_grants, namespace_grants, jobs, search_feature_logs, collection_ingest_status FROM delphi_readonly`,
 		fmt.Sprintf(`ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA public GRANT SELECT ON TABLES TO delphi_readonly`, pgx.Identifier{curUser}.Sanitize()),
 	}
 	for _, stmt := range stmts {
@@ -326,11 +355,12 @@ func grantReadOnlyOnTablesTx(ctx context.Context, tx pgx.Tx, tables ...string) e
 	sanitized := make([]string, 0, len(tables))
 	for _, tbl := range tables {
 		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, tbl).Scan(&exists); err != nil {
+		qual := "public." + tbl
+		if err := tx.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, qual).Scan(&exists); err != nil {
 			return err
 		}
 		if exists {
-			sanitized = append(sanitized, pgx.Identifier{tbl}.Sanitize())
+			sanitized = append(sanitized, pgx.Identifier{"public", tbl}.Sanitize())
 		}
 	}
 	if len(sanitized) == 0 {

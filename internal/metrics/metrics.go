@@ -326,7 +326,9 @@ type Registry struct {
 	fuzzyTopSim     *histogramVec
 	natsIngest      *counterVec
 	natsIngestLag   *histogramVec
+	natsDLQ         *counterVec
 	reconcileItems  *counterVec
+	ttlSweptRecords *counterVec
 
 	labelMu    sync.RWMutex
 	knownLabel map[string]map[string]struct{}
@@ -434,10 +436,20 @@ func NewRegistry(src DBStatsSource) *Registry {
 			ingestLagBuckets,
 			"collection", "source",
 		),
+		natsDLQ: newCounterVec(
+			"delphi_nats_dlq_total",
+			"Total JetStream ingest/control messages routed to the DLQ grouped by stream, collection, and op.",
+			"stream", "collection", "op",
+		),
 		reconcileItems: newCounterVec(
 			"delphi_reconcile_items_total",
 			"Fenced (pg_delphi) reconcile outcomes grouped by collection and kind (checked|repaired|orphaned).",
 			"collection", "kind",
+		),
+		ttlSweptRecords: newCounterVec(
+			"delphi_ttl_swept_records_total",
+			"Total expired records soft-deleted by the valid_until background TTL sweeper grouped by collection.",
+			"collection",
 		),
 		knownLabel:   make(map[string]map[string]struct{}),
 		knownProfile: make(map[string]struct{}),
@@ -515,9 +527,21 @@ func (r *Registry) ObserveNATSIngest(stream, collection, source, op, outcome str
 	col := r.capLabel("collection", collection)
 	src := r.capLabel("source", source)
 	r.natsIngest.inc(stream, col, src, op, outcome)
+	if outcome == "dlq" {
+		r.natsDLQ.inc(stream, col, op)
+	}
 	if outcome == "ack" && lag > 0 {
 		r.natsIngestLag.observe(lag.Seconds(), col, src)
 	}
+}
+
+// AddTTLSwept records expired records tombstoned by the valid_until TTL sweeper.
+func (r *Registry) AddTTLSwept(collection string, n int) {
+	if r == nil || n <= 0 {
+		return
+	}
+	col := r.capLabel("collection", collection)
+	r.ttlSweptRecords.add(uint64(n), col)
 }
 
 // AddReconcileItems records fenced reconcile counts (checked | repaired | orphaned).
@@ -705,7 +729,9 @@ func (r *Registry) Render(ctx context.Context) []byte {
 	r.fuzzyTopSim.writePrometheus(&buf)
 	r.natsIngest.writePrometheus(&buf)
 	r.natsIngestLag.writePrometheus(&buf)
+	r.natsDLQ.writePrometheus(&buf)
 	r.reconcileItems.writePrometheus(&buf)
+	r.ttlSweptRecords.writePrometheus(&buf)
 
 	if r.dbSource != nil {
 		cols, jobs, ok := r.cachedDBCounts(ctx)
@@ -947,6 +973,10 @@ func NormalizeRoute(path string) string {
 	case "taggers":
 		if len(parts) == 2 {
 			return "/v1/collections/{col}/taggers"
+		}
+	case "ingest-status":
+		if len(parts) == 2 {
+			return "/v1/collections/{col}/ingest-status"
 		}
 	case "reconcile":
 		return "/v1/collections/{col}/reconcile"

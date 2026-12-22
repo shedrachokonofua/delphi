@@ -347,7 +347,7 @@ $$;
 -- delphi.sync(): parse options, type-check expressions, generate mapping code, provision, backfill
 -- ---------------------------------------------------------------------------------------------
 
--- "name", or "name [delphi_type] := expression".
+-- "name", "name <delphi_type>", or "name [delphi_type] := expression".
 CREATE FUNCTION delphi.parse_assign(spec text, OUT name text, OUT delphi_type text, OUT expr text)
 LANGUAGE plpgsql IMMUTABLE
 AS $$
@@ -359,12 +359,17 @@ BEGIN
         name := m[1]; delphi_type := m[2]; expr := m[3];
         RETURN;
     END IF;
+    m := regexp_match(spec, '^\s*([A-Za-z_][A-Za-z0-9_]*)\s+(keyword\[\]|keyword|bool|int64|timestamptz|trgm_text\[\]|trgm_text)\s*$');
+    IF m IS NOT NULL THEN
+        name := m[1]; delphi_type := m[2]; expr := quote_ident(m[1]);
+        RETURN;
+    END IF;
     m := regexp_match(spec, '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*$');
     IF m IS NOT NULL THEN
         name := m[1]; delphi_type := NULL; expr := quote_ident(m[1]);
         RETURN;
     END IF;
-    RAISE EXCEPTION 'pg_delphi: cannot parse % (use a column name, or "name := expression", optionally "name <type> := expression")', quote_literal(spec)
+    RAISE EXCEPTION 'pg_delphi: cannot parse % (use a column name, "name <type>", or "name [type] := expression")', quote_literal(spec)
         USING ERRCODE = 'invalid_parameter_value';
 END
 $$;

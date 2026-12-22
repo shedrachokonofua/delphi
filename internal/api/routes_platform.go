@@ -914,6 +914,66 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		}, nil
 	})
 
+	type CollectionIngestStatusResult struct {
+		Collection   string     `json:"collection"`
+		StorageClass string     `json:"storage_class"`
+		RecordCount  int64      `json:"record_count"`
+		WriteSeq     string     `json:"write_seq"`
+		PendingJobs  int64      `json:"pending_jobs"`
+		FailedJobs   int64      `json:"failed_jobs"`
+		DLQCount     int64      `json:"dlq_count"`
+		LastStream   string     `json:"last_stream,omitempty"`
+		LastOp       string     `json:"last_op,omitempty"`
+		LastSource   string     `json:"last_source,omitempty"`
+		LastError    string     `json:"last_error,omitempty"`
+		LastErrorAt  *time.Time `json:"last_error_at,omitempty"`
+		UpdatedAt    *time.Time `json:"updated_at,omitempty"`
+	}
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "getCollectionIngestStatus",
+		Method:      http.MethodGet,
+		Path:        "/v1/collections/{col}/ingest-status",
+		Summary:     "Get collection ingest/control status",
+		Description: "Return persisted DELPHI_INGEST / DELPHI_CONTROL error state, DLQ count, job backlog, and live record count for a collection.",
+		Tags:        []string{"Collections"},
+	}, func(ctx context.Context, in *struct {
+		Col string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+	}) (*struct {
+		Body CollectionIngestStatusResult
+	}, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		st, err := s.Store.GetCollectionIngestStatus(ctx, col.Name)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		var recCount, pendingJobs, failedJobs int64
+		_ = s.Store.Pool.QueryRow(ctx, "SELECT count(*) FROM public."+col.RecordsTable()+" WHERE NOT deleted").Scan(&recCount)
+		_ = s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE collection_id = $1 AND status IN ('pending', 'processing')`, col.ID).Scan(&pendingJobs)
+		_ = s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE collection_id = $1 AND status = 'failed'`, col.ID).Scan(&failedJobs)
+		wseq, _ := s.Store.GetCollectionWriteSeq(ctx, col)
+		return &struct{ Body CollectionIngestStatusResult }{
+			Body: CollectionIngestStatusResult{
+				Collection:   col.Name,
+				StorageClass: col.EffectiveStorageClass(),
+				RecordCount:  recCount,
+				WriteSeq:     strconv.FormatInt(wseq, 10),
+				PendingJobs:  pendingJobs,
+				FailedJobs:   failedJobs,
+				DLQCount:     st.DLQCount,
+				LastStream:   st.Stream,
+				LastOp:       st.LastOp,
+				LastSource:   st.LastSource,
+				LastError:    st.LastError,
+				LastErrorAt:  st.LastErrorAt,
+				UpdatedAt:    st.UpdatedAt,
+			},
+		}, nil
+	})
+
 	huma.Register(humaAPI, huma.Operation{
 		OperationID: "upsertNamespaceGrant",
 		Method:      http.MethodPut,

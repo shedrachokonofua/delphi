@@ -55,7 +55,7 @@ func (s *Service) insertTombstoneIfAbsent(ctx context.Context, col *db.Collectio
 	var epochSeq, writeSeq, activeGen int64
 	var activeEpoch string
 	if err := tx.QueryRow(ctx, `
-		SELECT source_epoch, epoch_seq, active_generation FROM collections WHERE id = $1 FOR SHARE`,
+		SELECT source_epoch, epoch_seq, COALESCE(active_generation, 0) FROM collections WHERE id = $1 FOR SHARE`,
 		col.ID,
 	).Scan(&activeEpoch, &epochSeq, &activeGen); err != nil {
 		return nil, false, err

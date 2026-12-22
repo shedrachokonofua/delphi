@@ -100,6 +100,8 @@ type Request struct {
 	MaxPerSource          int
 	Stance                bool
 	UseLTR                *bool
+	MinWriteSeq           int64
+	WaitMs                *int
 	AuthorizedCollections map[int]AuthorizedCollection
 }
 
@@ -180,6 +182,9 @@ type Execution struct {
 	ProfileVersion   int
 	GenerationID     int64
 	LTRModelVersion  *int
+	WriteSeq         int64
+	WaitedMs         int
+	Fresh            *bool
 	Freshness        db.Freshness
 	Routing          *RoutingInfo
 	Fuzzy            *FuzzyExecution
@@ -308,6 +313,10 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	if target == "" {
 		target = prof.Target
 	}
+	mode, target, err = resolveEffectiveModeTarget(col, mode, target, req.SimilarTo != nil)
+	if err != nil {
+		return nil, err
+	}
 	limit := req.Limit
 	if limit <= 0 {
 		limit = 10
@@ -394,6 +403,21 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		return nil, fmt.Errorf("%w: collection %s has egress_allowed=false for judge %s", ErrBadRequest, col.Name, activeJudge.Name())
 	}
 
+	var waitedMs int
+	var freshPtr *bool
+	var currentWriteSeq int64
+	if req.MinWriteSeq > 0 {
+		maxWait := 500
+		if req.WaitMs != nil {
+			maxWait = *req.WaitMs
+		}
+		var fresh bool
+		currentWriteSeq, waitedMs, fresh = waitForWriteSeq(ctx, req.MinWriteSeq, maxWait, func(qctx context.Context) (int64, error) {
+			return e.Store.GetCollectionWriteSeq(qctx, col)
+		})
+		freshPtr = &fresh
+	}
+
 	execInfo := Execution{
 		SearchID:         searchID,
 		Outcome:          "ok",
@@ -403,6 +427,9 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		ResolvedProfile:  profileName,
 		ProfileVersion:   col.ProfileVersion,
 		GenerationID:     col.ActiveGeneration,
+		WriteSeq:         currentWriteSeq,
+		WaitedMs:         waitedMs,
+		Fresh:            freshPtr,
 	}
 
 	// --- Mandatory Field-Scoped Fuzzy Filters (evaluated independently of full-text ranking!) ---
@@ -478,7 +505,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 
 	// Determine which legs can run speculatively in parallel right now.
 	specLex := len(lexQueries) > 0 && (mode == "hybrid" || mode == "lexical" || (activeRouter != nil && req.Mode == ""))
-	specVec := req.SimilarTo == nil && (len(queries) > 0 || hasQueryMedia) && e.Scheduler != nil && (mode == "hybrid" || mode == "semantic" || (activeRouter != nil && req.Mode == ""))
+	specVec := col.HasVectors() && col.ActiveGeneration > 0 && req.SimilarTo == nil && (len(queries) > 0 || hasQueryMedia) && e.Scheduler != nil && (mode == "hybrid" || mode == "semantic" || (activeRouter != nil && req.Mode == ""))
 
 	// Launch Goroutine 0: Pre-retrieval Decision Router (with pure profile-versioned LRU cache).
 	var (
@@ -635,13 +662,19 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				case routeDec.Strategy == "lexical" && routeDec.StrategyConfidence >= 0.65:
 					mode = "lexical"
 				case routeDec.Strategy == "semantic" && routeDec.StrategyConfidence >= 0.70:
-					if fr, ferr := e.Store.GetFreshness(ctx, col); ferr == nil && fr.GenerationCoverage >= 0.90 {
+					if !col.HasVectors() || col.ActiveGeneration == 0 {
+						mode = "lexical"
+					} else if fr, ferr := e.Store.GetFreshness(ctx, col); ferr == nil && fr.GenerationCoverage >= 0.90 {
 						mode = "semantic"
 					} else {
 						mode = "hybrid"
 					}
 				default:
-					mode = "hybrid"
+					if !col.HasVectors() || col.ActiveGeneration == 0 {
+						mode = "lexical"
+					} else {
+						mode = "hybrid"
+					}
 				}
 				execInfo.Mode = mode
 			}
@@ -1168,7 +1201,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		if err := e.hydrateCandidates(ctx, col, ordered, view != "ids_only"); err != nil {
 			return nil, fmt.Errorf("hydrate final hits: %w", err)
 		}
-		if req.ExpandNeighbors > 0 && view != "ids_only" {
+		if req.ExpandNeighbors > 0 && view != "ids_only" && col.HasPassages() {
 			_ = e.expandHitNeighbors(ctx, col, ordered, req.ExpandNeighbors)
 		}
 	}
@@ -1577,7 +1610,7 @@ func (e *Engine) hydrateCandidates(ctx context.Context, col *db.Collection, item
 		locator     map[string]string
 	}
 	pasMap := make(map[int64]pasMeta, len(pasIDSet))
-	if len(pasIDSet) > 0 {
+	if col.HasPassages() && len(pasIDSet) > 0 {
 		pasIDs := make([]int64, 0, len(pasIDSet))
 		for id := range pasIDSet {
 			pasIDs = append(pasIDs, id)
@@ -1730,6 +1763,9 @@ func (e *Engine) prepareQueryMedia(ctx context.Context, items []QueryMediaInput)
 }
 
 func (e *Engine) loadSimilarVector(ctx context.Context, col *db.Collection, externalID string, mandatoryFilter *filter.Node) ([]float32, error) {
+	if !col.HasVectors() || col.ActiveGeneration == 0 {
+		return nil, fmt.Errorf("%w: similar_to requires storage_class=full (collection %s is %s)", ErrBadRequest, col.Name, col.EffectiveStorageClass())
+	}
 	compiled, err := filter.CompilePredicateOnly(col, mandatoryFilter, "r", "r", 3)
 	if err != nil {
 		return nil, err

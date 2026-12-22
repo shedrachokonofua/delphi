@@ -315,8 +315,8 @@ func TestHAMigrationsReadOnlyGrantsAndDDLConcurrency(t *testing.T) {
 	if err := adminPool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatal(err)
 	}
-	if migCount != 7 {
-		t.Fatalf("expected 7 schema_migrations rows, got %d", migCount)
+	if migCount != 8 {
+		t.Fatalf("expected 8 schema_migrations rows, got %d", migCount)
 	}
 
 	// Seed a collection + leaf partitions to verify delphi_readonly grants and concurrent DDL.
@@ -358,8 +358,8 @@ func TestHAMigrationsReadOnlyGrantsAndDDLConcurrency(t *testing.T) {
 		}
 	}
 
-	// Forbidden sensitive tables: collection_grants, namespace_grants, jobs -> MUST fail with 42501 permission denied!
-	for _, tbl := range []string{"collection_grants", "namespace_grants", "jobs"} {
+	// Forbidden sensitive tables: collection_grants, namespace_grants, jobs, collection_ingest_status -> MUST fail with 42501 permission denied!
+	for _, tbl := range []string{"collection_grants", "namespace_grants", "jobs", "collection_ingest_status"} {
 		var n int
 		err := roPool.QueryRow(ctx, `SELECT count(*) FROM `+tbl).Scan(&n)
 		var pgErr *pgconn.PgError

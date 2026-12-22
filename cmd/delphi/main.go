@@ -131,6 +131,10 @@ func main() {
 	fuzzyEng := fuzzy.NewEngine(store, reg)
 
 	ing := ingest.NewService(store, pub)
+	ing.Metrics = reg
+	if cfg.TTLSweepInterval > 0 {
+		go ing.RunTTLSweeper(ctx, cfg.TTLSweepInterval, cfg.TTLSweepBatchSize, logger)
+	}
 	var natsConsumer *ingest.NATSConsumer
 	if cfg.NATSIngestEnabled {
 		if np, ok := pub.(*events.NATSPublisher); ok && np.Conn() != nil {

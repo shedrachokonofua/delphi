@@ -157,6 +157,9 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		}
 		rootFilter = parsed
 	}
+	if !col.HasVectors() || col.ActiveGeneration == 0 {
+		return nil, fmt.Errorf("recommendations require storage_class=full (collection %s is %s)", col.Name, col.EffectiveStorageClass())
+	}
 	compiled, err := filter.CompileScoped(col, req.MandatoryFilter, rootFilter, nil, "", nil, "b", "r", 4)
 	if err != nil {
 		return nil, err
@@ -359,7 +362,7 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 }
 
 func (e *Engine) loadRecordVectors(ctx context.Context, col *db.Collection, extIDs []string, mandatory *filter.Node) ([][]float32, error) {
-	if len(extIDs) == 0 {
+	if len(extIDs) == 0 || !col.HasVectors() || col.ActiveGeneration == 0 {
 		return nil, nil
 	}
 	compiled, err := filter.CompilePredicateOnly(col, mandatory, "r", "r", 3)

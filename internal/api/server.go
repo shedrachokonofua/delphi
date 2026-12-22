@@ -29,20 +29,23 @@ import (
 // --- Collection, Grant, Epoch, Record Details & Stats DTOs (OpenAPI 3.0.3-safe) ---
 
 type CollectionSummary struct {
-	Name             string                     `json:"name"`
-	TrustDomain      string                     `json:"trust_domain"`
-	Description      string                     `json:"description"`
-	EgressAllowed    bool                       `json:"egress_allowed"`
-	ValidTimeDefault string                     `json:"valid_time_default"`
-	SourceEpoch      string                     `json:"source_epoch"`
-	EpochSeq         string                     `json:"epoch_seq"`
-	WriteSeq         string                     `json:"write_seq"`
-	ProfileVersion   int                        `json:"profile_version"`
-	ActiveGeneration string                     `json:"active_generation"`
-	FieldSchema      map[string]db.FieldDef     `json:"field_schema"`
-	Profiles         map[string]db.QueryProfile `json:"profiles"`
-	Enrichment       *db.EnrichmentConfig       `json:"enrichment,omitempty"`
-	Synonyms         map[string][]string        `json:"synonyms,omitempty"`
+	Name                 string                     `json:"name"`
+	TrustDomain          string                     `json:"trust_domain"`
+	Description          string                     `json:"description"`
+	EgressAllowed        bool                       `json:"egress_allowed"`
+	ValidTimeDefault     string                     `json:"valid_time_default"`
+	SourceEpoch          string                     `json:"source_epoch"`
+	EpochSeq             string                     `json:"epoch_seq"`
+	WriteSeq             string                     `json:"write_seq"`
+	ProfileVersion       int                        `json:"profile_version"`
+	ActiveGeneration     string                     `json:"active_generation"`
+	StorageClass         string                     `json:"storage_class"`
+	TextConfig           string                     `json:"text_config"`
+	FieldTermsFastupdate bool                       `json:"field_terms_fastupdate"`
+	FieldSchema          map[string]db.FieldDef     `json:"field_schema"`
+	Profiles             map[string]db.QueryProfile `json:"profiles"`
+	Enrichment           *db.EnrichmentConfig       `json:"enrichment,omitempty"`
+	Synonyms             map[string][]string        `json:"synonyms,omitempty"`
 }
 
 type ListCollectionsResult struct {
@@ -50,16 +53,18 @@ type ListCollectionsResult struct {
 }
 
 type UpsertCollectionRequest struct {
-	TrustDomain      string                     `json:"trust_domain,omitempty" required:"false"`
-	Description      string                     `json:"description,omitempty" required:"false"`
-	EgressAllowed    *bool                      `json:"egress_allowed,omitempty"`
-	ValidTimeDefault string                     `json:"valid_time_default,omitempty" enum:"all,current" required:"false"`
-	SourceEpoch      string                     `json:"source_epoch,omitempty" required:"false"`
-	FieldSchema      map[string]db.FieldDef     `json:"field_schema,omitempty"`
-	Profiles         map[string]db.QueryProfile `json:"profiles,omitempty"`
-	Enrichment       *db.EnrichmentConfig       `json:"enrichment,omitempty"`
-	Synonyms         map[string][]string        `json:"synonyms,omitempty"`
-	TextConfig       string                     `json:"text_config,omitempty" required:"false"`
+	TrustDomain          string                     `json:"trust_domain,omitempty" required:"false"`
+	Description          string                     `json:"description,omitempty" required:"false"`
+	EgressAllowed        *bool                      `json:"egress_allowed,omitempty"`
+	ValidTimeDefault     string                     `json:"valid_time_default,omitempty" enum:"all,current" required:"false"`
+	SourceEpoch          string                     `json:"source_epoch,omitempty" required:"false"`
+	FieldSchema          map[string]db.FieldDef     `json:"field_schema,omitempty"`
+	Profiles             map[string]db.QueryProfile `json:"profiles,omitempty"`
+	Enrichment           *db.EnrichmentConfig       `json:"enrichment,omitempty"`
+	Synonyms             map[string][]string        `json:"synonyms,omitempty"`
+	TextConfig           string                     `json:"text_config,omitempty" required:"false"`
+	StorageClass         string                     `json:"storage_class,omitempty" enum:"full,lexical_only,metadata" required:"false"`
+	FieldTermsFastupdate *bool                      `json:"field_terms_fastupdate,omitempty"`
 }
 
 type GrantRequest struct {
@@ -453,19 +458,21 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		}
 
 		c, err := s.Store.UpsertCollection(ctx, db.UpsertCollectionParams{
-			Name:             in.Col,
-			TrustDomain:      in.Body.TrustDomain,
-			Description:      in.Body.Description,
-			EgressAllowed:    in.Body.EgressAllowed,
-			ValidTimeDefault: in.Body.ValidTimeDefault,
-			SourceEpoch:      in.Body.SourceEpoch,
-			FieldSchema:      in.Body.FieldSchema,
-			Profiles:         in.Body.Profiles,
-			Enrichment:       in.Body.Enrichment,
-			Synonyms:         in.Body.Synonyms,
-			EmbedModel:       s.EmbedModel,
-			LiteLLMModel:     s.LiteLLMMod,
-			TextConfig:       in.Body.TextConfig,
+			Name:                 in.Col,
+			TrustDomain:          in.Body.TrustDomain,
+			Description:          in.Body.Description,
+			EgressAllowed:        in.Body.EgressAllowed,
+			ValidTimeDefault:     in.Body.ValidTimeDefault,
+			SourceEpoch:          in.Body.SourceEpoch,
+			FieldSchema:          in.Body.FieldSchema,
+			Profiles:             in.Body.Profiles,
+			Enrichment:           in.Body.Enrichment,
+			Synonyms:             in.Body.Synonyms,
+			EmbedModel:           s.EmbedModel,
+			LiteLLMModel:         s.LiteLLMMod,
+			TextConfig:           in.Body.TextConfig,
+			StorageClass:         in.Body.StorageClass,
+			FieldTermsFastupdate: in.Body.FieldTermsFastupdate,
 		})
 		if err != nil {
 			return nil, huma.Error422UnprocessableEntity(err.Error())
@@ -1109,21 +1116,28 @@ func mapIngestErr(err error) error {
 }
 
 func toCollectionSummary(c *db.Collection) CollectionSummary {
+	tc := c.TextConfig
+	if tc == "" {
+		tc = "english"
+	}
 	return CollectionSummary{
-		Name:             c.Name,
-		TrustDomain:      c.TrustDomain,
-		Description:      c.Description,
-		EgressAllowed:    c.EgressAllowed,
-		ValidTimeDefault: c.ValidTimeDefault,
-		SourceEpoch:      c.SourceEpoch,
-		EpochSeq:         strconv.FormatInt(c.EpochSeq, 10),
-		WriteSeq:         strconv.FormatInt(c.WriteSeq, 10),
-		ProfileVersion:   c.ProfileVersion,
-		ActiveGeneration: strconv.FormatInt(c.ActiveGeneration, 10),
-		FieldSchema:      c.FieldSchema,
-		Profiles:         c.Profiles,
-		Enrichment:       &c.Enrichment,
-		Synonyms:         c.Synonyms,
+		Name:                 c.Name,
+		TrustDomain:          c.TrustDomain,
+		Description:          c.Description,
+		EgressAllowed:        c.EgressAllowed,
+		ValidTimeDefault:     c.ValidTimeDefault,
+		SourceEpoch:          c.SourceEpoch,
+		EpochSeq:             strconv.FormatInt(c.EpochSeq, 10),
+		WriteSeq:             strconv.FormatInt(c.WriteSeq, 10),
+		ProfileVersion:       c.ProfileVersion,
+		ActiveGeneration:     strconv.FormatInt(c.ActiveGeneration, 10),
+		StorageClass:         c.EffectiveStorageClass(),
+		TextConfig:           tc,
+		FieldTermsFastupdate: c.FieldTermsFastupdate,
+		FieldSchema:          c.FieldSchema,
+		Profiles:             c.Profiles,
+		Enrichment:           &c.Enrichment,
+		Synonyms:             c.Synonyms,
 	}
 }
 
@@ -1328,6 +1342,14 @@ func convertSearchRequest(b SearchRequest) (search.Request, error) {
 		MaxPerSource:    b.MaxPerSource,
 		Stance:          b.Stance,
 		UseLTR:          b.UseLTR,
+		WaitMs:          b.WaitMs,
+	}
+	if b.MinWriteSeq != nil {
+		v, err := strconv.ParseInt(*b.MinWriteSeq, 10, 64)
+		if err != nil {
+			return search.Request{}, err
+		}
+		req.MinWriteSeq = v
 	}
 	for _, qm := range b.QueryMedia {
 		req.QueryMedia = append(req.QueryMedia, search.QueryMediaInput{
@@ -1488,6 +1510,10 @@ func convertSearchResult(resp *search.Response) SearchResult {
 			FallbackUsed:     resp.Execution.Fuzzy.FallbackUsed,
 		}
 	}
+	var writeSeqStr string
+	if resp.Execution.WriteSeq > 0 {
+		writeSeqStr = strconv.FormatInt(resp.Execution.WriteSeq, 10)
+	}
 	return SearchResult{
 		Hits:          hits,
 		Facets:        facets,
@@ -1509,6 +1535,9 @@ func convertSearchResult(resp *search.Response) SearchResult {
 			ProfileVersion:   resp.Execution.ProfileVersion,
 			GenerationID:     strconv.FormatInt(resp.Execution.GenerationID, 10),
 			LTRModelVersion:  resp.Execution.LTRModelVersion,
+			WriteSeq:         writeSeqStr,
+			WaitedMs:         resp.Execution.WaitedMs,
+			Fresh:            resp.Execution.Fresh,
 			Freshness: FreshnessInfo{
 				IndexedWriteSeq:    strconv.FormatInt(resp.Execution.Freshness.IndexedWriteSeq, 10),
 				PendingEmbedJobs:   resp.Execution.Freshness.PendingEmbedJobs,

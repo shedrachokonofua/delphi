@@ -121,9 +121,15 @@ type RecordDetails struct {
 	UpdatedAt        time.Time
 }
 
+// TTLSweepMetrics is an optional metrics sink for background valid_until TTL sweeps.
+type TTLSweepMetrics interface {
+	AddTTLSwept(collection string, n int)
+}
+
 type Service struct {
 	Store     *db.Store
 	Publisher events.Publisher
+	Metrics   TTLSweepMetrics
 }
 
 func NewService(store *db.Store, pub ...events.Publisher) *Service {
@@ -243,7 +249,7 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 	var taggersRaw []byte
 	var floor *int64
 	if err := tx.QueryRow(ctx, `
-		SELECT source_epoch, epoch_seq, active_generation, auto_taggers, reconcile_floor_version
+		SELECT source_epoch, epoch_seq, COALESCE(active_generation, 0), auto_taggers, reconcile_floor_version
 		FROM collections
 		WHERE id = $1
 		FOR SHARE`,
@@ -268,8 +274,10 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 	}
 
 	var embedModel string
-	if err := tx.QueryRow(ctx, `SELECT embed_model FROM embedding_generations WHERE id = $1`, activeGen).Scan(&embedModel); err != nil {
-		return nil, err
+	if col.HasVectors() && activeGen > 0 {
+		if err := tx.QueryRow(ctx, `SELECT embed_model FROM embedding_generations WHERE id = $1`, activeGen).Scan(&embedModel); err != nil {
+			return nil, err
+		}
 	}
 	var taggers []db.AutoTaggerConfig
 	_ = json.Unmarshal(taggersRaw, &taggers)
@@ -330,7 +338,7 @@ func (s *Service) BatchUpsertRecords(ctx context.Context, col *db.Collection, it
 		var activeEpoch string
 		var taggersRaw []byte
 		if err := tx.QueryRow(ctx, `
-			SELECT source_epoch, epoch_seq, active_generation, auto_taggers
+			SELECT source_epoch, epoch_seq, COALESCE(active_generation, 0), auto_taggers
 			FROM collections
 			WHERE id = $1
 			FOR SHARE`,
@@ -343,8 +351,10 @@ func (s *Service) BatchUpsertRecords(ctx context.Context, col *db.Collection, it
 		}
 
 		var embedModel string
-		if err := tx.QueryRow(ctx, `SELECT embed_model FROM embedding_generations WHERE id = $1`, activeGen).Scan(&embedModel); err != nil {
-			return nil, err
+		if col.HasVectors() && activeGen > 0 {
+			if err := tx.QueryRow(ctx, `SELECT embed_model FROM embedding_generations WHERE id = $1`, activeGen).Scan(&embedModel); err != nil {
+				return nil, err
+			}
 		}
 		var taggers []db.AutoTaggerConfig
 		_ = json.Unmarshal(taggersRaw, &taggers)
@@ -440,6 +450,12 @@ func (s *Service) upsertRecordTx(
 		return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("%w: same version %d with differing hash", ErrConflict, in.Version)
 	}
 
+	hasPassages := col.HasPassages()
+	hasVectors := col.HasVectors() && activeGen > 0
+	if !hasVectors {
+		in.SkipEmbedding = true
+	}
+
 	fieldsJSON, _ := json.Marshal(in.Fields)
 	if in.Fields == nil {
 		fieldsJSON = []byte("{}")
@@ -460,7 +476,7 @@ func (s *Service) upsertRecordTx(
 	}
 
 	// Fast path: metadata-only edit (content_hash unchanged & not previously deleted)
-	if hasExisting && !existingDeleted && existingContentHash == in.ContentHash && (existingSetID != nil || (in.SkipEmbedding && len(in.Chunks) == 0 && len(in.Media) == 0)) {
+	if hasExisting && !existingDeleted && existingContentHash == in.ContentHash && (existingSetID != nil || !hasPassages || (in.SkipEmbedding && len(in.Chunks) == 0 && len(in.Media) == 0)) {
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`
 			UPDATE %s
 			SET parent_external_id = $2, epoch_seq = $3, version = $4, write_seq = $5,
@@ -477,7 +493,7 @@ func (s *Service) upsertRecordTx(
 		); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("update metadata-only record: %w", err)
 		}
-		if existingSetID != nil {
+		if existingSetID != nil && hasVectors {
 			// Sync hot filter columns on narrow passage_bits partition (cheap, zero re-embed!)
 			if _, err := tx.Exec(ctx, fmt.Sprintf(`
 				UPDATE %s
@@ -518,7 +534,7 @@ func (s *Service) upsertRecordTx(
 		vec  pgvector.HalfVector
 	}
 	reusable := map[string]cachedVec{}
-	if hasExisting && !existingDeleted && existingSetID != nil && !in.SkipEmbedding {
+	if hasExisting && !existingDeleted && existingSetID != nil && hasPassages && hasVectors && !in.SkipEmbedding {
 		rows, err := tx.Query(ctx, fmt.Sprintf(`
 			SELECT v.chunk_input_hash, b.bits::text, v.embedding
 			FROM %s p
@@ -538,11 +554,11 @@ func (s *Service) upsertRecordTx(
 		}
 	}
 
-	// Build chunks (skip auto-chunking when skip_embedding=true and caller didn't supply explicit chunks or media,
-	// avoiding duplicate passages + passages BM25 index storage for record-only lexical corpora like bulk mail).
+	// Build chunks (skip auto-chunking for storage_class=metadata, or when skip_embedding=true and caller
+	// didn't supply explicit chunks or media, avoiding duplicate passages + BM25 storage).
 	var chunks []Chunk
 	needsEnrich := false
-	if !in.SkipEmbedding || len(in.Chunks) > 0 || len(in.Media) > 0 {
+	if hasPassages && (!in.SkipEmbedding || len(in.Chunks) > 0 || len(in.Media) > 0) {
 		if in.Chunking == "explicit" || len(in.Chunks) > 0 {
 			for idx, c := range in.Chunks {
 				cid := c.ChunkID
@@ -680,7 +696,7 @@ func (s *Service) upsertRecordTx(
 	// (and duplicate BM25 dead tuples) for record-only skip_embedding corpora.
 	var newSetID int64
 	missingEmbeddings := 0
-	if len(chunks) > 0 {
+	if hasPassages && len(chunks) > 0 {
 		if err := tx.QueryRow(ctx, fmt.Sprintf(`
 			INSERT INTO %s (collection_id, record_id, epoch_seq, record_version, chunker_version, chunk_count)
 			VALUES ($1, $2, $3, $4, $5, $6)
@@ -710,7 +726,7 @@ func (s *Service) upsertRecordTx(
 			).Scan(&passageID); err != nil {
 				return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("insert passage: %w", err)
 			}
-			if !in.SkipEmbedding {
+			if hasVectors && !in.SkipEmbedding {
 				if cached, ok := reusable[ch.InputHash]; ok {
 					if _, err := tx.Exec(ctx, fmt.Sprintf(`
 						INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags, modality)
@@ -741,12 +757,14 @@ func (s *Service) upsertRecordTx(
 		}
 	}
 
-	if existingSetID != nil {
-		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE set_id = $1)`, col.BitsTable(), col.PassagesTable()), *existingSetID); err != nil {
-			return nil, events.RecordIndexedEvent{}, false, err
-		}
-		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE set_id = $1)`, col.VectorsTable(), col.PassagesTable()), *existingSetID); err != nil {
-			return nil, events.RecordIndexedEvent{}, false, err
+	if existingSetID != nil && hasPassages {
+		if hasVectors {
+			if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE set_id = $1)`, col.BitsTable(), col.PassagesTable()), *existingSetID); err != nil {
+				return nil, events.RecordIndexedEvent{}, false, err
+			}
+			if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE set_id = $1)`, col.VectorsTable(), col.PassagesTable()), *existingSetID); err != nil {
+				return nil, events.RecordIndexedEvent{}, false, err
+			}
 		}
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, col.PassageSetsTable()), *existingSetID); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, err
@@ -772,7 +790,7 @@ func (s *Service) upsertRecordTx(
 	// Enqueue CAS-fenced embed job if needed (invalidating any in-flight lease on previous version!)
 	semStatus := "skipped"
 	dedupeKey := fmt.Sprintf("embed:g%d:r%d", activeGen, recordID)
-	if !in.SkipEmbedding && len(chunks) > 0 {
+	if hasVectors && !in.SkipEmbedding && len(chunks) > 0 {
 		if missingEmbeddings == 0 {
 			semStatus = "reused"
 			_, _ = tx.Exec(ctx, `DELETE FROM jobs WHERE dedupe_key = $1`, dedupeKey)
@@ -803,7 +821,7 @@ func (s *Service) upsertRecordTx(
 	}
 
 	// Dual-write: enqueue P2 embed jobs for any non-active 'building' / 'ready' blue/green generations!
-	if !in.SkipEmbedding && len(chunks) > 0 {
+	if hasVectors && !in.SkipEmbedding && len(chunks) > 0 {
 		payload, _ := json.Marshal(map[string]any{"set_id": newSetID})
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO jobs (priority, job_kind, dedupe_key, collection_id, generation_id, record_id, epoch_seq, record_version, payload, status)
@@ -1103,7 +1121,7 @@ func (s *Service) DeleteRecord(ctx context.Context, col *db.Collection, external
 	var epochSeq, writeSeq, activeGen int64
 	var activeEpoch string
 	if err := tx.QueryRow(ctx, `
-		SELECT source_epoch, epoch_seq, active_generation
+		SELECT source_epoch, epoch_seq, COALESCE(active_generation, 0)
 		FROM collections
 		WHERE id = $1
 		FOR SHARE`,
@@ -1173,14 +1191,20 @@ func (s *Service) DeleteRecord(ctx context.Context, col *db.Collection, external
 }
 
 func (s *Service) tombstoneRecordTx(ctx context.Context, tx pgx.Tx, col *db.Collection, recID int64, externalID string, epochSeq, newVer, writeSeq int64) error {
-	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.BitsTable()), recID); err != nil {
-		return err
+	if col.HasVectors() && col.ActiveGeneration > 0 {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.BitsTable()), recID); err != nil {
+			return err
+		}
+		if col.HasPassages() {
+			if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE record_id = $1)`, col.VectorsTable(), col.PassagesTable()), recID); err != nil {
+				return err
+			}
+		}
 	}
-	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE record_id = $1)`, col.VectorsTable(), col.PassagesTable()), recID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.PassageSetsTable()), recID); err != nil {
-		return err
+	if col.HasPassages() {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.PassageSetsTable()), recID); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.FieldTermsTable()), recID); err != nil {
 		return err
@@ -1238,8 +1262,12 @@ func (s *Service) GetRecordScoped(ctx context.Context, col *db.Collection, exter
 	if d.Fields == nil {
 		d.Fields = map[string]string{}
 	}
-	_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE record_id = $1`, col.PassagesTable()), recID).Scan(&d.ChunkCount)
-	_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE record_id = $1`, col.BitsTable()), recID).Scan(&d.EmbeddedCount)
+	if col.HasPassages() {
+		_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE record_id = $1`, col.PassagesTable()), recID).Scan(&d.ChunkCount)
+	}
+	if col.HasVectors() && col.ActiveGeneration > 0 {
+		_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE record_id = $1`, col.BitsTable()), recID).Scan(&d.EmbeddedCount)
+	}
 	return &d, nil
 }
 

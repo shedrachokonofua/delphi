@@ -18,7 +18,78 @@ var (
 	ErrBadRequest = errors.New("bad request")
 	validColRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 	validPrefixRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,61}[._-]$`)
+
+	allowedTextConfigs = map[string]string{
+		"":            "english",
+		"code":        "delphi_code",
+		"delphi_code": "delphi_code",
+		"simple":      "simple",
+		"english":     "english",
+		"arabic":      "arabic",
+		"basque":      "basque",
+		"catalan":     "catalan",
+		"danish":      "danish",
+		"dutch":       "dutch",
+		"finnish":     "finnish",
+		"french":      "french",
+		"german":      "german",
+		"greek":       "greek",
+		"hindi":       "hindi",
+		"hungarian":   "hungarian",
+		"indonesian":  "indonesian",
+		"irish":       "irish",
+		"italian":     "italian",
+		"lithuanian":  "lithuanian",
+		"nepali":      "nepali",
+		"norwegian":   "norwegian",
+		"portuguese":  "portuguese",
+		"romanian":    "romanian",
+		"russian":     "russian",
+		"serbian":     "serbian",
+		"spanish":     "spanish",
+		"swedish":     "swedish",
+		"tamil":       "tamil",
+		"turkish":     "turkish",
+		"yiddish":     "yiddish",
+	}
 )
+
+const (
+	StorageClassFull        = "full"
+	StorageClassLexicalOnly = "lexical_only"
+	StorageClassMetadata    = "metadata"
+)
+
+// ValidStorageClass reports whether sc is a supported collection storage class.
+func ValidStorageClass(sc string) bool {
+	switch sc {
+	case StorageClassFull, StorageClassLexicalOnly, StorageClassMetadata:
+		return true
+	}
+	return false
+}
+
+// ResolveStorageClass normalizes an optional storage class (default "full") and validates it.
+func ResolveStorageClass(sc string) (string, error) {
+	sc = strings.TrimSpace(strings.ToLower(sc))
+	if sc == "" {
+		return StorageClassFull, nil
+	}
+	if !ValidStorageClass(sc) {
+		return "", fmt.Errorf("%w: invalid storage_class %q (allowed: full, lexical_only, metadata)", ErrBadRequest, sc)
+	}
+	return sc, nil
+}
+
+// ResolveTextConfig maps shorthand names ("code" -> "delphi_code", "" -> "english") and validates
+// against an explicit allowlist so BM25 index DDL can never be injected.
+func ResolveTextConfig(cfg string) (string, error) {
+	key := strings.TrimSpace(strings.ToLower(cfg))
+	if resolved, ok := allowedTextConfigs[key]; ok {
+		return resolved, nil
+	}
+	return "", fmt.Errorf("%w: invalid text_config %q (allowed: english, simple, code, delphi_code, or standard PostgreSQL language configs)", ErrBadRequest, cfg)
+}
 
 // ValidNamespacePrefix validates delegated namespace prefix format (must end with '.', '_', or '-').
 func ValidNamespacePrefix(prefix string) bool {
@@ -103,24 +174,45 @@ type EnrichmentConfig struct {
 
 // Collection represents one logical isolated corpus in Delphi.
 type Collection struct {
-	ID               int                     `json:"id"`
-	Name             string                  `json:"name"`
-	TrustDomain      string                  `json:"trust_domain"`
-	Description      string                  `json:"description"`
-	EgressAllowed    bool                    `json:"egress_allowed"`
-	ValidTimeDefault string                  `json:"valid_time_default"`
-	SourceEpoch      string                  `json:"source_epoch"`
-	EpochSeq         int64                   `json:"epoch_seq"`
-	WriteSeq         int64                   `json:"write_seq"`
-	LastReconciledAt *time.Time              `json:"last_reconciled_at,omitempty"`
-	FieldSchema      map[string]FieldDef     `json:"field_schema"`
-	Profiles         map[string]QueryProfile `json:"profiles"`
-	Enrichment       EnrichmentConfig        `json:"enrichment"`
-	Synonyms         map[string][]string     `json:"synonyms"`
-	ProfileVersion   int                     `json:"profile_version"`
-	ActiveGeneration int64                   `json:"active_generation"`
-	CreatedAt        time.Time               `json:"created_at"`
-	UpdatedAt        time.Time               `json:"updated_at"`
+	ID                   int                     `json:"id"`
+	Name                 string                  `json:"name"`
+	TrustDomain          string                  `json:"trust_domain"`
+	Description          string                  `json:"description"`
+	EgressAllowed        bool                    `json:"egress_allowed"`
+	ValidTimeDefault     string                  `json:"valid_time_default"`
+	SourceEpoch          string                  `json:"source_epoch"`
+	EpochSeq             int64                   `json:"epoch_seq"`
+	WriteSeq             int64                   `json:"write_seq"`
+	LastReconciledAt     *time.Time              `json:"last_reconciled_at,omitempty"`
+	FieldSchema          map[string]FieldDef     `json:"field_schema"`
+	Profiles             map[string]QueryProfile `json:"profiles"`
+	Enrichment           EnrichmentConfig        `json:"enrichment"`
+	Synonyms             map[string][]string     `json:"synonyms"`
+	StorageClass         string                  `json:"storage_class"`
+	TextConfig           string                  `json:"text_config"`
+	FieldTermsFastupdate bool                    `json:"field_terms_fastupdate"`
+	ProfileVersion       int                     `json:"profile_version"`
+	ActiveGeneration     int64                   `json:"active_generation"`
+	CreatedAt            time.Time               `json:"created_at"`
+	UpdatedAt            time.Time               `json:"updated_at"`
+}
+
+// EffectiveStorageClass returns the normalized storage class ("full" when unset).
+func (c *Collection) EffectiveStorageClass() string {
+	if c == nil || c.StorageClass == "" {
+		return StorageClassFull
+	}
+	return c.StorageClass
+}
+
+// HasPassages reports whether the collection provisions passage_sets and passages partitions.
+func (c *Collection) HasPassages() bool {
+	return c.EffectiveStorageClass() != StorageClassMetadata
+}
+
+// HasVectors reports whether the collection provisions embedding generations, passage_bits, and passage_vectors.
+func (c *Collection) HasVectors() bool {
+	return c.EffectiveStorageClass() == StorageClassFull
 }
 
 // Grant defines a principal's permission on a collection, optionally restricted by a row-level scope_filter.
@@ -153,19 +245,21 @@ type MatchedGrant struct {
 
 // UpsertCollectionParams configures or updates a collection.
 type UpsertCollectionParams struct {
-	Name             string
-	TrustDomain      string
-	Description      string
-	EgressAllowed    *bool // nil preserves existing; changing requires admin
-	ValidTimeDefault string
-	SourceEpoch      string
-	FieldSchema      map[string]FieldDef
-	Profiles         map[string]QueryProfile
-	Enrichment       *EnrichmentConfig
-	Synonyms         map[string][]string
-	EmbedModel       string
-	LiteLLMModel     string
-	TextConfig       string // default 'english'
+	Name                 string
+	TrustDomain          string
+	Description          string
+	EgressAllowed        *bool // nil preserves existing; changing requires admin
+	ValidTimeDefault     string
+	SourceEpoch          string
+	FieldSchema          map[string]FieldDef
+	Profiles             map[string]QueryProfile
+	Enrichment           *EnrichmentConfig
+	Synonyms             map[string][]string
+	EmbedModel           string
+	LiteLLMModel         string
+	TextConfig           string // default 'english'; supports 'simple', 'code' ('delphi_code'), and PG language configs
+	StorageClass         string // full (default) | lexical_only | metadata (immutable after creation)
+	FieldTermsFastupdate *bool  // nil defaults to false on create (fastupdate=off) and preserves on update
 }
 
 func (c *Collection) RecordsTable() string      { return fmt.Sprintf("records_c%d", c.ID) }
@@ -244,9 +338,18 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 	if p.LiteLLMModel == "" {
 		p.LiteLLMModel = "qwen3-embedding:0.6b"
 	}
-	if p.TextConfig == "" {
-		p.TextConfig = "english"
+	rawStorageClass := strings.TrimSpace(strings.ToLower(p.StorageClass))
+	resolvedTextCfg, err := ResolveTextConfig(p.TextConfig)
+	if err != nil {
+		return nil, err
 	}
+	resolvedStorageClass, err := ResolveStorageClass(p.StorageClass)
+	if err != nil {
+		return nil, err
+	}
+	rawTextConfig := strings.TrimSpace(strings.ToLower(p.TextConfig))
+	p.TextConfig = resolvedTextCfg
+	p.StorageClass = resolvedStorageClass
 	if p.FieldSchema == nil {
 		p.FieldSchema = map[string]FieldDef{}
 	}
@@ -315,17 +418,35 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 	}
 
 	var existingID int
-	var existingEgress bool
+	var existingEgress, existingFastupdate bool
+	var existingStorageClass, existingTextConfig string
 	var existingEnrichRaw, existingSynRaw []byte
-	err = tx.QueryRow(ctx, `SELECT id, egress_allowed, enrichment, synonyms FROM collections WHERE name = $1`, p.Name).Scan(&existingID, &existingEgress, &existingEnrichRaw, &existingSynRaw)
+	err = tx.QueryRow(ctx, `SELECT id, egress_allowed, storage_class, text_config, field_terms_fastupdate, enrichment, synonyms FROM collections WHERE name = $1`, p.Name).
+		Scan(&existingID, &existingEgress, &existingStorageClass, &existingTextConfig, &existingFastupdate, &existingEnrichRaw, &existingSynRaw)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
 
 	if err == nil {
+		if existingStorageClass == "" {
+			existingStorageClass = StorageClassFull
+		}
+		if rawStorageClass != "" && resolvedStorageClass != existingStorageClass {
+			return nil, fmt.Errorf("%w: storage_class cannot be changed after creation (existing=%q, requested=%q)", ErrBadRequest, existingStorageClass, resolvedStorageClass)
+		}
+		if existingTextConfig == "" {
+			existingTextConfig = "english"
+		}
+		if rawTextConfig != "" && resolvedTextCfg != existingTextConfig {
+			return nil, fmt.Errorf("%w: text_config cannot be changed after creation (existing=%q, requested=%q)", ErrBadRequest, existingTextConfig, resolvedTextCfg)
+		}
 		egress := existingEgress
 		if p.EgressAllowed != nil {
 			egress = *p.EgressAllowed
+		}
+		fastupdate := existingFastupdate
+		if p.FieldTermsFastupdate != nil {
+			fastupdate = *p.FieldTermsFastupdate
 		}
 		if p.Enrichment == nil && len(existingEnrichRaw) > 0 {
 			enrichmentJSON = existingEnrichRaw
@@ -343,18 +464,32 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 			    profiles = $7,
 			    enrichment = $8,
 			    synonyms = $9,
+			    field_terms_fastupdate = $10,
 			    profile_version = profile_version + 1,
 			    updated_at = now()
 			WHERE id = $1`,
-			existingID, p.TrustDomain, p.Description, egress, p.ValidTimeDefault, schemaJSON, profilesJSON, enrichmentJSON, synonymsJSON)
+			existingID, p.TrustDomain, p.Description, egress, p.ValidTimeDefault, schemaJSON, profilesJSON, enrichmentJSON, synonymsJSON, fastupdate)
 		if err != nil {
 			return nil, fmt.Errorf("update collection: %w", err)
 		}
-		if err := grantReadOnlyOnTablesTx(ctx, tx,
+		if fastupdate != existingFastupdate {
+			mode := "off"
+			if fastupdate {
+				mode = "on"
+			}
+			stmt := fmt.Sprintf(`ALTER INDEX IF EXISTS public.record_field_terms_c%d_trgm_idx SET (fastupdate = %s)`, existingID, mode)
+			if _, err := tx.Exec(ctx, stmt); err != nil {
+				return nil, fmt.Errorf("update field_terms fastupdate: %w", err)
+			}
+		}
+		grantTbls := []string{
 			fmt.Sprintf("records_c%d", existingID),
 			fmt.Sprintf("record_field_terms_c%d", existingID),
-			fmt.Sprintf("passages_c%d", existingID),
-		); err != nil {
+		}
+		if existingStorageClass != StorageClassMetadata {
+			grantTbls = append(grantTbls, fmt.Sprintf("passages_c%d", existingID))
+		}
+		if err := grantReadOnlyOnTablesTx(ctx, tx, grantTbls...); err != nil {
 			return nil, err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -367,80 +502,113 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 	if p.EgressAllowed != nil {
 		egress = *p.EgressAllowed
 	}
+	fastupdate := false
+	if p.FieldTermsFastupdate != nil {
+		fastupdate = *p.FieldTermsFastupdate
+	}
+	fastupdateMode := "off"
+	if fastupdate {
+		fastupdateMode = "on"
+	}
 
 	var colID int
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO collections (name, trust_domain, description, egress_allowed, valid_time_default, source_epoch, field_schema, profiles, enrichment, synonyms)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO collections (name, trust_domain, description, egress_allowed, valid_time_default, source_epoch, field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id`,
-		p.Name, p.TrustDomain, p.Description, egress, p.ValidTimeDefault, p.SourceEpoch, schemaJSON, profilesJSON, enrichmentJSON, synonymsJSON,
+		p.Name, p.TrustDomain, p.Description, egress, p.ValidTimeDefault, p.SourceEpoch, schemaJSON, profilesJSON, enrichmentJSON, synonymsJSON, p.StorageClass, p.TextConfig, fastupdate,
 	).Scan(&colID); err != nil {
 		return nil, fmt.Errorf("insert collection: %w", err)
 	}
 
+	hasPassages := p.StorageClass != StorageClassMetadata
+	hasVectors := p.StorageClass == StorageClassFull
+
 	var genID int64
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO embedding_generations (collection_id, embed_model, litellm_model, dimensions, chunker_version, status)
-		VALUES ($1, $2, $3, 1024, 'v1', 'active')
-		RETURNING id`,
-		colID, p.EmbedModel, p.LiteLLMModel,
-	).Scan(&genID); err != nil {
-		return nil, fmt.Errorf("insert initial generation: %w", err)
+	if hasVectors {
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO embedding_generations (collection_id, embed_model, litellm_model, dimensions, chunker_version, status)
+			VALUES ($1, $2, $3, 1024, 'v1', 'active')
+			RETURNING id`,
+			colID, p.EmbedModel, p.LiteLLMModel,
+		).Scan(&genID); err != nil {
+			return nil, fmt.Errorf("insert initial generation: %w", err)
+		}
+
+		if _, err := tx.Exec(ctx, `UPDATE collections SET active_generation = $2 WHERE id = $1`, colID, genID); err != nil {
+			return nil, fmt.Errorf("set active generation: %w", err)
+		}
 	}
 
-	if _, err := tx.Exec(ctx, `UPDATE collections SET active_generation = $2 WHERE id = $1`, colID, genID); err != nil {
-		return nil, fmt.Errorf("set active generation: %w", err)
-	}
-
-	// Provision LIST leaf partitions + leaf-to-leaf FKs + indexes (M0 winner: zero HNSW in v1!)
+	// Provision LIST leaf partitions + leaf-to-leaf FKs + indexes in public schema
+	// (schema-qualified so pg_delphi's "delphi" schema never shadows target relations).
+	// Zero HNSW in v1!
 	ddl := []string{
-		fmt.Sprintf(`CREATE TABLE records_c%d PARTITION OF records FOR VALUES IN (%d)`, colID, colID),
-		fmt.Sprintf(`CREATE TABLE record_field_terms_c%d PARTITION OF record_field_terms FOR VALUES IN (%d)`, colID, colID),
-		fmt.Sprintf(`CREATE TABLE passage_sets_c%d PARTITION OF passage_sets FOR VALUES IN (%d)`, colID, colID),
-		fmt.Sprintf(`CREATE TABLE passages_c%d PARTITION OF passages FOR VALUES IN (%d)`, colID, colID),
-		fmt.Sprintf(`CREATE TABLE passage_bits_g%d PARTITION OF passage_bits FOR VALUES IN (%d)`, genID, genID),
-		fmt.Sprintf(`CREATE TABLE passage_vectors_g%d PARTITION OF passage_vectors FOR VALUES IN (%d)`, genID, genID),
-
-		// Leaf-to-leaf FKs so partition retirement via DETACH CONCURRENTLY + DROP stays instant
-		fmt.Sprintf(`ALTER TABLE record_field_terms_c%d ADD CONSTRAINT fk_rft_rec_c%d FOREIGN KEY (collection_id, record_id) REFERENCES records_c%d(collection_id, id) ON DELETE CASCADE`, colID, colID, colID),
-		fmt.Sprintf(`ALTER TABLE passage_sets_c%d ADD CONSTRAINT fk_ps_rec_c%d FOREIGN KEY (collection_id, record_id) REFERENCES records_c%d(collection_id, id) ON DELETE CASCADE`, colID, colID, colID),
-		fmt.Sprintf(`ALTER TABLE passages_c%d ADD CONSTRAINT fk_p_ps_c%d FOREIGN KEY (collection_id, set_id) REFERENCES passage_sets_c%d(collection_id, id) ON DELETE CASCADE`, colID, colID, colID),
+		fmt.Sprintf(`CREATE TABLE public.records_c%d PARTITION OF public.records FOR VALUES IN (%d)`, colID, colID),
+		fmt.Sprintf(`CREATE TABLE public.record_field_terms_c%d PARTITION OF public.record_field_terms FOR VALUES IN (%d)`, colID, colID),
+		fmt.Sprintf(`ALTER TABLE public.record_field_terms_c%d ADD CONSTRAINT fk_rft_rec_c%d FOREIGN KEY (collection_id, record_id) REFERENCES public.records_c%d(collection_id, id) ON DELETE CASCADE`, colID, colID, colID),
 
 		// Field-scoped fuzzy lexical & canonical alias indexes (pg_trgm GIN + text_pattern_ops B-tree)
-		fmt.Sprintf(`CREATE INDEX record_field_terms_c%d_rec_idx ON record_field_terms_c%d (record_id)`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX record_field_terms_c%d_trgm_idx ON record_field_terms_c%d USING gin (norm_value gin_trgm_ops) WITH (fastupdate = off)`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX record_field_terms_c%d_prefix_idx ON record_field_terms_c%d (field_name, norm_value text_pattern_ops)`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX record_field_terms_c%d_canon_idx ON record_field_terms_c%d (field_name, canonical_id) WHERE canonical_id IS NOT NULL`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX record_field_terms_c%d_rec_idx ON public.record_field_terms_c%d (record_id)`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX record_field_terms_c%d_trgm_idx ON public.record_field_terms_c%d USING gin (norm_value gin_trgm_ops) WITH (fastupdate = %s)`, colID, colID, fastupdateMode),
+		fmt.Sprintf(`CREATE INDEX record_field_terms_c%d_prefix_idx ON public.record_field_terms_c%d (field_name, norm_value text_pattern_ops)`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX record_field_terms_c%d_canon_idx ON public.record_field_terms_c%d (field_name, canonical_id) WHERE canonical_id IS NOT NULL`, colID, colID),
 
-		// Records indexes (deterministic sort, filters, bounded trgm on actor_label/title, BM25)
-		fmt.Sprintf(`CREATE INDEX records_c%d_ext_c_idx ON records_c%d (external_id COLLATE "C") WHERE NOT deleted`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_occ_idx ON records_c%d (occurred_at DESC, id DESC) WHERE NOT deleted`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_grp_idx ON records_c%d (group_key) WHERE group_key IS NOT NULL`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_k1_idx ON records_c%d (slot_k1) WHERE slot_k1 IS NOT NULL`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_k2_idx ON records_c%d (slot_k2) WHERE slot_k2 IS NOT NULL`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_k3_idx ON records_c%d (slot_k3) WHERE slot_k3 IS NOT NULL`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_k4_idx ON records_c%d (slot_k4) WHERE slot_k4 IS NOT NULL`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_b1_idx ON records_c%d (slot_b1) WHERE slot_b1 IS NOT NULL`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_tags_idx ON records_c%d USING gin (tags)`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_media_mod_idx ON records_c%d USING gin (media_modalities)`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_actor_trgm_idx ON records_c%d USING gin (actor_label gin_trgm_ops) WHERE actor_label IS NOT NULL`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_title_trgm_idx ON records_c%d USING gin (title gin_trgm_ops) WHERE title IS NOT NULL`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_bm25_idx ON records_c%d USING bm25 (body) WITH (text_config='%s')`, colID, colID, p.TextConfig),
-		fmt.Sprintf(`CREATE INDEX records_c%d_title_bm25_idx ON records_c%d USING bm25 (title) WITH (text_config='%s')`, colID, colID, p.TextConfig),
+		// Records indexes (deterministic sort, write_seq barrier, filters, bounded trgm on actor_label/title, BM25)
+		fmt.Sprintf(`CREATE INDEX records_c%d_ext_c_idx ON public.records_c%d (external_id COLLATE "C") WHERE NOT deleted`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_occ_idx ON public.records_c%d (occurred_at DESC, id DESC) WHERE NOT deleted`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_write_seq_idx ON public.records_c%d (write_seq)`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_grp_idx ON public.records_c%d (group_key) WHERE group_key IS NOT NULL`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_k1_idx ON public.records_c%d (slot_k1) WHERE slot_k1 IS NOT NULL`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_k2_idx ON public.records_c%d (slot_k2) WHERE slot_k2 IS NOT NULL`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_k3_idx ON public.records_c%d (slot_k3) WHERE slot_k3 IS NOT NULL`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_k4_idx ON public.records_c%d (slot_k4) WHERE slot_k4 IS NOT NULL`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_b1_idx ON public.records_c%d (slot_b1) WHERE slot_b1 IS NOT NULL`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_tags_idx ON public.records_c%d USING gin (tags)`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_media_mod_idx ON public.records_c%d USING gin (media_modalities)`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_actor_trgm_idx ON public.records_c%d USING gin (actor_label gin_trgm_ops) WHERE actor_label IS NOT NULL`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_title_trgm_idx ON public.records_c%d USING gin (title gin_trgm_ops) WHERE title IS NOT NULL`, colID, colID),
+		fmt.Sprintf(`CREATE INDEX records_c%d_bm25_idx ON public.records_c%d USING bm25 (body) WITH (text_config='%s')`, colID, colID, p.TextConfig),
+		fmt.Sprintf(`CREATE INDEX records_c%d_title_bm25_idx ON public.records_c%d USING bm25 (title) WITH (text_config='%s')`, colID, colID, p.TextConfig),
+	}
 
-		// Passages indexes (reverse FK + BM25)
-		fmt.Sprintf(`CREATE INDEX passages_c%d_rec_idx ON passages_c%d (record_id)`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX passages_c%d_set_idx ON passages_c%d (set_id)`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX passages_c%d_bm25_idx ON passages_c%d USING bm25 (chunk_text) WITH (text_config='%s')`, colID, colID, p.TextConfig),
+	grantTbls := []string{
+		fmt.Sprintf("records_c%d", colID),
+		fmt.Sprintf("record_field_terms_c%d", colID),
+	}
 
-		// Physically split passage_bits indexes (hot filters + reverse record_id; NO HNSW!)
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_rec_idx ON passage_bits_g%d (record_id)`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_mod_idx ON passage_bits_g%d (modality)`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k1_idx ON passage_bits_g%d (slot_k1) WHERE slot_k1 IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k2_idx ON passage_bits_g%d (slot_k2) WHERE slot_k2 IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_b1_idx ON passage_bits_g%d (slot_b1) WHERE slot_b1 IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_occ_idx ON passage_bits_g%d (occurred_at DESC) WHERE occurred_at IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_tags_idx ON passage_bits_g%d USING gin (tags)`, genID, genID),
+	if hasPassages {
+		ddl = append(ddl,
+			fmt.Sprintf(`CREATE TABLE public.passage_sets_c%d PARTITION OF public.passage_sets FOR VALUES IN (%d)`, colID, colID),
+			fmt.Sprintf(`CREATE TABLE public.passages_c%d PARTITION OF public.passages FOR VALUES IN (%d)`, colID, colID),
+			fmt.Sprintf(`ALTER TABLE public.passage_sets_c%d ADD CONSTRAINT fk_ps_rec_c%d FOREIGN KEY (collection_id, record_id) REFERENCES public.records_c%d(collection_id, id) ON DELETE CASCADE`, colID, colID, colID),
+			fmt.Sprintf(`ALTER TABLE public.passages_c%d ADD CONSTRAINT fk_p_ps_c%d FOREIGN KEY (collection_id, set_id) REFERENCES public.passage_sets_c%d(collection_id, id) ON DELETE CASCADE`, colID, colID, colID),
+			fmt.Sprintf(`CREATE INDEX passages_c%d_rec_idx ON public.passages_c%d (record_id)`, colID, colID),
+			fmt.Sprintf(`CREATE INDEX passages_c%d_set_idx ON public.passages_c%d (set_id)`, colID, colID),
+			fmt.Sprintf(`CREATE INDEX passages_c%d_bm25_idx ON public.passages_c%d USING bm25 (chunk_text) WITH (text_config='%s')`, colID, colID, p.TextConfig),
+		)
+		grantTbls = append(grantTbls,
+			fmt.Sprintf("passage_sets_c%d", colID),
+			fmt.Sprintf("passages_c%d", colID),
+		)
+	}
+
+	if hasVectors {
+		ddl = append(ddl,
+			fmt.Sprintf(`CREATE TABLE public.passage_bits_g%d PARTITION OF public.passage_bits FOR VALUES IN (%d)`, genID, genID),
+			fmt.Sprintf(`CREATE TABLE public.passage_vectors_g%d PARTITION OF public.passage_vectors FOR VALUES IN (%d)`, genID, genID),
+			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_rec_idx ON public.passage_bits_g%d (record_id)`, genID, genID),
+			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_mod_idx ON public.passage_bits_g%d (modality)`, genID, genID),
+			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k1_idx ON public.passage_bits_g%d (slot_k1) WHERE slot_k1 IS NOT NULL`, genID, genID),
+			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k2_idx ON public.passage_bits_g%d (slot_k2) WHERE slot_k2 IS NOT NULL`, genID, genID),
+			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_b1_idx ON public.passage_bits_g%d (slot_b1) WHERE slot_b1 IS NOT NULL`, genID, genID),
+			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_occ_idx ON public.passage_bits_g%d (occurred_at DESC) WHERE occurred_at IS NOT NULL`, genID, genID),
+			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_tags_idx ON public.passage_bits_g%d USING gin (tags)`, genID, genID),
+		)
+		grantTbls = append(grantTbls,
+			fmt.Sprintf("passage_bits_g%d", genID),
+			fmt.Sprintf("passage_vectors_g%d", genID),
+		)
 	}
 
 	for _, stmt := range ddl {
@@ -449,14 +617,7 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 		}
 	}
 
-	if err := grantReadOnlyOnTablesTx(ctx, tx,
-		fmt.Sprintf("records_c%d", colID),
-		fmt.Sprintf("record_field_terms_c%d", colID),
-		fmt.Sprintf("passage_sets_c%d", colID),
-		fmt.Sprintf("passages_c%d", colID),
-		fmt.Sprintf("passage_bits_g%d", genID),
-		fmt.Sprintf("passage_vectors_g%d", genID),
-	); err != nil {
+	if err := grantReadOnlyOnTablesTx(ctx, tx, grantTbls...); err != nil {
 		return nil, err
 	}
 
@@ -473,12 +634,14 @@ func (s *Store) GetCollection(ctx context.Context, name string) (*Collection, er
 	err := s.Pool.QueryRow(ctx, `
 		SELECT id, name, trust_domain, description, egress_allowed, valid_time_default,
 		       source_epoch, epoch_seq, write_seq, last_reconciled_at,
-		       field_schema, profiles, enrichment, synonyms, profile_version, active_generation, created_at, updated_at
+		       field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate,
+		       profile_version, active_generation, created_at, updated_at
 		FROM collections WHERE name = $1`, name,
 	).Scan(
 		&c.ID, &c.Name, &c.TrustDomain, &c.Description, &c.EgressAllowed, &c.ValidTimeDefault,
 		&c.SourceEpoch, &c.EpochSeq, &c.WriteSeq, &c.LastReconciledAt,
-		&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt,
+		&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.StorageClass, &c.TextConfig, &c.FieldTermsFastupdate,
+		&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -509,7 +672,8 @@ func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
 	rows, err := s.Pool.Query(ctx, `
 		SELECT id, name, trust_domain, description, egress_allowed, valid_time_default,
 		       source_epoch, epoch_seq, write_seq, last_reconciled_at,
-		       field_schema, profiles, enrichment, synonyms, profile_version, active_generation, created_at, updated_at
+		       field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate,
+		       profile_version, active_generation, created_at, updated_at
 		FROM collections ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -524,7 +688,8 @@ func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
 		if err := rows.Scan(
 			&c.ID, &c.Name, &c.TrustDomain, &c.Description, &c.EgressAllowed, &c.ValidTimeDefault,
 			&c.SourceEpoch, &c.EpochSeq, &c.WriteSeq, &c.LastReconciledAt,
-			&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt,
+			&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.StorageClass, &c.TextConfig, &c.FieldTermsFastupdate,
+			&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -590,16 +755,18 @@ func (s *Store) DeleteCollection(ctx context.Context, colName string) error {
 	}
 
 	for _, gid := range genIDs {
-		stmt := fmt.Sprintf(`DROP TABLE IF EXISTS passage_bits_g%d, passage_vectors_g%d`, gid, gid)
+		stmt := fmt.Sprintf(`DROP TABLE IF EXISTS public.passage_bits_g%d, public.passage_vectors_g%d`, gid, gid)
 		if _, err := tx.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("drop generation %d partitions: %w", gid, err)
 		}
 	}
 
-	dropCol := fmt.Sprintf(`DROP TABLE IF EXISTS passages_c%d, passage_sets_c%d, record_field_terms_c%d, records_c%d`, colID, colID, colID, colID)
+	dropCol := fmt.Sprintf(`DROP TABLE IF EXISTS public.passages_c%d, public.passage_sets_c%d, public.record_field_terms_c%d, public.records_c%d`, colID, colID, colID, colID)
 	if _, err := tx.Exec(ctx, dropCol); err != nil {
 		return fmt.Errorf("drop collection partitions: %w", err)
 	}
+
+	_, _ = tx.Exec(ctx, `DELETE FROM public.collection_ingest_status WHERE collection_name = $1`, colName)
 
 	if _, err := tx.Exec(ctx, `DELETE FROM collections WHERE id = $1`, colID); err != nil {
 		return fmt.Errorf("delete collection row: %w", err)
@@ -973,6 +1140,11 @@ func (s *Store) GetFreshness(ctx context.Context, col *Collection) (Freshness, e
 	}
 	s.freshMu.RUnlock()
 
+	if !col.HasVectors() || col.ActiveGeneration == 0 {
+		f.PendingEmbedJobs = 0
+		f.GenerationCoverage = 1.0
+		return f, nil
+	}
 	if err := s.Pool.QueryRow(ctx, `
 		SELECT count(*) FROM jobs
 		WHERE collection_id = $1 AND job_kind = 'embed' AND status IN ('pending', 'processing')`,
@@ -981,8 +1153,10 @@ func (s *Store) GetFreshness(ctx context.Context, col *Collection) (Freshness, e
 		return f, err
 	}
 	var totalPassages, embeddedPassages int64
-	_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, col.PassagesTable())).Scan(&totalPassages)
-	_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, col.BitsTable())).Scan(&embeddedPassages)
+	if col.HasPassages() {
+		_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, col.PassagesTable())).Scan(&totalPassages)
+		_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, col.BitsTable())).Scan(&embeddedPassages)
+	}
 	if totalPassages == 0 {
 		f.GenerationCoverage = 1.0
 	} else {

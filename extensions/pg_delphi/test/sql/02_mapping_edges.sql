@@ -35,6 +35,20 @@ BEGIN
     RAISE EXCEPTION 'FAIL message % bytes exceeds budget', octet_length(m::text); END IF;
 END $$;
 
+-- Parser shorthand: "<col> <type>" infers expr := quote_ident(col).
+DO $$
+DECLARE p record;
+BEGIN
+  SELECT * INTO p FROM delphi.parse_assign('immutable bool');
+  PERFORM pg_temp.eq(p.name, 'immutable', 'shorthand name');
+  PERFORM pg_temp.eq(p.delphi_type, 'bool', 'shorthand type');
+  PERFORM pg_temp.eq(p.expr, 'immutable', 'shorthand expr');
+
+  SELECT * INTO p FROM delphi.parse_assign('tags keyword[]');
+  PERFORM pg_temp.eq(p.delphi_type, 'keyword[]', 'array shorthand type');
+  PERFORM pg_temp.eq(p.expr, 'tags', 'array shorthand expr');
+END $$;
+
 -- Parser errors are reported, nothing is created.
 DO $$
 DECLARE bad text[] := ARRAY[
@@ -44,6 +58,7 @@ DECLARE bad text[] := ARRAY[
   $q$SELECT delphi.sync('fat', 't.x', text => 'nosuchcol')$q$,
   $q$SELECT delphi.sync('fat', 't.x', "where" => 'id')$q$,
   $q$SELECT delphi.sync('fat', 't.x', fields => '{"a := 1", "a := 2"}')$q$,
+  $q$SELECT delphi.sync('fat', 't.x', fields => '{"immutable bogus"}')$q$,
   $q$SELECT delphi.sync('fat', 't.x', links => '{"id - > nowhere"}')$q$,
   $q$SELECT delphi.sync('fat', 't.notes2', fields => '{"x; DROP TABLE fat"}')$q$,
   $q$SELECT delphi.sync('fat', 't.mixed', text => 'body')$q$];

@@ -346,8 +346,12 @@ func (e *Engine) runTypoAndPrefixLeg(
 	}
 
 	// Leverages records_cN_title_trgm_idx (GIN gin_trgm_ops) for sub-5ms typo & prefix lookup.
+	pasExpr := "0::bigint"
+	if col.HasPassages() {
+		pasExpr = fmt.Sprintf("COALESCE((SELECT p.id FROM %s p WHERE p.set_id = r.current_set_id ORDER BY p.chunk_index ASC LIMIT 1), 0)", col.PassagesTable())
+	}
 	sqlStr := fmt.Sprintf(`
-		SELECT r.id, COALESCE((SELECT p.id FROM %s p WHERE p.set_id = r.current_set_id ORDER BY p.chunk_index ASC LIMIT 1), 0),
+		SELECT r.id, %s,
 		       r.external_id, r.version, COALESCE(r.group_key,''), r.occurred_at,
 		       GREATEST(
 		         COALESCE(similarity(r.title, $1), 0),
@@ -364,7 +368,7 @@ func (e *Engine) runTypoAndPrefixLeg(
 		  )
 		ORDER BY trgm_score DESC, r.id DESC
 		LIMIT %d`,
-		col.PassagesTable(), col.RecordsTable(), compiled.SQL, modWhere, candLimit,
+		pasExpr, col.RecordsTable(), compiled.SQL, modWhere, candLimit,
 	)
 
 	rows, err := e.Store.Pool.Query(ctx, sqlStr, args...)

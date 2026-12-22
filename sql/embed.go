@@ -22,3 +22,6 @@ var Migration0006SQL string
 
 //go:embed 0007_pg_delphi.sql
 var Migration0007SQL string
+
+//go:embed 0008_improvements.sql
+var Migration0008SQL string

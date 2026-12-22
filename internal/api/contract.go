@@ -287,6 +287,8 @@ type SearchRequest struct {
 	MaxPerSource    int                 `json:"max_per_source,omitempty" minimum:"0" maximum:"20" required:"false"`
 	Stance          bool                `json:"stance,omitempty" required:"false"`
 	UseLTR          *bool               `json:"use_ltr,omitempty"`
+	MinWriteSeq     *string             `json:"min_write_seq,omitempty" pattern:"^[0-9]+$" doc:"Optional read-your-writes barrier; wait up to wait_ms until collection write_seq >= min_write_seq."`
+	WaitMs          *int                `json:"wait_ms,omitempty" minimum:"0" maximum:"2000" doc:"Max milliseconds to wait for min_write_seq (0..2000; defaults to 500 when min_write_seq is set)."`
 }
 
 type ExpandedChunkDTO struct {
@@ -398,6 +400,9 @@ type ExecutionInfo struct {
 	ProfileVersion   int           `json:"profile_version"`
 	GenerationID     string        `json:"generation_id"`
 	LTRModelVersion  *int          `json:"ltr_model_version,omitempty"`
+	WriteSeq         string        `json:"write_seq,omitempty"`
+	WaitedMs         int           `json:"waited_ms,omitempty"`
+	Fresh            *bool         `json:"fresh,omitempty"`
 	Freshness        FreshnessInfo      `json:"freshness"`
 	Routing          *RoutingInfo       `json:"routing,omitempty"`
 	Fuzzy            *FuzzyExecutionDTO `json:"fuzzy,omitempty"`

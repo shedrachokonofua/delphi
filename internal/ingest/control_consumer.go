@@ -43,12 +43,35 @@ const (
 )
 
 // ControlCollectionUpsert creates a collection or merges field definitions into an existing one.
-// Only description and field_schema are honoured; existing fields not named here are kept.
+// Only description and field_schema are honoured on existing collections; existing fields not named here are kept.
+// TextConfig, StorageClass, and FieldTermsFastupdate are safe initial-create hints honoured ONLY when creating
+// a brand-new collection (never mutable on existing collections, and control messages can never touch egress,
+// profiles, epochs, or grants).
 type ControlCollectionUpsert struct {
-	Collection  string                 `json:"collection,omitempty"`
-	Op          string                 `json:"op,omitempty"`
-	Description *string                `json:"description,omitempty"`
-	FieldSchema map[string]db.FieldDef `json:"field_schema,omitempty"`
+	Collection           string                 `json:"collection,omitempty"`
+	Op                   string                 `json:"op,omitempty"`
+	Description          *string                `json:"description,omitempty"`
+	FieldSchema          map[string]db.FieldDef `json:"field_schema,omitempty"`
+	TextConfig           *string                `json:"text_config,omitempty"`
+	StorageClass         *string                `json:"storage_class,omitempty"`
+	FieldTermsFastupdate *bool                  `json:"field_terms_fastupdate,omitempty"`
+}
+
+// ValidateControlCreateHints validates initial-create hints using the same db validators as the HTTP API.
+func ValidateControlCreateHints(m ControlCollectionUpsert) (textCfg, storageClass string, err error) {
+	if m.TextConfig != nil {
+		textCfg, err = db.ResolveTextConfig(*m.TextConfig)
+		if err != nil {
+			return "", "", fmt.Errorf("%w: %v", ErrBadRequest, err)
+		}
+	}
+	if m.StorageClass != nil {
+		storageClass, err = db.ResolveStorageClass(*m.StorageClass)
+		if err != nil {
+			return "", "", fmt.Errorf("%w: %v", ErrBadRequest, err)
+		}
+	}
+	return textCfg, storageClass, nil
 }
 
 // ControlCollectionDelete drops a collection. `confirm` must equal the collection name; a collection
@@ -223,6 +246,11 @@ func (c *ControlConsumer) handle(ctx context.Context, js jetstream.JetStream, ms
 	if !isPermanentIngestError(err) && delivered < NATSControlMaxDeliver {
 		delay := retryDelay(delivered)
 		c.logger.WarnContext(ctx, "delphi control transient error; scheduling retry", "subject", msg.Subject(), "source", source, "attempt", delivered, "delay", delay, "err", err)
+		if c.store != nil && collection != "" {
+			if rerr := c.store.RecordIngestError(opCtx, collection, NATSControlStream, op, source, err.Error(), false); rerr != nil {
+				c.logger.WarnContext(ctx, "record control error failed", "collection", collection, "err", rerr)
+			}
+		}
 		_ = msg.NakWithDelay(delay)
 		obs("retry")
 		return
@@ -233,7 +261,13 @@ func (c *ControlConsumer) handle(ctx context.Context, js jetstream.JetStream, ms
 	if perr := (&NATSConsumer{}).publishDLQ(opCtx, js, msg, dec, delivered, NATSControlDLQPrefix); perr != nil {
 		c.logger.ErrorContext(ctx, "delphi control DLQ publish failed; nakking", "err", perr)
 		_ = msg.NakWithDelay(5 * time.Second)
+		obs("dlq_error")
 		return
+	}
+	if c.store != nil && collection != "" {
+		if rerr := c.store.RecordIngestError(opCtx, collection, NATSControlStream, op, source, err.Error(), true); rerr != nil {
+			c.logger.WarnContext(ctx, "record control DLQ status failed", "collection", collection, "err", rerr)
+		}
 	}
 	_ = msg.Term()
 	obs("dlq")
@@ -347,16 +381,23 @@ func (c *ControlConsumer) upsertCollection(ctx context.Context, name, source str
 		})
 		return err
 	}
+	textCfg, storageClass, err := ValidateControlCreateHints(m)
+	if err != nil {
+		return err
+	}
 	desc := ""
 	if m.Description != nil {
 		desc = *m.Description
 	}
 	if _, err := c.store.UpsertCollection(ctx, db.UpsertCollectionParams{
-		Name:        name,
-		Description: desc,
-		FieldSchema: m.FieldSchema,
+		Name:                 name,
+		Description:          desc,
+		FieldSchema:          m.FieldSchema,
+		TextConfig:           textCfg,
+		StorageClass:         storageClass,
+		FieldTermsFastupdate: m.FieldTermsFastupdate,
 	}); err != nil {
-		if strings.Contains(err.Error(), "invalid collection name") {
+		if errors.Is(err, db.ErrBadRequest) || strings.Contains(err.Error(), "invalid collection name") {
 			return fmt.Errorf("%w: %v", ErrBadRequest, err)
 		}
 		return err

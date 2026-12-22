@@ -96,9 +96,29 @@ type ingestBackend interface {
 	DeleteRecord(ctx context.Context, col *db.Collection, externalID string, sourceEpoch *string, version *int64) (*UpsertOutput, error)
 }
 
+// ingestStatusRecorder is optionally implemented by ingestBackend to persist errors/DLQ counts.
+type ingestStatusRecorder interface {
+	RecordIngestError(ctx context.Context, collectionName, stream, op, source, errMsg string, isDLQ bool) error
+	DecrementCollectionDLQ(ctx context.Context, collectionName string, n int64) error
+}
+
 type storeIngestBackend struct {
 	store *db.Store
 	svc   *Service
+}
+
+func (b storeIngestBackend) RecordIngestError(ctx context.Context, collectionName, stream, op, source, errMsg string, isDLQ bool) error {
+	if b.store == nil {
+		return nil
+	}
+	return b.store.RecordIngestError(ctx, collectionName, stream, op, source, errMsg, isDLQ)
+}
+
+func (b storeIngestBackend) DecrementCollectionDLQ(ctx context.Context, collectionName string, n int64) error {
+	if b.store == nil {
+		return nil
+	}
+	return b.store.DecrementCollectionDLQ(ctx, collectionName, n)
 }
 
 func (b storeIngestBackend) GetCollectionByName(ctx context.Context, name string) (*db.Collection, error) {
@@ -486,6 +506,9 @@ func (c *NATSConsumer) handleJetStreamMsg(ctx context.Context, js jetstream.JetS
 			"delay", dec.delay,
 			"err", dec.err,
 		)
+		if rec, ok := c.backend.(ingestStatusRecorder); ok && dec.collection != "" && dec.collection != "unknown" && dec.err != nil {
+			_ = rec.RecordIngestError(opCtx, dec.collection, NATSIngestStream, dec.op, source, dec.err.Error(), false)
+		}
 		if err := msg.NakWithDelay(dec.delay); err != nil {
 			c.logger.WarnContext(ctx, "delphi ingest nak failed", "subject", msg.Subject(), "err", err)
 		}
@@ -505,7 +528,11 @@ func (c *NATSConsumer) handleJetStreamMsg(ctx context.Context, js jetstream.JetS
 			// Never drop on DLQ publish failure: nak so JetStream retries forwarding to DLQ.
 			c.logger.ErrorContext(ctx, "delphi ingest DLQ publish failed; nakking", "subject", msg.Subject(), "err", err)
 			_ = msg.NakWithDelay(5 * time.Second)
+			c.observe(NATSIngestStream, dec.collection, source, dec.op, "dlq_error", 0)
 			return
+		}
+		if rec, ok := c.backend.(ingestStatusRecorder); ok && dec.collection != "" && dec.collection != "unknown" && dec.err != nil {
+			_ = rec.RecordIngestError(opCtx, dec.collection, NATSIngestStream, dec.op, source, dec.err.Error(), true)
 		}
 		if err := msg.Term(); err != nil {
 			c.logger.WarnContext(ctx, "delphi ingest term failed", "subject", msg.Subject(), "err", err)
@@ -677,6 +704,11 @@ func (c *NATSConsumer) RedriveDLQ(ctx context.Context, collection string, limit 
 
 	if updated, err := dlqStream.Info(ctx); err == nil {
 		res.Remaining = int(updated.State.Msgs)
+	}
+	if collection != "" && res.Redriven > 0 {
+		if rec, ok := c.backend.(ingestStatusRecorder); ok {
+			_ = rec.DecrementCollectionDLQ(ctx, collection, int64(res.Redriven))
+		}
 	}
 	return res, nil
 }
