@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	pgvector "github.com/pgvector/pgvector-go"
+	"github.com/shedrachokonofua/delphi/internal/analytics"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/fuzzy"
@@ -37,6 +38,7 @@ type FacetSpec struct {
 	Field       string
 	Limit       int
 	Disjunctive bool
+	Scope       string // "" / "filter" | "query"
 }
 
 type GroupBySpec struct {
@@ -214,6 +216,9 @@ type Engine struct {
 	MediaFetcher *media.Fetcher
 	LTR          *ltr.Service
 	Fuzzy        *fuzzy.Engine
+	Analytics    *analytics.Recorder
+	EmbedL2      L2Cache
+	RouteL2      L2Cache
 	embedCache   *ttlLRU[string, []float32]
 	routeCache   *ttlLRU[string, *judge.RouteDecision]
 }
@@ -293,6 +298,41 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			}
 		}
 		e.Metrics.ObserveSearch(profileForMetrics, reranked, status, time.Since(tTotal))
+		if e.Analytics != nil && col != nil && resp != nil && retErr == nil {
+			qText := ""
+			if req.Query != nil {
+				qText = *req.Query
+			} else if len(req.Queries) > 0 {
+				qText = req.Queries[0]
+			}
+			var topScore *float64
+			if len(resp.Hits) > 0 {
+				sc := resp.Hits[0].Score
+				topScore = &sc
+			}
+			degReason := ""
+			if resp.Execution.DegradedReason != nil {
+				degReason = *resp.Execution.DegradedReason
+			}
+			e.Analytics.Record(analytics.QueryEvent{
+				SearchID:       resp.Execution.SearchID,
+				CollectionID:   col.ID,
+				ProfileName:    resp.Execution.ResolvedProfile,
+				QueryText:      qText,
+				Mode:           resp.Execution.Mode,
+				Outcome:        resp.Execution.Outcome,
+				HitCount:       len(resp.Hits),
+				TopScore:       topScore,
+				Degraded:       resp.Execution.Degraded,
+				DegradedReason: degReason,
+				LatencyMs:      resp.Execution.TimingTotalMs,
+				LexicalMs:      resp.Execution.TimingLexicalMs,
+				VectorMs:       resp.Execution.TimingVectorMs,
+				JudgeMs:        resp.Execution.TimingJudgeMs,
+				ScopeHash:      req.ScopeHash,
+				HadFuzzyFilter: len(req.Filters) > 0,
+			})
+		}
 	}()
 
 	if req.FilterExpr != nil && req.Where != nil {
@@ -445,15 +485,31 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		execInfo.Fuzzy = fExec
 		allowedRecIDs = ids
 		fuzzyMatches = matches
-		// Unmatched mandatory filter MUST return zero results immediately!
+		// Unmatched mandatory filter MUST return zero results immediately (and empty scoped facet buckets)!
 		if len(allowedRecIDs) == 0 {
 			zero := 0
 			execInfo.Outcome = "no_hits"
+			var emptyFacets map[string]FacetResult
+			if len(req.Facets) > 0 {
+				emptyFacets = make(map[string]FacetResult, len(req.Facets))
+				for _, fs := range req.Facets {
+					dom := "filter_eligible"
+					if strings.EqualFold(fs.Scope, "query") {
+						dom = "query_match"
+					}
+					emptyFacets[fs.Field] = FacetResult{
+						Domain:  dom,
+						Exact:   true,
+						Buckets: []FacetBucket{},
+					}
+				}
+			}
 			freshness, _ := e.Store.GetFreshness(ctx, col)
 			execInfo.Freshness = freshness
 			execInfo.TimingTotalMs = int(time.Since(tTotal).Milliseconds())
 			return &Response{
 				Hits:          []Hit{},
+				Facets:        emptyFacets,
 				TotalEstimate: &zero,
 				Execution:     execInfo,
 			}, nil
@@ -520,7 +576,19 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			e.Metrics.IncSearchCache("route", true)
 			routeDec = cached
 			routeDurMs = 0
-		} else {
+		} else if e.RouteL2 != nil {
+			l2Key := HashCacheKey(routeCacheKey)
+			if raw, ok := e.RouteL2.Get(ctx, l2Key); ok {
+				var dec judge.RouteDecision
+				if err := json.Unmarshal(raw, &dec); err == nil {
+					e.Metrics.IncSearchCacheTier("route", "l2_hit")
+					e.routeCache.Set(routeCacheKey, &dec)
+					routeDec = &dec
+					routeDurMs = 0
+				}
+			}
+		}
+		if routeDec == nil {
 			e.Metrics.IncSearchCache("route", false)
 			routeWG.Add(1)
 			go func() {
@@ -540,6 +608,11 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 						routeDurMs = dec.LatencyMs
 					}
 					e.routeCache.Set(routeCacheKey, dec)
+					if e.RouteL2 != nil {
+						if raw, err := json.Marshal(dec); err == nil {
+							e.RouteL2.Set(HashCacheKey(routeCacheKey), raw)
+						}
+					}
 				}
 			}()
 		}
@@ -619,6 +692,16 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 						vecs = append(vecs, cached)
 						continue
 					}
+					if e.EmbedL2 != nil {
+						if raw, ok := e.EmbedL2.Get(vecCtx, HashCacheKey(embKey)); ok {
+							if v, ok := decodeFloat32Slice(raw); ok {
+								e.Metrics.IncSearchCacheTier("embed", "l2_hit")
+								e.embedCache.Set(embKey, v)
+								vecs = append(vecs, v)
+								continue
+							}
+						}
+					}
 					e.Metrics.IncSearchCache("embed", false)
 					v, err := e.Scheduler.EmbedInteractive(vecCtx, litellmModel, prof.QueryInstruct, q)
 					if err != nil {
@@ -627,6 +710,9 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 						return
 					}
 					e.embedCache.Set(embKey, v)
+					if e.EmbedL2 != nil {
+						e.EmbedL2.Set(HashCacheKey(embKey), encodeFloat32Slice(v))
+					}
 					vecs = append(vecs, v)
 				}
 			}
@@ -1289,10 +1375,29 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		stance = computeStanceSummary(ordered)
 	}
 
-	// --- Explicit-Domain Facets (with max 2 disjunctive refinements) ---
+	// --- Explicit-Domain & Query/Fuzzy-Scoped Facets (with max 2 disjunctive refinements) ---
 	var facets map[string]FacetResult
 	if len(req.Facets) > 0 {
-		facets, err = e.computeFacets(ctx, col, req.Facets, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, mode)
+		var matchedRecIDs []int64
+		needQueryScope := false
+		for _, fs := range req.Facets {
+			if strings.EqualFold(fs.Scope, "query") {
+				needQueryScope = true
+				break
+			}
+		}
+		if needQueryScope && (len(queries) > 0 || hasQueryMedia || req.SimilarTo != nil) {
+			seenRec := make(map[int64]bool, len(ordered))
+			matchedRecIDs = make([]int64, 0, len(ordered))
+			for _, c := range ordered {
+				if !seenRec[c.recordID] {
+					seenRec[c.recordID] = true
+					matchedRecIDs = append(matchedRecIDs, c.recordID)
+				}
+			}
+		}
+		queryTruncated := len(lexCands) >= candLimit || len(vecCands) >= candLimit
+		facets, err = e.computeFacets(ctx, col, req.Facets, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, mode, allowedRecIDs, matchedRecIDs, queryTruncated)
 		if err != nil {
 			return nil, fmt.Errorf("facets: %w", err)
 		}
@@ -2074,7 +2179,7 @@ func (e *Engine) searchSortedRecords(
 	}
 	var facets map[string]FacetResult
 	if len(req.Facets) > 0 {
-		facets, err = e.computeFacets(ctx, col, req.Facets, mandatoryFilter, rootFilter, req.Refinements, req.AsOf, "lexical")
+		facets, err = e.computeFacets(ctx, col, req.Facets, mandatoryFilter, rootFilter, req.Refinements, req.AsOf, "lexical", allowedRecIDs, nil, false)
 		if err != nil {
 			return nil, err
 		}
@@ -2100,12 +2205,15 @@ func (e *Engine) computeFacets(
 	refinements map[string][]string,
 	asOf *time.Time,
 	mode string,
+	allowedRecIDs []int64,
+	matchedRecIDs []int64,
+	queryTruncated bool,
 ) (map[string]FacetResult, error) {
 	out := make(map[string]FacetResult, len(specs))
 	disjCount := 0
-	domain := "filter_eligible"
+	defaultDomain := "filter_eligible"
 	if mode == "lexical" {
-		domain = "lexical_match"
+		defaultDomain = "lexical_match"
 	}
 
 	for _, fs := range specs {
@@ -2119,6 +2227,10 @@ func (e *Engine) computeFacets(
 		if !def.Facetable {
 			return nil, fmt.Errorf("%w: field %q is not facetable", ErrBadRequest, fs.Field)
 		}
+		scope := strings.ToLower(strings.TrimSpace(fs.Scope))
+		if scope != "" && scope != "filter" && scope != "query" {
+			return nil, fmt.Errorf("%w: unsupported facet scope %q (expected filter or query)", ErrBadRequest, fs.Scope)
+		}
 		skipField := ""
 		if fs.Disjunctive {
 			disjCount++
@@ -2131,34 +2243,78 @@ func (e *Engine) computeFacets(
 		if lim <= 0 {
 			lim = 10
 		}
+
+		domain := defaultDomain
+		useMatched := scope == "query" && matchedRecIDs != nil
+		// If disjunctive facet omits refinements for this field, keep filter-scoped counts when query candidates were already post-filtered.
+		if useMatched && fs.Disjunctive && len(refinements[fs.Field]) > 0 {
+			useMatched = false
+		}
+		if useMatched {
+			domain = "query_match"
+			if len(matchedRecIDs) == 0 {
+				out[fs.Field] = FacetResult{
+					Domain:    domain,
+					Exact:     true,
+					Truncated: false,
+					Buckets:   []FacetBucket{},
+				}
+				continue
+			}
+		}
+		if scope == "filter" {
+			domain = "filter_eligible"
+		}
+
 		compiled, err := filter.CompileScoped(col, mandatoryFilter, rootFilter, refinements, skipField, asOf, "r", "r", 1)
 		if err != nil {
 			return nil, err
 		}
+		extraWhere := ""
+		if allowedRecIDs != nil {
+			if len(allowedRecIDs) == 0 {
+				out[fs.Field] = FacetResult{
+					Domain:    domain,
+					Exact:     true,
+					Truncated: false,
+					Buckets:   []FacetBucket{},
+				}
+				continue
+			}
+			p := fmt.Sprintf("$%d", len(compiled.Args)+1)
+			compiled.Args = append(compiled.Args, allowedRecIDs)
+			extraWhere += fmt.Sprintf(" AND r.id = ANY(%s::bigint[])", p)
+		}
+		if useMatched {
+			p := fmt.Sprintf("$%d", len(compiled.Args)+1)
+			compiled.Args = append(compiled.Args, matchedRecIDs)
+			extraWhere += fmt.Sprintf(" AND r.id = ANY(%s::bigint[])", p)
+		}
+
 		var q string
 		if def.Type == "keyword[]" && def.Slot == "tags" {
 			q = fmt.Sprintf(`
 				SELECT val, count(*)::int FROM (
-					SELECT unnest(r.tags) AS val FROM %s r WHERE NOT r.deleted AND (%s) LIMIT 50000
-				) t GROUP BY val ORDER BY count(*) DESC, val ASC LIMIT %d`, col.RecordsTable(), compiled.SQL, lim+1)
+					SELECT unnest(r.tags) AS val FROM %s r WHERE NOT r.deleted AND (%s)%s LIMIT 50000
+				) t GROUP BY val ORDER BY count(*) DESC, val ASC LIMIT %d`, col.RecordsTable(), compiled.SQL, extraWhere, lim+1)
 		} else if def.Slot != "" {
 			q = fmt.Sprintf(`
 				SELECT r.%s::text AS val, count(*)::int
 				FROM %s r
-				WHERE NOT r.deleted AND r.%s IS NOT NULL AND (%s)
+				WHERE NOT r.deleted AND r.%s IS NOT NULL AND (%s)%s
 				GROUP BY r.%s
 				ORDER BY count(*) DESC, val ASC
-				LIMIT %d`, def.Slot, col.RecordsTable(), def.Slot, compiled.SQL, def.Slot, lim+1)
+				LIMIT %d`, def.Slot, col.RecordsTable(), def.Slot, compiled.SQL, extraWhere, def.Slot, lim+1)
 		} else {
 			p := fmt.Sprintf("$%d", len(compiled.Args)+1)
 			compiled.Args = append(compiled.Args, fs.Field)
 			q = fmt.Sprintf(`
 				SELECT (r.fields ->> %s) AS val, count(*)::int
 				FROM %s r
-				WHERE NOT r.deleted AND (r.fields ->> %s) IS NOT NULL AND (%s)
+				WHERE NOT r.deleted AND (r.fields ->> %s) IS NOT NULL AND (%s)%s
 				GROUP BY 1
 				ORDER BY count(*) DESC, val ASC
-				LIMIT %d`, p, col.RecordsTable(), p, compiled.SQL, lim+1)
+				LIMIT %d`, p, col.RecordsTable(), p, compiled.SQL, extraWhere, lim+1)
 		}
 
 		rows, err := e.Store.Pool.Query(ctx, q, compiled.Args...)
@@ -2183,7 +2339,7 @@ func (e *Engine) computeFacets(
 		rows.Close()
 		out[fs.Field] = FacetResult{
 			Domain:    domain,
-			Exact:     def.Type != "keyword[]",
+			Exact:     def.Type != "keyword[]" && (!useMatched || !queryTruncated),
 			Truncated: truncated,
 			Buckets:   buckets,
 		}

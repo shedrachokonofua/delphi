@@ -225,6 +225,7 @@ type FacetRequest struct {
 	Field       string `json:"field" minLength:"1"`
 	Limit       int    `json:"limit,omitempty" minimum:"1" maximum:"100" required:"false"`
 	Disjunctive bool   `json:"disjunctive,omitempty" required:"false"`
+	Scope       string `json:"scope,omitempty" enum:"filter,query" required:"false" doc:"Facet count scope: filter (default) or query (scoped to matching query candidates)."`
 }
 
 type GroupByRequest struct {
@@ -349,7 +350,7 @@ type FacetBucket struct {
 }
 
 type FacetResult struct {
-	Domain    string        `json:"domain" enum:"lexical_match,filter_eligible"`
+	Domain    string        `json:"domain" enum:"lexical_match,filter_eligible,query_match"`
 	Exact     bool          `json:"exact"`
 	Truncated bool          `json:"truncated"`
 	Buckets   []FacetBucket `json:"buckets" nullable:"false"`

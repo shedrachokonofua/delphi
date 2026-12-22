@@ -1020,76 +1020,18 @@ func (s *Service) replaceInferredLinksTx(ctx context.Context, tx pgx.Tx, srcColI
 	return nil
 }
 
-// replaceFieldTermsTx atomically syncs normalized field values & multivalued aliases into record_field_terms_cN.
+// replaceFieldTermsTx atomically syncs normalized field values & multivalued aliases into record_field_terms_cN
+// using the shared fuzzy.ExtractRecordTerms helper (single source of truth with online field reindex).
 func (s *Service) replaceFieldTermsTx(ctx context.Context, tx pgx.Tx, col *db.Collection, recordID int64, in UpsertInput) error {
-	type termRow struct {
-		field string
-		raw   string
-		norm  string
-		canon *string
-	}
-	seen := map[string]bool{}
-	var rows []termRow
-
-	addTerm := func(field, raw, canonID string, def db.FieldDef) {
-		field = strings.TrimSpace(field)
-		raw = strings.TrimSpace(raw)
-		if field == "" || raw == "" {
-			return
-		}
-		normVal := fuzzy.Normalize(raw, fuzzy.OptionsFromFieldDef(def))
-		if normVal == "" {
-			return
-		}
-		canonID = strings.TrimSpace(canonID)
-		key := field + "\x00" + normVal + "\x00" + canonID
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		var cp *string
-		if canonID != "" {
-			c := canonID
-			cp = &c
-		}
-		rows = append(rows, termRow{field: field, raw: raw, norm: normVal, canon: cp})
-	}
-
-	// 1. Explicit FieldTerms (supports multivalued aliases + per-alias canonical_id)
+	explicit := make([]fuzzy.TermInput, 0, len(in.FieldTerms))
 	for _, ft := range in.FieldTerms {
-		def := col.FieldSchema[ft.Field]
-		canon := ft.CanonicalID
-		if canon == "" && def.Fuzzy != nil && def.Fuzzy.CanonicalField != "" {
-			canon = in.Fields[def.Fuzzy.CanonicalField]
-		}
-		addTerm(ft.Field, ft.Value, canon, def)
+		explicit = append(explicit, fuzzy.TermInput{
+			Field:       ft.Field,
+			Value:       ft.Value,
+			CanonicalID: ft.CanonicalID,
+		})
 	}
-
-	// 2. Declared fuzzy-enabled fields from in.Fields (supports scalar string OR JSON string array)
-	for fname, def := range col.FieldSchema {
-		if !def.IsFuzzyEnabled() {
-			continue
-		}
-		canon := ""
-		if def.Fuzzy != nil && def.Fuzzy.CanonicalField != "" {
-			canon = in.Fields[def.Fuzzy.CanonicalField]
-		}
-		raw, ok := in.Fields[fname]
-		if !ok || strings.TrimSpace(raw) == "" {
-			continue
-		}
-		trimmed := strings.TrimSpace(raw)
-		if strings.HasPrefix(trimmed, "[") {
-			var arr []string
-			if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
-				for _, v := range arr {
-					addTerm(fname, v, canon, def)
-				}
-				continue
-			}
-		}
-		addTerm(fname, trimmed, canon, def)
-	}
+	rows := fuzzy.ExtractRecordTerms(col, in.Fields, explicit, nil)
 
 	// Always clear prior terms on update so removed aliases never linger
 	if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.FieldTermsTable()), recordID); err != nil {
@@ -1102,9 +1044,9 @@ func (s *Service) replaceFieldTermsTx(ctx context.Context, tx pgx.Tx, col *db.Co
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`
 			INSERT INTO %s (collection_id, record_id, field_name, raw_value, norm_value, canonical_id)
 			VALUES ($1, $2, $3, $4, $5, $6)`, col.FieldTermsTable()),
-			col.ID, recordID, r.field, r.raw, r.norm, r.canon,
+			col.ID, recordID, r.Field, r.RawValue, r.NormValue, r.CanonicalID,
 		); err != nil {
-			return fmt.Errorf("insert field term %s: %w", r.field, err)
+			return fmt.Errorf("insert field term %s: %w", r.Field, err)
 		}
 	}
 	return nil

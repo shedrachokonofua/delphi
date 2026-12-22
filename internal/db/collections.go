@@ -628,6 +628,14 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 }
 
 func (s *Store) GetCollection(ctx context.Context, name string) (*Collection, error) {
+	return s.getCollectionBy(ctx, `name = $1`, name)
+}
+
+func (s *Store) GetCollectionByID(ctx context.Context, id int) (*Collection, error) {
+	return s.getCollectionBy(ctx, `id = $1`, id)
+}
+
+func (s *Store) getCollectionBy(ctx context.Context, whereSQL string, arg any) (*Collection, error) {
 	var c Collection
 	var schemaRaw, profilesRaw, enrichRaw, synRaw []byte
 	var activeGen *int64
@@ -636,7 +644,7 @@ func (s *Store) GetCollection(ctx context.Context, name string) (*Collection, er
 		       source_epoch, epoch_seq, write_seq, last_reconciled_at,
 		       field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate,
 		       profile_version, active_generation, created_at, updated_at
-		FROM collections WHERE name = $1`, name,
+		FROM collections WHERE `+whereSQL, arg,
 	).Scan(
 		&c.ID, &c.Name, &c.TrustDomain, &c.Description, &c.EgressAllowed, &c.ValidTimeDefault,
 		&c.SourceEpoch, &c.EpochSeq, &c.WriteSeq, &c.LastReconciledAt,
@@ -766,7 +774,12 @@ func (s *Store) DeleteCollection(ctx context.Context, colName string) error {
 		return fmt.Errorf("drop collection partitions: %w", err)
 	}
 
-	_, _ = tx.Exec(ctx, `DELETE FROM public.collection_ingest_status WHERE collection_name = $1`, colName)
+	var hasIngestStatus bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('public.collection_ingest_status') IS NOT NULL`).Scan(&hasIngestStatus); err == nil && hasIngestStatus {
+		if _, err := tx.Exec(ctx, `DELETE FROM public.collection_ingest_status WHERE collection_name = $1`, colName); err != nil {
+			return fmt.Errorf("delete collection ingest status: %w", err)
+		}
+	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM collections WHERE id = $1`, colID); err != nil {
 		return fmt.Errorf("delete collection row: %w", err)

@@ -11,6 +11,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
 	"github.com/google/uuid"
+	"github.com/shedrachokonofua/delphi/internal/analytics"
 	"github.com/shedrachokonofua/delphi/internal/auth"
 	"github.com/shedrachokonofua/delphi/internal/contextasm"
 	"github.com/shedrachokonofua/delphi/internal/db"
@@ -146,6 +147,7 @@ type Server struct {
 	Eval        *eval.Service
 	LTR         *ltr.Service
 	Fuzzy       *fuzzy.Engine
+	Analytics   *analytics.Service
 	Recommend   *recommend.Engine
 	SQL         *sqlquery.Executor
 	EmbedModel  string
@@ -164,6 +166,9 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 	}
 	if s.Fuzzy == nil && s.Store != nil {
 		s.Fuzzy = fuzzy.NewEngine(s.Store, s.Metrics)
+	}
+	if s.Analytics == nil && s.Store != nil {
+		s.Analytics = analytics.NewService(s.Store)
 	}
 	if s.batchSem == nil {
 		n := s.BatchConc
@@ -1380,7 +1385,7 @@ func convertSearchRequest(b SearchRequest) (search.Request, error) {
 		req.Sort = append(req.Sort, search.SortSpec{Field: s.Field, Dir: s.Dir})
 	}
 	for _, f := range b.Facets {
-		req.Facets = append(req.Facets, search.FacetSpec{Field: f.Field, Limit: f.Limit, Disjunctive: f.Disjunctive})
+		req.Facets = append(req.Facets, search.FacetSpec{Field: f.Field, Limit: f.Limit, Disjunctive: f.Disjunctive, Scope: f.Scope})
 	}
 	if b.GroupBy != nil {
 		req.GroupBy = &search.GroupBySpec{Field: b.GroupBy.Field, MaxPerGroup: b.GroupBy.MaxPerGroup}

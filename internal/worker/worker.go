@@ -36,6 +36,11 @@ type LTRExecutor interface {
 	ExecuteLTRTrain(ctx context.Context, collectionID int, profileName string) error
 }
 
+// FieldReindexExecutor runs a resumable online field reindex job (wired from internal/fuzzy to avoid import cycles).
+type FieldReindexExecutor interface {
+	RunFieldReindex(ctx context.Context, colID int, runID uuid.UUID, fields []string, batchSize int) error
+}
+
 // EmbedInput represents one text or multimodal item submitted to /v1/embeddings.
 type EmbedInput struct {
 	Text         string
@@ -368,8 +373,9 @@ type Worker struct {
 	Store          *db.Store
 	Scheduler      *Scheduler
 	Judges         map[string]judge.Judge
-	EvalExec       EvalExecutor
-	LTRExec        LTRExecutor
+	EvalExec         EvalExecutor
+	LTRExec          LTRExecutor
+	FieldReindexExec FieldReindexExecutor
 	Enricher       Enricher
 	MediaFetcher   *media.Fetcher
 	EnrichSem      chan struct{}
@@ -513,6 +519,10 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	if job.jobKind == "ltr_train" {
 		_ = tx.Commit(ctx)
 		return true, w.processLTRTrainJob(ctx, job)
+	}
+	if job.jobKind == "reindex_fields" {
+		_ = tx.Commit(ctx)
+		return true, w.processReindexFieldsJob(ctx, job)
 	}
 
 	leasedCount := 1
@@ -1005,6 +1015,34 @@ func (w *Worker) processLTRTrainJob(ctx context.Context, job leasedJob) error {
 	}
 	_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
 	w.Metrics.IncWorkerJob("ltr_train", "ok")
+	return nil
+}
+
+func (w *Worker) processReindexFieldsJob(ctx context.Context, job leasedJob) error {
+	if w.FieldReindexExec == nil {
+		w.failJob(ctx, job.id, job.leaseToken, "field reindex executor not configured")
+		w.Metrics.IncWorkerJob("reindex_fields", "error")
+		return nil
+	}
+	var p struct {
+		RunID     string   `json:"run_id"`
+		Fields    []string `json:"fields"`
+		BatchSize int      `json:"batch_size"`
+	}
+	_ = json.Unmarshal(job.payloadRaw, &p)
+	runID, err := uuid.Parse(p.RunID)
+	if err != nil {
+		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		w.Metrics.IncWorkerJob("reindex_fields", "error")
+		return err
+	}
+	if err := w.FieldReindexExec.RunFieldReindex(ctx, job.collectionID, runID, p.Fields, p.BatchSize); err != nil {
+		w.failJob(ctx, job.id, job.leaseToken, err.Error())
+		w.Metrics.IncWorkerJob("reindex_fields", "error")
+		return err
+	}
+	_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+	w.Metrics.IncWorkerJob("reindex_fields", "ok")
 	return nil
 }
 

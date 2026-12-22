@@ -9,6 +9,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/shedrachokonofua/delphi/internal/analytics"
 	"github.com/shedrachokonofua/delphi/internal/auth"
 	"github.com/shedrachokonofua/delphi/internal/contextasm"
 	"github.com/shedrachokonofua/delphi/internal/db"
@@ -30,6 +31,47 @@ type ContextRequest struct {
 	IncludeParent    bool    `json:"include_parent,omitempty" required:"false"`
 	MaxParentDepth   int     `json:"max_parent_depth,omitempty" minimum:"1" maximum:"4" required:"false"`
 	MaxTokens        int     `json:"max_tokens,omitempty" minimum:"128" maximum:"32000" required:"false"`
+}
+
+type PackContextItemDTO struct {
+	RecordExternalID string  `json:"record_external_id" minLength:"1"`
+	ChunkID          *string `json:"chunk_id,omitempty"`
+	ExpandNeighbors  *int    `json:"expand_neighbors,omitempty" minimum:"0" maximum:"5"`
+	IncludeParent    *bool   `json:"include_parent,omitempty"`
+	MaxParentDepth   *int    `json:"max_parent_depth,omitempty" minimum:"1" maximum:"4"`
+}
+
+type PackContextRequest struct {
+	Items           []PackContextItemDTO `json:"items" minItems:"1" maxItems:"50"`
+	ExpandNeighbors int                  `json:"expand_neighbors,omitempty" minimum:"0" maximum:"5" required:"false"`
+	IncludeParent   bool                 `json:"include_parent,omitempty" required:"false"`
+	MaxParentDepth  int                  `json:"max_parent_depth,omitempty" minimum:"1" maximum:"4" required:"false"`
+	MaxTokens       int                  `json:"max_tokens,omitempty" minimum:"128" maximum:"32000" required:"false"`
+	Dedupe          *bool                `json:"dedupe,omitempty"`
+}
+
+type StartFieldReindexRequest struct {
+	Fields    []string `json:"fields,omitempty" maxItems:"64" doc:"Target declared field names to reindex (empty = all fuzzy-enabled fields)."`
+	BatchSize int      `json:"batch_size,omitempty" minimum:"10" maximum:"1000" required:"false" doc:"Records processed per keyset batch transaction (default 200)."`
+	Sync      bool     `json:"sync,omitempty" required:"false" doc:"Execute inline before returning (for small collections and verification)."`
+}
+
+type FieldReindexRunDTO struct {
+	RunID          string     `json:"run_id"`
+	Collection     string     `json:"collection"`
+	Fields         []string   `json:"fields" nullable:"false"`
+	Status         string     `json:"status" enum:"pending,running,completed,failed"`
+	LastRecordID   string     `json:"last_record_id"`
+	RecordsScanned string     `json:"records_scanned"`
+	RecordsUpdated string     `json:"records_updated"`
+	TermsWritten   string     `json:"terms_written"`
+	Error          string     `json:"error,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	CompletedAt    *time.Time `json:"completed_at,omitempty"`
+}
+
+type ListFieldReindexRunsResult struct {
+	Runs []FieldReindexRunDTO `json:"runs" nullable:"false"`
 }
 
 // --- Feedback & Eval DTOs ---
@@ -413,6 +455,53 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
 		return &struct{ Body contextasm.ContextResult }{Body: *res}, nil
+	})
+
+	// 1b. Batch Context Packing (deduplicated cross-hit chunks & ancestors in <=3 batched queries)
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "packContext",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/context/pack",
+		Summary:     "Batch pack context",
+		Description: "Assemble deduplicated parent and neighbor chunk context across up to 50 ranked search hits in a single roundtrip fitted to max_tokens.",
+		Tags:        []string{"Search"},
+	}, func(ctx context.Context, in *struct {
+		Col  string             `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body PackContextRequest `json:"body"`
+	}) (*struct{ Body contextasm.PackResult }, error) {
+		t0 := time.Now()
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		items := make([]contextasm.PackItemInput, 0, len(in.Body.Items))
+		for _, it := range in.Body.Items {
+			items = append(items, contextasm.PackItemInput{
+				RecordExternalID: it.RecordExternalID,
+				ChunkID:          it.ChunkID,
+				ExpandNeighbors:  it.ExpandNeighbors,
+				IncludeParent:    it.IncludeParent,
+				MaxParentDepth:   it.MaxParentDepth,
+			})
+		}
+		res, err := s.Context.Pack(ctx, col, contextasm.PackRequest{
+			Items:           items,
+			ExpandNeighbors: in.Body.ExpandNeighbors,
+			IncludeParent:   in.Body.IncludeParent,
+			MaxParentDepth:  in.Body.MaxParentDepth,
+			MaxTokens:       in.Body.MaxTokens,
+			Dedupe:          in.Body.Dedupe,
+			MandatoryFilter: dec.MandatoryFilter,
+		})
+		if err != nil {
+			s.Metrics.ObserveContextPack("error", 0, time.Since(t0))
+			if errors.Is(err, contextasm.ErrBadRequest) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		s.Metrics.ObserveContextPack("ok", res.DedupedChunks, time.Since(t0))
+		return &struct{ Body contextasm.PackResult }{Body: *res}, nil
 	})
 
 	// 2. Durable Feedback & Impressions
@@ -1361,6 +1450,132 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			},
 		}, nil
 	})
+
+	// 12. Search Quality & Zero-Hit Analytics (admin-only to protect cross-principal query privacy)
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "getCollectionAnalytics",
+		Method:      http.MethodGet,
+		Path:        "/v1/collections/{col}/analytics",
+		Summary:     "Get search quality analytics",
+		Description: "Return zero-hit rates, latency percentiles, degraded rates, low-score queries, top queries, and feedback summary for a collection.",
+		Tags:        []string{"Analytics"},
+	}, func(ctx context.Context, in *struct {
+		Col               string  `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		WindowHours       int     `query:"window_hours" minimum:"1" maximum:"2160" required:"false"`
+		Limit             int     `query:"limit" minimum:"1" maximum:"100" required:"false"`
+		LowScoreThreshold float64 `query:"low_score_threshold" minimum:"0" maximum:"100" required:"false"`
+	}) (*struct{ Body analytics.Report }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		if err != nil {
+			return nil, err
+		}
+		svc := s.Analytics
+		if svc == nil {
+			svc = analytics.NewService(s.Store)
+		}
+		rep, err := svc.GetAnalytics(ctx, col, analytics.QueryOptions{
+			WindowHours:       in.WindowHours,
+			Limit:             in.Limit,
+			LowScoreThreshold: in.LowScoreThreshold,
+		})
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body analytics.Report }{Body: *rep}, nil
+	})
+
+	// 13. Online Field Reindex Jobs (resumable keyset-batched rebuild of record_field_terms_cN)
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "startFieldReindex",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/fields/reindex",
+		Summary:     "Start online field reindex",
+		Description: "Rebuild normalized record_field_terms for newly enabled or updated fuzzy metadata fields in non-blocking keyset batches.",
+		Tags:        []string{"Fuzzy"},
+	}, func(ctx context.Context, in *struct {
+		Col  string                   `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body StartFieldReindexRequest `json:"body"`
+	}) (*struct{ Body FieldReindexRunDTO }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		if err != nil {
+			return nil, err
+		}
+		fe := s.Fuzzy
+		if fe == nil {
+			fe = fuzzy.NewEngine(s.Store, s.Metrics)
+		}
+		run, err := fe.EnqueueFieldReindex(ctx, col, in.Body.Fields, in.Body.BatchSize, in.Body.Sync)
+		if err != nil {
+			if errors.Is(err, fuzzy.ErrBadRequest) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body FieldReindexRunDTO }{Body: toFieldReindexRunDTO(run)}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "listFieldReindexRuns",
+		Method:      http.MethodGet,
+		Path:        "/v1/collections/{col}/fields/reindex",
+		Summary:     "List field reindex runs",
+		Description: "List recent online field reindex jobs and progress counters for a collection.",
+		Tags:        []string{"Fuzzy"},
+	}, func(ctx context.Context, in *struct {
+		Col   string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Limit int    `query:"limit" minimum:"1" maximum:"100" required:"false"`
+	}) (*struct{ Body ListFieldReindexRunsResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		if err != nil {
+			return nil, err
+		}
+		fe := s.Fuzzy
+		if fe == nil {
+			fe = fuzzy.NewEngine(s.Store, s.Metrics)
+		}
+		runs, err := fe.ListReindexRuns(ctx, col, in.Limit)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		out := make([]FieldReindexRunDTO, 0, len(runs))
+		for i := range runs {
+			out = append(out, toFieldReindexRunDTO(&runs[i]))
+		}
+		return &struct{ Body ListFieldReindexRunsResult }{Body: ListFieldReindexRunsResult{Runs: out}}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "getFieldReindexRun",
+		Method:      http.MethodGet,
+		Path:        "/v1/collections/{col}/fields/reindex/{run_id}",
+		Summary:     "Get field reindex run",
+		Description: "Fetch live checkpoint progress and counts for one online field reindex job.",
+		Tags:        []string{"Fuzzy"},
+	}, func(ctx context.Context, in *struct {
+		Col   string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		RunID string `path:"run_id"`
+	}) (*struct{ Body FieldReindexRunDTO }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		if err != nil {
+			return nil, err
+		}
+		rid, err := uuid.Parse(in.RunID)
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity("invalid run_id UUID")
+		}
+		fe := s.Fuzzy
+		if fe == nil {
+			fe = fuzzy.NewEngine(s.Store, s.Metrics)
+		}
+		run, err := fe.GetReindexRun(ctx, col, rid)
+		if errors.Is(err, fuzzy.ErrRunNotFound) {
+			return nil, huma.Error404NotFound("field reindex run not found")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body FieldReindexRunDTO }{Body: toFieldReindexRunDTO(run)}, nil
+	})
 }
 
 func toLTRModelDTO(m *ltr.Model) LTRModelDTO {
@@ -1454,6 +1669,26 @@ func toSQLSchemaResult(info sqlquery.SchemaInfo) SQLSchemaResult {
 		Collection: info.Collection,
 		Tables:     tables,
 		Examples:   examples,
+	}
+}
+
+func toFieldReindexRunDTO(r *fuzzy.ReindexRun) FieldReindexRunDTO {
+	fields := r.Fields
+	if fields == nil {
+		fields = []string{}
+	}
+	return FieldReindexRunDTO{
+		RunID:          r.ID.String(),
+		Collection:     r.Collection,
+		Fields:         fields,
+		Status:         r.Status,
+		LastRecordID:   strconv.FormatInt(r.LastRecordID, 10),
+		RecordsScanned: strconv.FormatInt(r.RecordsScanned, 10),
+		RecordsUpdated: strconv.FormatInt(r.RecordsUpdated, 10),
+		TermsWritten:   strconv.FormatInt(r.TermsWritten, 10),
+		Error:          r.Error,
+		CreatedAt:      r.CreatedAt,
+		CompletedAt:    r.CompletedAt,
 	}
 }
 

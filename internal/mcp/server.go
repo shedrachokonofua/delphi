@@ -369,6 +369,71 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		}, nil, nil
 	})
 
+	type packContextItem struct {
+		ExternalID      string `json:"external_id" jsonschema:"Record external_id to pack."`
+		ChunkID         string `json:"chunk_id,omitempty" jsonschema:"Optional center chunk_id."`
+		ExpandNeighbors *int   `json:"expand_neighbors,omitempty" jsonschema:"Optional per-item ±k neighbor override (0-5)."`
+		IncludeParent   *bool  `json:"include_parent,omitempty" jsonschema:"Optional per-item parent walk override."`
+		MaxParentDepth  *int   `json:"max_parent_depth,omitempty" jsonschema:"Optional per-item parent depth override (1-4)."`
+	}
+	type packContextInput struct {
+		Collection      string            `json:"collection" jsonschema:"Collection name."`
+		Items           []packContextItem `json:"items" jsonschema:"Ordered list of hits (record external_id + optional chunk_id) to pack (1-50)."`
+		SearchID        string            `json:"search_id,omitempty" jsonschema:"Optional search_id from prior search call (records agent context_open utility signal for LTR)."`
+		ExpandNeighbors int               `json:"expand_neighbors,omitempty" jsonschema:"Default adjacent chunks ±k to include (0-5, default 1)."`
+		IncludeParent   bool              `json:"include_parent,omitempty" jsonschema:"Default parent_external_id hierarchy walk (default false)."`
+		MaxParentDepth  int               `json:"max_parent_depth,omitempty" jsonschema:"Default max parent depth (1-4, default 2)."`
+		MaxTokens       int               `json:"max_tokens,omitempty" jsonschema:"Total token budget across all packed items (128-32000, default 3000)."`
+		Dedupe          *bool             `json:"dedupe,omitempty" jsonschema:"Deduplicate overlapping chunks and shared ancestors across hits (default true)."`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "pack_context",
+		Description: "Batch-assemble and deduplicate surrounding chunks and parent context for multiple ranked search hits in one roundtrip within a strict token budget.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in packContextInput) (*mcp.CallToolResult, any, error) {
+		col, err := store.GetCollection(ctx, in.Collection)
+		if err != nil {
+			return nil, nil, fmt.Errorf("collection %q: %w", in.Collection, err)
+		}
+		dec, err := resolveRead(ctx, col)
+		if err != nil {
+			return nil, nil, err
+		}
+		items := make([]contextasm.PackItemInput, 0, len(in.Items))
+		for _, it := range in.Items {
+			var cid *string
+			if it.ChunkID != "" {
+				c := it.ChunkID
+				cid = &c
+			}
+			items = append(items, contextasm.PackItemInput{
+				RecordExternalID: it.ExternalID,
+				ChunkID:          cid,
+				ExpandNeighbors:  it.ExpandNeighbors,
+				IncludeParent:    it.IncludeParent,
+				MaxParentDepth:   it.MaxParentDepth,
+			})
+		}
+		res, err := ctxAsm.Pack(ctx, col, contextasm.PackRequest{
+			Items:           items,
+			ExpandNeighbors: in.ExpandNeighbors,
+			IncludeParent:   in.IncludeParent,
+			MaxParentDepth:  in.MaxParentDepth,
+			MaxTokens:       in.MaxTokens,
+			Dedupe:          in.Dedupe,
+			MandatoryFilter: dec.MandatoryFilter,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, it := range res.Items {
+			recordContextOpen(ctx, col.ID, in.SearchID, it.RecordExternalID)
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
 	type sqlSchemaInput struct {
 		Collection string `json:"collection,omitempty" jsonschema:"Optional collection name for single-collection SQL schema; omit to inspect cross-collection SQL schema across all readable collections."`
 	}

@@ -38,6 +38,8 @@ type Config struct {
 	NATSTLSCACert         string
 	NATSIngestEnabled     bool
 	NATSIngestConcurrency int
+	CacheKVEnabled        bool
+	CacheKVReplicas       int
 	// NATSControlEnabled runs the serial DELPHI_CONTROL consumer (collection control + fenced reconcile
 	// from pg_delphi). Opt-in: it creates a new stream and lets NATS publishers create collections.
 	NATSControlEnabled bool
@@ -83,6 +85,8 @@ func LoadFromEnv() Config {
 		NATSIngestEnabled:     envBool("DELPHI_NATS_INGEST_ENABLED", true),
 		NATSControlEnabled:    envBool("DELPHI_NATS_CONTROL_ENABLED", false),
 		NATSIngestConcurrency: clampInt(envInt("DELPHI_NATS_INGEST_CONCURRENCY", 8), 1, 64),
+		CacheKVEnabled:        envBool("DELPHI_CACHE_KV_ENABLED", true),
+		CacheKVReplicas:       clampInt(envInt("DELPHI_CACHE_KV_REPLICAS", 1), 1, 5),
 		AdminSubjects:    map[string]bool{},
 		AllowInsecureDev: envBool("DELPHI_INSECURE_DEV_AUTH", false),
 		WorkerEnabled:        envBool("DELPHI_WORKER_ENABLED", true),

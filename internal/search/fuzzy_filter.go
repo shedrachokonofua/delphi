@@ -270,7 +270,7 @@ func (e *Engine) searchFuzzyOnlyRecords(
 
 	var facets map[string]FacetResult
 	if len(req.Facets) > 0 {
-		facets, err = e.computeFacets(ctx, col, req.Facets, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, "lexical")
+		facets, err = e.computeFacets(ctx, col, req.Facets, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, "lexical", allowedIDs, allowedIDs, false)
 		if err != nil {
 			return nil, err
 		}

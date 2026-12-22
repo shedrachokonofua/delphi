@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/shedrachokonofua/delphi/internal/analytics"
 	"github.com/shedrachokonofua/delphi/internal/api"
 	"github.com/shedrachokonofua/delphi/internal/auth"
 	"github.com/shedrachokonofua/delphi/internal/config"
@@ -148,11 +149,42 @@ func main() {
 			}
 		}
 	}
+	analyticsRec := analytics.NewRecorder(store, reg, 4096)
+	defer analyticsRec.Close()
+	analyticsSvc := analytics.NewService(store)
+
 	eng := search.NewEngine(store, sched, localJudge, decisionJudge, geminiJudge, jevJudge)
 	eng.Metrics = reg
 	eng.MediaFetcher = mediaFetcher
 	eng.LTR = ltrSvc
 	eng.Fuzzy = fuzzyEng
+	eng.Analytics = analyticsRec
+
+	if cfg.CacheKVEnabled {
+		if np, ok := pub.(*events.NATSPublisher); ok && np.Conn() != nil {
+			kvCtx, kvCancel := context.WithTimeout(ctx, 5*time.Second)
+			if l2, err := search.NewNATSJetStreamL2(kvCtx, np.Conn(), "delphi_embed_cache", 15*time.Minute, 16*1024*1024, cfg.CacheKVReplicas, logger); err != nil {
+				logger.Warn("nats jetstream embed L2 cache disabled; falling back to L1 only", "err", err)
+			} else {
+				eng.EmbedL2 = l2
+				defer l2.Close()
+			}
+			if l2, err := search.NewNATSJetStreamL2(kvCtx, np.Conn(), "delphi_route_cache", 10*time.Minute, 4*1024*1024, cfg.CacheKVReplicas, logger); err != nil {
+				logger.Warn("nats jetstream route L2 cache disabled; falling back to L1 only", "err", err)
+			} else {
+				eng.RouteL2 = l2
+				defer l2.Close()
+			}
+			kvCancel()
+			if eng.EmbedL2 != nil || eng.RouteL2 != nil {
+				logger.Info("nats jetstream L2 search caches enabled",
+					"embed_l2", eng.EmbedL2 != nil,
+					"route_l2", eng.RouteL2 != nil,
+					"replicas", cfg.CacheKVReplicas,
+				)
+			}
+		}
+	}
 	ctxAsm := contextasm.New(store)
 	evalSvc := eval.NewService(store, eng)
 	recEng := recommend.NewEngine(store, localJudge, decisionJudge, geminiJudge, jevJudge)
@@ -172,6 +204,7 @@ func main() {
 		}
 		w.EvalExec = evalSvc
 		w.LTRExec = ltrSvc
+		w.FieldReindexExec = fuzzyEng
 		w.Enricher = enricher
 		w.MediaFetcher = mediaFetcher
 		if cfg.EnrichConcurrency > 0 {
@@ -199,6 +232,7 @@ func main() {
 		Eval:        evalSvc,
 		LTR:         ltrSvc,
 		Fuzzy:       fuzzyEng,
+		Analytics:   analyticsSvc,
 		Recommend:   recEng,
 		SQL:         sqlExec,
 		EmbedModel:  cfg.EmbedModelID,

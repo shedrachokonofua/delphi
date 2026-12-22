@@ -25,3 +25,6 @@ var Migration0007SQL string
 
 //go:embed 0008_improvements.sql
 var Migration0008SQL string
+
+//go:embed 0009_context_facets_analytics_reindex.sql
+var Migration0009SQL string

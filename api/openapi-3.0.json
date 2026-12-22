@@ -156,6 +156,33 @@
         ],
         "type": "object"
       },
+      "Bucket": {
+        "additionalProperties": false,
+        "properties": {
+          "avg_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "zero_hit_count": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key",
+          "count",
+          "zero_hit_count",
+          "avg_ms"
+        ],
+        "type": "object"
+      },
       "ChunkItem": {
         "additionalProperties": false,
         "properties": {
@@ -1093,6 +1120,14 @@
             "maximum": 100,
             "minimum": 1,
             "type": "integer"
+          },
+          "scope": {
+            "description": "Facet count scope: filter (default) or query (scoped to matching query candidates).",
+            "enum": [
+              "filter",
+              "query"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -1112,7 +1147,8 @@
           "domain": {
             "enum": [
               "lexical_match",
-              "filter_eligible"
+              "filter_eligible",
+              "query_match"
             ],
             "type": "string"
           },
@@ -1408,6 +1444,44 @@
         },
         "required": [
           "recorded"
+        ],
+        "type": "object"
+      },
+      "FeedbackSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "cites": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "clicks": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "context_opens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "impressions": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "thumbs_down": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "thumbs_up": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "impressions",
+          "clicks",
+          "cites",
+          "context_opens",
+          "thumbs_up",
+          "thumbs_down"
         ],
         "type": "object"
       },
@@ -1729,6 +1803,74 @@
           "matches",
           "total_candidates",
           "timing_ms"
+        ],
+        "type": "object"
+      },
+      "FieldReindexRunDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/FieldReindexRunDTO.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "completed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "last_record_id": {
+            "type": "string"
+          },
+          "records_scanned": {
+            "type": "string"
+          },
+          "records_updated": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "terms_written": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "collection",
+          "fields",
+          "status",
+          "last_record_id",
+          "records_scanned",
+          "records_updated",
+          "terms_written",
+          "created_at"
         ],
         "type": "object"
       },
@@ -2431,6 +2573,28 @@
         ],
         "type": "object"
       },
+      "ListFieldReindexRunsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ListFieldReindexRunsResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/FieldReindexRunDTO"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "runs"
+        ],
+        "type": "object"
+      },
       "ListGenerationsResult": {
         "additionalProperties": false,
         "properties": {
@@ -2614,6 +2778,179 @@
         ],
         "type": "object"
       },
+      "PackContextItemDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "chunk_id": {
+            "type": "string"
+          },
+          "expand_neighbors": {
+            "format": "int64",
+            "maximum": 5,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "include_parent": {
+            "type": "boolean"
+          },
+          "max_parent_depth": {
+            "format": "int64",
+            "maximum": 4,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "record_external_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "record_external_id"
+        ],
+        "type": "object"
+      },
+      "PackContextRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/PackContextRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "dedupe": {
+            "type": "boolean"
+          },
+          "expand_neighbors": {
+            "format": "int64",
+            "maximum": 5,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "include_parent": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PackContextItemDTO"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "nullable": true,
+            "type": "array"
+          },
+          "max_parent_depth": {
+            "format": "int64",
+            "maximum": 4,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_tokens": {
+            "format": "int64",
+            "maximum": 32000,
+            "minimum": 128,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "PackResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/PackResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "deduped_ancestors": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "deduped_chunks": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PackedItem"
+            },
+            "type": "array"
+          },
+          "skipped_records": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "timing_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "collection",
+          "items",
+          "total_tokens",
+          "deduped_chunks",
+          "deduped_ancestors",
+          "skipped_records",
+          "truncated",
+          "timing_ms"
+        ],
+        "type": "object"
+      },
+      "PackedItem": {
+        "additionalProperties": false,
+        "properties": {
+          "ancestors": {
+            "items": {
+              "$ref": "#/components/schemas/AncestorItem"
+            },
+            "type": "array"
+          },
+          "chunks": {
+            "items": {
+              "$ref": "#/components/schemas/ChunkItem"
+            },
+            "type": "array"
+          },
+          "record_external_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "used_tokens": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "record_external_id",
+          "ancestors",
+          "chunks",
+          "used_tokens",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "QueryMediaInput": {
         "additionalProperties": false,
         "properties": {
@@ -2700,6 +3037,42 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "QueryStat": {
+        "additionalProperties": false,
+        "properties": {
+          "avg_latency_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "avg_top_score": {
+            "format": "double",
+            "type": "number"
+          },
+          "count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "zero_hit_count": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "query",
+          "count",
+          "zero_hit_count",
+          "avg_latency_ms",
+          "last_seen"
+        ],
         "type": "object"
       },
       "RecommendRequest": {
@@ -3321,6 +3694,131 @@
           "redriven",
           "skipped",
           "remaining"
+        ],
+        "type": "object"
+      },
+      "Report": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/Report.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "avg_hit_count": {
+            "format": "double",
+            "type": "number"
+          },
+          "by_mode": {
+            "items": {
+              "$ref": "#/components/schemas/Bucket"
+            },
+            "type": "array"
+          },
+          "by_outcome": {
+            "items": {
+              "$ref": "#/components/schemas/Bucket"
+            },
+            "type": "array"
+          },
+          "by_profile": {
+            "items": {
+              "$ref": "#/components/schemas/Bucket"
+            },
+            "type": "array"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "degraded_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "degraded_rate": {
+            "format": "double",
+            "type": "number"
+          },
+          "feedback": {
+            "$ref": "#/components/schemas/FeedbackSummary"
+          },
+          "fuzzy_filter_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "fuzzy_filter_rate": {
+            "format": "double",
+            "type": "number"
+          },
+          "p50_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "p95_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "p99_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "top_low_score_queries": {
+            "items": {
+              "$ref": "#/components/schemas/QueryStat"
+            },
+            "type": "array"
+          },
+          "top_queries": {
+            "items": {
+              "$ref": "#/components/schemas/QueryStat"
+            },
+            "type": "array"
+          },
+          "top_zero_hit_queries": {
+            "items": {
+              "$ref": "#/components/schemas/QueryStat"
+            },
+            "type": "array"
+          },
+          "total_searches": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "window_hours": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "zero_hit_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "zero_hit_rate": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "collection",
+          "window_hours",
+          "total_searches",
+          "zero_hit_count",
+          "zero_hit_rate",
+          "degraded_count",
+          "degraded_rate",
+          "fuzzy_filter_count",
+          "fuzzy_filter_rate",
+          "avg_hit_count",
+          "p50_ms",
+          "p95_ms",
+          "p99_ms",
+          "by_mode",
+          "by_outcome",
+          "by_profile",
+          "top_zero_hit_queries",
+          "top_low_score_queries",
+          "top_queries",
+          "feedback"
         ],
         "type": "object"
       },
@@ -4093,6 +4591,39 @@
         ],
         "type": "object"
       },
+      "StartFieldReindexRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/StartFieldReindexRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "batch_size": {
+            "description": "Records processed per keyset batch transaction (default 200).",
+            "format": "int64",
+            "maximum": 1000,
+            "minimum": 10,
+            "type": "integer"
+          },
+          "fields": {
+            "description": "Target declared field names to reindex (empty = all fuzzy-enabled fields).",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "nullable": true,
+            "type": "array"
+          },
+          "sync": {
+            "description": "Execute inline before returning (for small collections and verification).",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "StatsResult": {
         "additionalProperties": false,
         "properties": {
@@ -4675,6 +5206,92 @@
         ]
       }
     },
+    "/v1/collections/{col}/analytics": {
+      "get": {
+        "description": "Return zero-hit rates, latency percentiles, degraded rates, low-score queries, top queries, and feedback summary for a collection.",
+        "operationId": "getCollectionAnalytics",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "window_hours",
+            "schema": {
+              "format": "int64",
+              "maximum": 2160,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "format": "int64",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "low_score_threshold",
+            "schema": {
+              "format": "double",
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get search quality analytics",
+        "tags": [
+          "Analytics"
+        ]
+      }
+    },
     "/v1/collections/{col}/context": {
       "post": {
         "description": "Assemble tree-aware parent and neighbor chunk context fitted to max_tokens.",
@@ -4733,6 +5350,69 @@
           }
         },
         "summary": "Assemble context",
+        "tags": [
+          "Search"
+        ]
+      }
+    },
+    "/v1/collections/{col}/context/pack": {
+      "post": {
+        "description": "Assemble deduplicated parent and neighbor chunk context across up to 50 ranked search hits in a single roundtrip fitted to max_tokens.",
+        "operationId": "packContext",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PackContextRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Batch pack context",
         "tags": [
           "Search"
         ]
@@ -5180,6 +5860,192 @@
         "summary": "Get eval run",
         "tags": [
           "Eval \u0026 Feedback"
+        ]
+      }
+    },
+    "/v1/collections/{col}/fields/reindex": {
+      "get": {
+        "description": "List recent online field reindex jobs and progress counters for a collection.",
+        "operationId": "listFieldReindexRuns",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "format": "int64",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListFieldReindexRunsResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List field reindex runs",
+        "tags": [
+          "Fuzzy"
+        ]
+      },
+      "post": {
+        "description": "Rebuild normalized record_field_terms for newly enabled or updated fuzzy metadata fields in non-blocking keyset batches.",
+        "operationId": "startFieldReindex",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartFieldReindexRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FieldReindexRunDTO"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Start online field reindex",
+        "tags": [
+          "Fuzzy"
+        ]
+      }
+    },
+    "/v1/collections/{col}/fields/reindex/{run_id}": {
+      "get": {
+        "description": "Fetch live checkpoint progress and counts for one online field reindex job.",
+        "operationId": "getFieldReindexRun",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FieldReindexRunDTO"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get field reindex run",
+        "tags": [
+          "Fuzzy"
         ]
       }
     },

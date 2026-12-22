@@ -32,7 +32,7 @@ var (
 	ingestLagBuckets       = []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300}
 	fuzzySimBuckets        = []float64{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0}
 
-	knownJobKinds    = []string{"embed", "tag", "eval"}
+	knownJobKinds    = []string{"embed", "tag", "eval", "reindex_fields"}
 	knownJobStatuses = []string{"pending", "processing", "failed"}
 )
 
@@ -327,8 +327,11 @@ type Registry struct {
 	natsIngest      *counterVec
 	natsIngestLag   *histogramVec
 	natsDLQ         *counterVec
-	reconcileItems  *counterVec
-	ttlSweptRecords *counterVec
+	reconcileItems           *counterVec
+	ttlSweptRecords          *counterVec
+	contextPackDuration      *histogramVec
+	contextPackDedupedChunks atomic.Uint64
+	analyticsDropped         atomic.Uint64
 
 	labelMu    sync.RWMutex
 	knownLabel map[string]map[string]struct{}
@@ -450,6 +453,12 @@ func NewRegistry(src DBStatsSource) *Registry {
 			"delphi_ttl_swept_records_total",
 			"Total expired records soft-deleted by the valid_until background TTL sweeper grouped by collection.",
 			"collection",
+		),
+		contextPackDuration: newHistogramVec(
+			"delphi_context_pack_duration_seconds",
+			"Batch context packing latency in seconds.",
+			defaultDurationBuckets,
+			"status",
 		),
 		knownLabel:   make(map[string]map[string]struct{}),
 		knownProfile: make(map[string]struct{}),
@@ -586,6 +595,15 @@ func (r *Registry) ObserveSearch(profile string, reranked bool, status string, d
 
 // IncSearchCache records one search cache hit or miss (`embed` or `route`).
 func (r *Registry) IncSearchCache(cache string, hit bool) {
+	if hit {
+		r.IncSearchCacheTier(cache, "hit")
+		return
+	}
+	r.IncSearchCacheTier(cache, "miss")
+}
+
+// IncSearchCacheTier records a search cache lookup outcome (`hit`, `l2_hit`, or `miss`).
+func (r *Registry) IncSearchCacheTier(cache, result string) {
 	if r == nil {
 		return
 	}
@@ -594,11 +612,12 @@ func (r *Registry) IncSearchCache(cache string, hit bool) {
 	default:
 		cache = "other"
 	}
-	res := "miss"
-	if hit {
-		res = "hit"
+	switch result {
+	case "hit", "l2_hit", "miss":
+	default:
+		result = "miss"
 	}
-	r.searchCache.inc(cache, res)
+	r.searchCache.inc(cache, result)
 }
 
 // ObserveJudge records one judge invocation's outcome and duration.
@@ -652,13 +671,13 @@ func (r *Registry) SQLROFallbackCount() uint64 {
 	return r.sqlROFallback.Load()
 }
 
-// IncWorkerJob records one background worker job completion (`embed`, `tag`, `eval`).
+// IncWorkerJob records one background worker job completion (`embed`, `tag`, `eval`, `reindex_fields`).
 func (r *Registry) IncWorkerJob(kind, status string) {
 	if r == nil {
 		return
 	}
 	switch kind {
-	case "embed", "tag", "eval":
+	case "embed", "tag", "eval", "reindex_fields":
 	default:
 		kind = "other"
 	}
@@ -666,6 +685,28 @@ func (r *Registry) IncWorkerJob(kind, status string) {
 		status = "error"
 	}
 	r.workerJobs.inc(kind, status)
+}
+
+// ObserveContextPack records batch context packing latency and deduplicated chunk savings.
+func (r *Registry) ObserveContextPack(status string, dedupedChunks int, dur time.Duration) {
+	if r == nil {
+		return
+	}
+	if status != "ok" && status != "error" {
+		status = "error"
+	}
+	r.contextPackDuration.observe(dur.Seconds(), status)
+	if dedupedChunks > 0 {
+		r.contextPackDedupedChunks.Add(uint64(dedupedChunks))
+	}
+}
+
+// IncAnalyticsDropped records a search analytics log event dropped due to a saturated async buffer.
+func (r *Registry) IncAnalyticsDropped() {
+	if r == nil {
+		return
+	}
+	r.analyticsDropped.Add(1)
 }
 
 // ObserveFuzzy records latency, candidate count, match quality, and fallback behavior for field-scoped fuzzy matching.
@@ -732,6 +773,17 @@ func (r *Registry) Render(ctx context.Context) []byte {
 	r.natsDLQ.writePrometheus(&buf)
 	r.reconcileItems.writePrometheus(&buf)
 	r.ttlSweptRecords.writePrometheus(&buf)
+	r.contextPackDuration.writePrometheus(&buf)
+
+	writeHeader(&buf, "delphi_context_pack_deduped_chunks_total", "Total overlapping chunks deduplicated by batch context packing.", "counter")
+	buf.WriteString("delphi_context_pack_deduped_chunks_total ")
+	buf.WriteString(strconv.FormatUint(r.contextPackDedupedChunks.Load(), 10))
+	buf.WriteByte('\n')
+
+	writeHeader(&buf, "delphi_analytics_dropped_total", "Total search analytics log events dropped because the async ring buffer was full.", "counter")
+	buf.WriteString("delphi_analytics_dropped_total ")
+	buf.WriteString(strconv.FormatUint(r.analyticsDropped.Load(), 10))
+	buf.WriteByte('\n')
 
 	if r.dbSource != nil {
 		cols, jobs, ok := r.cachedDBCounts(ctx)
@@ -957,6 +1009,23 @@ func NormalizeRoute(path string) string {
 	case "context":
 		if len(parts) == 2 {
 			return "/v1/collections/{col}/context"
+		}
+		if len(parts) == 3 && parts[2] == "pack" {
+			return "/v1/collections/{col}/context/pack"
+		}
+	case "analytics":
+		if len(parts) == 2 {
+			return "/v1/collections/{col}/analytics"
+		}
+	case "fields":
+		if len(parts) == 3 && parts[2] == "reindex" {
+			return "/v1/collections/{col}/fields/reindex"
+		}
+		if len(parts) == 4 && parts[2] == "reindex" {
+			return "/v1/collections/{col}/fields/reindex/{run_id}"
+		}
+		if len(parts) == 4 && parts[3] == "match" {
+			return "/v1/collections/{col}/fields/{field}/match"
 		}
 	case "recommend":
 		if len(parts) == 2 {
