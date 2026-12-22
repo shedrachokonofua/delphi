@@ -118,6 +118,9 @@ func main() {
 
 	// Single AI gateway: ALL local & external model calls pass through LiteLLM using one virtual key!
 	embedder := worker.NewLiteLLMEmbedder(cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey)
+	embedder.DirectBaseURL = cfg.EmbedDirectBaseURL
+	embedder.DirectModels = cfg.EmbedDirectModels
+	embedder.EncodingFormat = cfg.EmbedEncodingFormat
 	sched := worker.NewScheduler(embedder)
 	mediaFetcher := media.NewFetcher(cfg.MediaAllowedPrefixes, cfg.MediaMaxBytes, cfg.MediaAuthBearer)
 	enricher := worker.NewLiteLLMEnricher(cfg.LiteLLMBaseURL, cfg.LiteLLMAPIKey, "", "")

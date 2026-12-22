@@ -20,8 +20,11 @@ type Config struct {
 	DatabaseURL         string
 	ReadOnlyDatabaseURL string
 	DBMaxConns          int32
-	LiteLLMBaseURL   string
-	LiteLLMAPIKey    string
+	LiteLLMBaseURL      string
+	LiteLLMAPIKey       string
+	EmbedDirectBaseURL  string            // optional direct TEI/llama-swap URL for text-only bulk embeddings
+	EmbedDirectModels   map[string]string // litellm alias -> upstream model id (e.g. aether/qwen3-embedding-0.6b -> qwen3-embedding-0.6b)
+	EmbedEncodingFormat string            // optional "float" | "base64" (base64 cuts payload 4x)
 	EmbedModel          string
 	EmbedModelID        string
 	RerankModel         string
@@ -69,9 +72,12 @@ func LoadFromEnv() Config {
 		DatabaseURL:         envOr("DELPHI_DATABASE_URL", "postgres://delphi:delphi@127.0.0.1:5432/delphi?sslmode=disable"),
 		ReadOnlyDatabaseURL: strings.TrimSpace(os.Getenv("DELPHI_READONLY_DATABASE_URL")),
 		DBMaxConns:          int32(envInt("DELPHI_DB_MAX_CONNS", 16)),
-		LiteLLMBaseURL:   strings.TrimRight(envOr("DELPHI_LITELLM_BASE_URL", "http://localhost:4000"), "/"),
-		LiteLLMAPIKey:    os.Getenv("DELPHI_LITELLM_API_KEY"),
-		EmbedModel:       envOr("DELPHI_EMBED_MODEL", "qwen3-embedding:0.6b"),
+		LiteLLMBaseURL:      strings.TrimRight(envOr("DELPHI_LITELLM_BASE_URL", "http://localhost:4000"), "/"),
+		LiteLLMAPIKey:       os.Getenv("DELPHI_LITELLM_API_KEY"),
+		EmbedDirectBaseURL:  strings.TrimRight(strings.TrimSpace(os.Getenv("DELPHI_EMBED_DIRECT_BASE_URL")), "/"),
+		EmbedDirectModels:   parseKeyValMap(os.Getenv("DELPHI_EMBED_DIRECT_MODELS")),
+		EmbedEncodingFormat: strings.TrimSpace(os.Getenv("DELPHI_EMBED_ENCODING_FORMAT")),
+		EmbedModel:          envOr("DELPHI_EMBED_MODEL", "qwen3-embedding:0.6b"),
 		EmbedModelID:     envOr("DELPHI_EMBED_MODEL_ID", "qwen3-0.6b-q8-1024d-v1"),
 		RerankModel:      envOr("DELPHI_RERANK_MODEL", "qwen3-reranker-4b"),
 		VisionModel:      envOr("DELPHI_VISION_MODEL", "qwen3.8-flash-next"),
@@ -212,4 +218,33 @@ func envDuration(k string, def time.Duration) time.Duration {
 		return def
 	}
 	return d
+}
+
+// parseKeyValMap parses comma-separated "k=v,k2=v2" pairs (if "=v" is omitted, maps k -> k).
+func parseKeyValMap(raw string) map[string]string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if !ok || strings.TrimSpace(v) == "" {
+			out[k] = k
+		} else {
+			out[k] = strings.TrimSpace(v)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

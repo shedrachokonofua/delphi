@@ -3,10 +3,13 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -66,10 +69,15 @@ type MultimodalEmbedder interface {
 }
 
 // LiteLLMEmbedder calls OpenAI-compatible /v1/embeddings (LiteLLM -> llama-swap qwen3-embedding:0.6b).
+// When DirectBaseURL and DirectModels are set, text-only requests for listed aliases bypass LiteLLM
+// directly to the local TEI/llama-swap endpoint (avoiding Python float-JSON & spend-log bottlenecks).
 type LiteLLMEmbedder struct {
-	BaseURL string
-	APIKey  string
-	Client  *http.Client
+	BaseURL        string
+	APIKey         string
+	DirectBaseURL  string
+	DirectModels   map[string]string
+	EncodingFormat string
+	Client         *http.Client
 }
 
 func NewLiteLLMEmbedder(baseURL, apiKey string) *LiteLLMEmbedder {
@@ -81,24 +89,45 @@ func NewLiteLLMEmbedder(baseURL, apiKey string) *LiteLLMEmbedder {
 }
 
 const (
-	embedSubBatchMaxItems = 16
-	embedSubBatchMaxChars = 16000
-	embedSingleMaxChars   = 24000
-	embedMinTruncateChars = 512
+	embedSubBatchMaxItems       = 16
+	embedDirectSubBatchMaxItems = 32
+	embedSubBatchMaxChars       = 16000
+	embedDirectSubBatchMaxChars = 32000
+	embedSingleMaxChars         = 24000
+	embedMinTruncateChars       = 512
 )
+
+func (e *LiteLLMEmbedder) resolveEndpoint(model string, hasMM bool) (baseURL, apiKey, targetModel string, isDirect bool) {
+	if !hasMM && e.DirectBaseURL != "" && len(e.DirectModels) > 0 {
+		if upstream, ok := e.DirectModels[model]; ok {
+			if upstream == "" {
+				upstream = model
+			}
+			return e.DirectBaseURL, "", upstream, true
+		}
+	}
+	return e.BaseURL, e.APIKey, model, false
+}
 
 func (e *LiteLLMEmbedder) Embed(ctx context.Context, model string, inputs []string) ([][]float32, error) {
 	if len(inputs) == 0 {
 		return nil, nil
 	}
+	_, _, _, direct := e.resolveEndpoint(model, false)
+	maxItems := embedSubBatchMaxItems
+	maxChars := embedSubBatchMaxChars
+	if direct {
+		maxItems = embedDirectSubBatchMaxItems
+		maxChars = embedDirectSubBatchMaxChars
+	}
 	out := make([][]float32, len(inputs))
 	for start := 0; start < len(inputs); {
 		end := start
 		chars := 0
-		sub := make([]string, 0, embedSubBatchMaxItems)
-		for end < len(inputs) && len(sub) < embedSubBatchMaxItems {
+		sub := make([]string, 0, maxItems)
+		for end < len(inputs) && len(sub) < maxItems {
 			txt := truncateUTF8(inputs[end], embedSingleMaxChars)
-			if len(sub) > 0 && chars+len(txt) > embedSubBatchMaxChars {
+			if len(sub) > 0 && chars+len(txt) > maxChars {
 				break
 			}
 			sub = append(sub, txt)
@@ -214,7 +243,7 @@ func (e *LiteLLMEmbedder) EmbedMultimodal(ctx context.Context, model string, inp
 			}
 			wire[i] = item
 		}
-		vecs, err := e.embedBatchRaw(ctx, model, wire)
+		vecs, err := e.embedBatchRaw(ctx, model, wire, true)
 		if err != nil {
 			return nil, err
 		}
@@ -230,21 +259,26 @@ func (e *LiteLLMEmbedder) embedBatch(ctx context.Context, model string, inputs [
 	for i, s := range inputs {
 		wire[i] = s
 	}
-	return e.embedBatchRaw(ctx, model, wire)
+	return e.embedBatchRaw(ctx, model, wire, false)
 }
 
-func (e *LiteLLMEmbedder) embedBatchRaw(ctx context.Context, model string, inputs []any) ([][]float32, error) {
-	body, _ := json.Marshal(map[string]any{
-		"model": model,
+func (e *LiteLLMEmbedder) embedBatchRaw(ctx context.Context, model string, inputs []any, hasMM bool) ([][]float32, error) {
+	baseURL, apiKey, targetModel, _ := e.resolveEndpoint(model, hasMM)
+	payload := map[string]any{
+		"model": targetModel,
 		"input": inputs,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.BaseURL+"/v1/embeddings", bytes.NewReader(body))
+	}
+	if e.EncodingFormat != "" && !hasMM {
+		payload["encoding_format"] = e.EncodingFormat
+	}
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/embeddings", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if e.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+e.APIKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	resp, err := e.Client.Do(req)
 	if err != nil {
@@ -257,8 +291,8 @@ func (e *LiteLLMEmbedder) embedBatchRaw(ctx context.Context, model string, input
 	}
 	var parsed struct {
 		Data []struct {
-			Index     int       `json:"index"`
-			Embedding []float32 `json:"embedding"`
+			Index     int             `json:"index"`
+			Embedding json.RawMessage `json:"embedding"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -266,11 +300,46 @@ func (e *LiteLLMEmbedder) embedBatchRaw(ctx context.Context, model string, input
 	}
 	out := make([][]float32, len(inputs))
 	for _, d := range parsed.Data {
-		if d.Index >= 0 && d.Index < len(out) {
-			out[d.Index] = d.Embedding
+		if d.Index < 0 || d.Index >= len(out) {
+			continue
 		}
+		vec, err := decodeEmbeddingField(d.Embedding)
+		if err != nil {
+			return nil, fmt.Errorf("decode embedding[%d]: %w", d.Index, err)
+		}
+		out[d.Index] = vec
 	}
 	return out, nil
+}
+
+func decodeEmbeddingField(raw json.RawMessage) ([]float32, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if raw[0] == '"' {
+		var b64 string
+		if err := json.Unmarshal(raw, &b64); err != nil {
+			return nil, err
+		}
+		buf, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil, err
+		}
+		if len(buf)%4 != 0 {
+			return nil, fmt.Errorf("invalid base64 float32 byte length %d", len(buf))
+		}
+		vec := make([]float32, len(buf)/4)
+		for i := range vec {
+			vec[i] = math.Float32frombits(binary.LittleEndian.Uint32(buf[i*4 : i*4+4]))
+		}
+		return vec, nil
+	}
+	var vec []float32
+	if err := json.Unmarshal(raw, &vec); err != nil {
+		return nil, err
+	}
+	return vec, nil
 }
 
 // Scheduler coordinates P0 (interactive search), P1 (fresh ingest), and P2 (backfill) GPU access,
