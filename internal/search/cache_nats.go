@@ -13,6 +13,18 @@ import (
 )
 
 const (
+	// DelphiAccountMemoryQuota mirrors accounts.DELPHI.jetstream.max_mem in
+	// aether/tofu/k8s-platform/events_nats.tf.
+	DelphiAccountMemoryQuota int64 = 32 * 1024 * 1024
+
+	EmbedCacheKVBucket   = "delphi_embed_cache"
+	EmbedCacheKVTTL      = 15 * time.Minute
+	EmbedCacheKVMaxBytes = 16 * 1024 * 1024
+
+	RouteCacheKVBucket   = "delphi_route_cache"
+	RouteCacheKVTTL      = 10 * time.Minute
+	RouteCacheKVMaxBytes = 4 * 1024 * 1024
+
 	defaultL2GetTimeout = 150 * time.Millisecond
 	defaultL2PutTimeout = 500 * time.Millisecond
 	defaultL2QueueSize  = 256

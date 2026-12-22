@@ -64,6 +64,16 @@ func (f *fakeKV) Put(_ context.Context, key string, value []byte) (uint64, error
 	return 1, nil
 }
 
+func TestCacheKVPolicyFitsAccountQuota(t *testing.T) {
+	if EmbedCacheKVMaxBytes <= 0 || RouteCacheKVMaxBytes <= 0 {
+		t.Fatalf("unbounded L2 KV cache MaxBytes cannot be reserved against the account quota")
+	}
+	if need := int64(EmbedCacheKVMaxBytes + RouteCacheKVMaxBytes); need > DelphiAccountMemoryQuota {
+		t.Fatalf("L2 KV caches reserve %d MiB at R1; DELPHI account memory quota is %d MiB (raise max_mem in aether events_nats.tf)",
+			need/(1024*1024), DelphiAccountMemoryQuota/(1024*1024))
+	}
+}
+
 func TestHashCacheKeyFormatAndSafety(t *testing.T) {
 	rawA := ScopedCacheKey("scope-a", "qwen3-embed", "instruct text with spaces", "a/b/c")
 	rawB := ScopedCacheKey("scope-b", "qwen3-embed", "instruct text with spaces", "a/b/c")

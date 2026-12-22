@@ -163,13 +163,13 @@ func main() {
 	if cfg.CacheKVEnabled {
 		if np, ok := pub.(*events.NATSPublisher); ok && np.Conn() != nil {
 			kvCtx, kvCancel := context.WithTimeout(ctx, 5*time.Second)
-			if l2, err := search.NewNATSJetStreamL2(kvCtx, np.Conn(), "delphi_embed_cache", 15*time.Minute, 16*1024*1024, cfg.CacheKVReplicas, logger); err != nil {
+			if l2, err := search.NewNATSJetStreamL2(kvCtx, np.Conn(), search.EmbedCacheKVBucket, search.EmbedCacheKVTTL, search.EmbedCacheKVMaxBytes, cfg.CacheKVReplicas, logger); err != nil {
 				logger.Warn("nats jetstream embed L2 cache disabled; falling back to L1 only", "err", err)
 			} else {
 				eng.EmbedL2 = l2
 				defer l2.Close()
 			}
-			if l2, err := search.NewNATSJetStreamL2(kvCtx, np.Conn(), "delphi_route_cache", 10*time.Minute, 4*1024*1024, cfg.CacheKVReplicas, logger); err != nil {
+			if l2, err := search.NewNATSJetStreamL2(kvCtx, np.Conn(), search.RouteCacheKVBucket, search.RouteCacheKVTTL, search.RouteCacheKVMaxBytes, cfg.CacheKVReplicas, logger); err != nil {
 				logger.Warn("nats jetstream route L2 cache disabled; falling back to L1 only", "err", err)
 			} else {
 				eng.RouteL2 = l2
