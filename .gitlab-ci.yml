@@ -7,31 +7,25 @@ stages:
 
 include:
   - component: $CI_SERVER_FQDN/so/ci-templates/workflow@1
+  # The dev shell (also used by publish:clients and verify-nightly) must still build when it changes.
   - component: $CI_SERVER_FQDN/so/ci-templates/nix-job@1
     inputs:
-      job_name: check:go-and-openapi
+      job_name: check:dev-shell
       stage: check
-      command: |
-        nix develop --command bash -c '
-          set -euo pipefail
-          mkdir -p "$CI_PROJECT_DIR/.gotmp" "$CI_PROJECT_DIR/.gocache"
-          trap '\''rm -rf "$CI_PROJECT_DIR/.gotmp" "$CI_PROJECT_DIR/.gocache"'\'' EXIT
-          export GOTMPDIR="$CI_PROJECT_DIR/.gotmp"
-          export GOCACHE="$CI_PROJECT_DIR/.gocache"
-          go vet ./...
-          go test -race $(go list ./... | grep -v /internal/e2e)
-          task verify
-          go run ./cmd/delphi --dump-openapi-30 "$GOTMPDIR/openapi-3.0.json"
-          diff -u api/openapi-3.0.json "$GOTMPDIR/openapi-3.0.json"
-          gitleaks detect --no-banner --redact
-        '
+      command: nix develop --command true
+      rules:
+        - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+          changes: [flake.nix, flake.lock]
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: [flake.nix, flake.lock]
+        - if: $CI_COMMIT_TAG
   - component: $CI_SERVER_FQDN/so/ci-templates/helm-chart@1
     inputs:
       job_prefix: chart
       charts: chart
       check_stage: check
       publish_stage: publish
-      publish_needs: [check:go-and-openapi, test:e2e, chart:check, build:delphi]
+      publish_needs: [check:go-and-openapi, verify:model, test:e2e, chart:check, build:delphi]
   - component: $CI_SERVER_FQDN/so/ci-templates/image@1
     inputs:
       job_name: build:postgres-test
@@ -57,7 +51,7 @@ include:
       platforms: "linux/amd64,linux/arm64"
       branch_tag: latest
       digest_var: DELPHI_IMAGE
-      needs: [check:go-and-openapi, test:e2e]
+      needs: [check:go-and-openapi, verify:model, test:e2e]
   - component: $CI_SERVER_FQDN/so/ci-templates/image@1
     inputs:
       job_name: build:postgres
@@ -68,7 +62,7 @@ include:
       platforms: "linux/amd64"
       branch_tag: "18.6-pgts1.6.1"
       digest_var: DELPHI_POSTGRES_IMAGE
-      needs: [check:go-and-openapi, test:e2e]
+      needs: [check:go-and-openapi, verify:model, test:e2e]
       rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: [ops/postgres/**/*]
@@ -76,11 +70,70 @@ include:
         - if: $CI_PIPELINE_SOURCE == "merge_request_event"
           changes: [ops/postgres/**/*]
 
+# Tools and compiled Go kept on the runner node between jobs, one slot for protected refs and one for
+# the rest, so an MR's job does not fill the cache main builds from. The runner deletes entries of
+# /ci/tmp whose mtime is over a day old, hence the touch; Go itself drops objects unused for 5 days.
+# Test results are not reused: every `go test` here passes -count=1.
+.tool-cache:
+  before_script:
+    - |
+      slot="/ci/tmp/tools-v1-$CI_PROJECT_ID-$CI_COMMIT_REF_PROTECTED"
+      mkdir -p "$slot"
+      touch "$slot"
+      # Jobs share the slot under a shared lock; only a job that is alone in it may empty it.
+      exec 9<"$slot"
+      disk_used=$(df -P "$slot" | awk 'NR == 2 { print $5 + 0 }')
+      if [ "$(du -sm "$slot" | cut -f1)" -gt 6144 ] || [ "$disk_used" -ge 80 ]; then
+        if flock -n 9; then rm -rf -- "${slot:?}"/*; fi
+      fi
+      flock -s 9
+      if [ "$disk_used" -ge 80 ]; then
+        echo "CI disk ${disk_used}% full: using job storage, not the node cache"
+        slot="$CI_PROJECT_DIR/.tool-cache"
+      fi
+      export GOCACHE="$slot/go-build" GOMODCACHE="$slot/go-mod" GOTMPDIR="$CI_PROJECT_DIR/.gotmp"
+      export npm_config_cache="$slot/npm" QUINT_HOME="$slot/quint"
+      mkdir -p "$GOTMPDIR"
+      du -sh "$slot" 2>/dev/null || true
+
+.check:
+  extends: .tool-cache
+  stage: check
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+  retry:
+    max: 2
+    when: [runner_system_failure, unknown_failure, stuck_or_timeout_failure]
+
+# The image that builds the release binary (Dockerfile), so checks and release share a toolchain.
+check:go-and-openapi:
+  extends: .check
+  image: &golang docker.io/library/golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
+  script:
+    - go vet ./...
+    - go test -race -count=1 $(go list ./... | grep -v /internal/e2e)
+    - bash scripts/verify.sh go
+    - go run ./cmd/delphi --dump-openapi-30 "$GOTMPDIR/openapi-3.0.json"
+    - diff -u api/openapi-3.0.json "$GOTMPDIR/openapi-3.0.json"
+    - go run github.com/zricethezav/gitleaks/v8@v8.30.1 detect --no-banner --redact
+
+# A glibc image: Quint's Rust evaluator cannot start in the Nix image, and the TypeScript one used
+# there took 3 minutes instead of 15 seconds.
+verify:model:
+  extends: .check
+  image: docker.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+  script:
+    - bash scripts/verify.sh model
+
 test:e2e:
+  extends: .tool-cache
   stage: test
-  image: docker.io/library/golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
+  image: *golang
+  # Not after the checks: images and charts wait for all of them anyway.
   needs:
-    - job: check:go-and-openapi
     - job: build:postgres-test
       optional: true
   services:
@@ -92,12 +145,12 @@ test:e2e:
     POSTGRES_DB: delphi
     DELPHI_TEST_DSN: "postgres://delphi:delphi@postgres:5432/delphi?sslmode=disable"
   script:
-    - go test -v -race ./internal/e2e
+    - go test -v -race -count=1 ./internal/e2e
 
 publish:clients:
   stage: publish
   image: docker.io/nixos/nix:2.36.1@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90
-  needs: [check:go-and-openapi, test:e2e, build:delphi]
+  needs: [check:go-and-openapi, verify:model, test:e2e, build:delphi]
   interruptible: false
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/'
