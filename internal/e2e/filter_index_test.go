@@ -343,3 +343,26 @@ func TestFilterIndexUpgradeAndSelfHealing(t *testing.T) {
 	}
 	f.checkMatchesExact()
 }
+
+// The NATS control path creates collections without naming a model.
+func TestNewCollectionsUseTheConfiguredEmbeddingModel(t *testing.T) {
+	f := newFixture(t, "default-model", "english", db.StorageClassFull)
+	f.store.EmbedModel, f.store.LiteLLMModel = "configured-id", "gateway/configured"
+	const name = "default-model-new"
+	_ = f.store.DeleteCollection(f.ctx, name)
+	col, err := f.store.UpsertCollection(f.ctx, db.UpsertCollectionParams{Name: name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.store.DeleteCollection(f.ctx, name) })
+	if got := f.store.GetGenerationLiteLLMModel(f.ctx, col.ActiveGeneration); got != "gateway/configured" {
+		t.Fatalf("new collection embeds with %q", got)
+	}
+	gen, err := f.store.CreateGeneration(f.ctx, col, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gen.EmbedModel != "configured-id" || gen.LiteLLMModel != "gateway/configured" {
+		t.Fatalf("new generation embeds with %q, %q", gen.EmbedModel, gen.LiteLLMModel)
+	}
+}

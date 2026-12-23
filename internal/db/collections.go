@@ -1,6 +1,7 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -368,12 +369,8 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 	if p.SourceEpoch == "" {
 		p.SourceEpoch = "epoch-1"
 	}
-	if p.EmbedModel == "" {
-		p.EmbedModel = "qwen3-0.6b-q8-1024d-v1"
-	}
-	if p.LiteLLMModel == "" {
-		p.LiteLLMModel = "qwen3-embedding:0.6b"
-	}
+	p.EmbedModel = cmp.Or(p.EmbedModel, s.EmbedModel, "qwen3-0.6b-q8-1024d-v1")
+	p.LiteLLMModel = cmp.Or(p.LiteLLMModel, s.LiteLLMModel, "qwen3-embedding:0.6b")
 	rawStorageClass := strings.TrimSpace(strings.ToLower(p.StorageClass))
 	resolvedTextCfg, err := ResolveTextConfig(p.TextConfig)
 	if err != nil {

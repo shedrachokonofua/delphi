@@ -93,6 +93,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer store.Close()
+	store.EmbedModel, store.LiteLLMModel = cfg.EmbedModelID, cfg.EmbedModel
 
 	if cfg.ReadOnlyDatabaseURL != "" {
 		if err := store.OpenReadOnly(ctx, cfg.ReadOnlyDatabaseURL, cfg.DBMaxConns); err != nil {

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,12 +43,8 @@ func (s *Store) CreateGeneration(ctx context.Context, col *Collection, embedMode
 	if !col.HasVectors() {
 		return nil, fmt.Errorf("%w: embedding generations are not enabled for storage_class %q", ErrBadRequest, col.EffectiveStorageClass())
 	}
-	if embedModel == "" {
-		embedModel = "qwen3-0.6b-q8-1024d-v1"
-	}
-	if litellmModel == "" {
-		litellmModel = "qwen3-embedding:0.6b"
-	}
+	embedModel = cmp.Or(embedModel, s.EmbedModel, "qwen3-0.6b-q8-1024d-v1")
+	litellmModel = cmp.Or(litellmModel, s.LiteLLMModel, "qwen3-embedding:0.6b")
 	if chunkerVersion == "" {
 		chunkerVersion = "v1"
 	}

@@ -17,7 +17,12 @@ import (
 
 // Store wraps pgxpool and serializes partition DDL lifecycle operations cleanly.
 type Store struct {
-	Pool          *pgxpool.Pool
+	Pool *pgxpool.Pool
+	// EmbedModel and LiteLLMModel embed every new collection and generation that names no model,
+	// whichever path creates it (HTTP or NATS control). Set them once, before use.
+	EmbedModel   string
+	LiteLLMModel string
+
 	roPool        *pgxpool.Pool
 	ddlMu         sync.Mutex
 	freshMu       sync.RWMutex
