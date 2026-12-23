@@ -51,7 +51,10 @@ include:
       platforms: "linux/amd64,linux/arm64"
       branch_tag: latest
       digest_var: DELPHI_IMAGE
-      needs: [check:go-and-openapi, verify:model, test:e2e]
+      # Only packages compile:delphi's binaries, so there are no layers worth caching.
+      build_args: BINARY=prebuilt
+      cache: false
+      needs: [check:go-and-openapi, verify:model, test:e2e, compile:delphi]
   - component: $CI_SERVER_FQDN/so/ci-templates/image@1
     inputs:
       job_name: build:postgres
@@ -119,6 +122,27 @@ check:go-and-openapi:
     - go run ./cmd/delphi --dump-openapi-30 "$GOTMPDIR/openapi-3.0.json"
     - diff -u api/openapi-3.0.json "$GOTMPDIR/openapi-3.0.json"
     - go run github.com/zricethezav/gitleaks/v8@v8.30.1 detect --no-banner --redact
+
+# Compiles the release binaries that build:delphi packages. It must not use .tool-cache or anything
+# else under /ci/tmp: every job on the node, an MR's included, can write there whatever the slot, and
+# Go trusts a cached object without checking it. $CI_BUILDS_DIR is this pod's own volume, and
+# modules downloaded into it are checked against go.sum.
+compile:delphi:
+  extends: .check
+  stage: build
+  image: *golang
+  variables:
+    KUBERNETES_CPU_LIMIT: "4"
+  before_script:
+    - work="$CI_BUILDS_DIR/release"
+    - export TMPDIR="$work/tmp" GOTMPDIR="$work/tmp" GOCACHE="$work/go-build" GOMODCACHE="$work/go-mod"
+    - mkdir -p "$TMPDIR"
+  script:
+    - bash scripts/build-release.sh amd64 dist/delphi-amd64
+    - bash scripts/build-release.sh arm64 dist/delphi-arm64
+  artifacts:
+    paths: [dist/delphi-amd64, dist/delphi-arm64]
+    expire_in: 1 day
 
 # A glibc image: Quint's Rust evaluator cannot start in the Nix image, and the TypeScript one used
 # there took 3 minutes instead of 15 seconds.
