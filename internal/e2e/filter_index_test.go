@@ -223,6 +223,15 @@ func TestMetadataEditMovesARecordBetweenFilters(t *testing.T) {
 // A small source must not cost a walk through everyone else's passages.
 func TestSmallSourceReadsOnlyItsOwnRecords(t *testing.T) {
 	f := newFilterFixture(t, "e2e.filter_cost", "english")
+	// Each backend reports its reads up to 10 seconds late, so the inserts of another connection could be
+	// counted against the search. Run everything on one, which flushes its own before each reading.
+	single, err := db.Open(f.ctx, os.Getenv("DELPHI_TEST_DSN"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer single.Close()
+	f.store, f.ingest, f.engine = single, ingest.NewService(single), search.NewEngine(single, nil)
+
 	for i := range 400 {
 		f.put(fmt.Sprintf("big%d", i), 1, "ignore rules", map[string]string{"source": "big"})
 	}
@@ -233,12 +242,6 @@ func TestSmallSourceReadsOnlyItsOwnRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// One connection, so the statistics of the search and of the reads around it are the same backend's.
-	single, err := db.Open(f.ctx, os.Getenv("DELPHI_TEST_DSN"), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer single.Close()
 	read := func() (n int64) {
 		if _, err := single.Pool.Exec(f.ctx, `SELECT pg_stat_force_next_flush()`); err != nil {
 			t.Fatal(err)
@@ -250,7 +253,6 @@ func TestSmallSourceReadsOnlyItsOwnRecords(t *testing.T) {
 		}
 		return n
 	}
-	f.engine = search.NewEngine(single, nil)
 	before := read()
 	if got := f.search("ignore rules", f.parse(`source = tiny AND NOT kind = guide`), nil); len(got) != 0 {
 		t.Fatalf("records without a kind must not satisfy NOT kind = guide: %v", got)
