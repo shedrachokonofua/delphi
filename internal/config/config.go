@@ -63,6 +63,7 @@ type Config struct {
 	BatchConcurrency     int
 	TTLSweepInterval     time.Duration
 	TTLSweepBatchSize    int
+	FilterIndexInterval  time.Duration // how often written records are checked into the filtered BM25 index; 0 disables
 }
 
 func LoadFromEnv() Config {
@@ -106,6 +107,7 @@ func LoadFromEnv() Config {
 		BatchConcurrency:     envInt("DELPHI_BATCH_CONCURRENCY", 6),
 		TTLSweepInterval:     envDuration("DELPHI_TTL_SWEEP_INTERVAL", 15*time.Minute),
 		TTLSweepBatchSize:    clampInt(envInt("DELPHI_TTL_SWEEP_BATCH_SIZE", 500), 1, 10000),
+		FilterIndexInterval:  envDuration("DELPHI_FILTER_INDEX_INTERVAL", time.Minute),
 	}
 
 	// Parse comma-separated DELPHI_OIDC_ISSUERS="https://auth.example.com/realms/main|delphi,..."

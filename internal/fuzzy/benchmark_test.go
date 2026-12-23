@@ -84,6 +84,8 @@ CREATE TABLE collections (
   reconcile_floor_version BIGINT,
   managed_by         TEXT,
   field_schema JSONB NOT NULL DEFAULT '{}'::jsonb,
+  filter_index_seq BIGINT NOT NULL DEFAULT 0,
+  filter_index_ready_at TIMESTAMPTZ,
   profiles JSONB NOT NULL DEFAULT '{}'::jsonb,
   enrichment JSONB NOT NULL DEFAULT '{}'::jsonb,
   synonyms JSONB NOT NULL DEFAULT '{}'::jsonb,

@@ -95,6 +95,7 @@ Most teams end up gluing together a separate search cluster, a vector database, 
 
 - **Instant lexical writes, async semantic indexing.** Every upsert commits the record, its passages, its associative links, and its `pg_textsearch` BM25 tokens in **one PostgreSQL ACID transaction**. Embeddings run asynchronously on a CAS-leased priority queue (`P0` query, `P1` live ingest, `P2` backfill/eval) so slow model servers never block writes. Metadata-only updates reuse existing embeddings with zero re-embed work, and `skip_embedding: true` commits record-only BM25 rows without writing duplicate passages.
 - **Physically split binary quantization + two-phase hydration (zero HNSW in v1).** Instead of maintaining HNSW graphs that starve under metadata filters, Delphi splits 1024-d binary fingerprints (`bit(1024)`) into a narrow `passage_bits` table (`68 MB` heap / `189 MB` including indexes at 259k rows) and rescores the top candidates (`default depth=160`, configurable up to `960`) from a separate FP16 `passage_vectors` table. Retrieval legs fetch IDs and scores only (reusing `pg_textsearch` BM25 index scores directly without detoasting bodies), hydrating text strictly for top winners—or skipping text altogether on `view: "ids_only"`.
+- **Metadata filters inside the BM25 index.** Every field and tag is stored as a hashed token in the same index entry as the passage text, so a filtered search intersects posting lists instead of ranking the whole collection and discarding what the filter rejects. There is nothing to declare per field. Tokens only narrow the scan: the exact SQL predicate, `scope_filter` included, still runs on every row. Ranges, negations, prefix and fuzzy matches are applied by that predicate alone, so combine them with an exact filter when one is available.
 - **Observable retrieval via `execution`.** Every search response reports which vector path ran, whether fallback/degradation occurred, freshness (`indexed_write_seq`), calibration state, router decisions, and judge counts. No silent degradation.
 - **Associative graph retrieval.** Records declare typed directed edges (`links: [{target_collection, target_external_id, relation}]`). Queries can opt into 2-hop Personalized PageRank (`graph: {hops: 2, ppr_alpha: 0.15}`) fused with BM25 and dense vectors.
 - **Decision-Model Pre-Retrieval Routing & Pluggable Judge.** Split collection profiles into zero-egress `fast` UI typeahead vs `rag` agent retrieval. Rerank locally (`local_rerank` with query-embedded `Instruct:` steering), or opt specific collections into single-pass Decision Models via LiteLLM's native `POST /v1/decisions` (`gemini/gemini-decision-1`, TypeSafe Jev, or any `/v1/decisions` model) for both **pre-retrieval query routing** (dynamically choosing lexical/hybrid/semantic, recency, 2-hop graph, and judge gating) and **calibrated passage judging**, strictly gated behind admin-only `egress_allowed = true`.
@@ -140,6 +141,17 @@ Measured with `cmd/m0-bench` (12 queries per selectivity bucket) on a hard-cappe
 Additional measured results:
 - **Real-vector recall (separate dataset):** **99.60% Recall@10** and **96.10% Recall@120** at `depth=480` (**100.00% / 98.68%** at `depth=960`), measured on 25,000 deduplicated real 1024-d `qwen3-embedding:0.6b` vectors.
 - **BM25 (`pg_textsearch 1.6.1`):** **2.7 ms p50 / 3.5 ms p95** across 10 populated partitions (`pg_textsearch.memory_limit=64MB`, `plan_cache_mode=force_custom_plan`).
+- **Filtered BM25 (263,000 passages, PostgreSQL 19, warm, Apple silicon):** p50 against the same search on a text-only index, through Delphi's search engine. Reproduce with [`cmd/filter-bench`](cmd/filter-bench).
+
+  | Records the filter matches | Text-only index | Filter tokens in the index |
+  |---|---|---|
+  | no filter | 14.4 ms | 14.0 ms |
+  | 30,741 | 16.4 ms | 17.1 ms |
+  | 6,384 | 57.5 ms | 17.2 ms |
+  | 1,000 | 198 ms | 1.3 ms |
+  | 49 | 1,217 ms | 0.9 ms |
+  | 0 | 1,184 ms | 0.4 ms |
+
 - **Facets & partition lifecycle:** **36 ms** faceted count aggregation; **112 ms** blue/green partition drop (`DETACH CONCURRENTLY + DROP TABLE`).
 
 > *Methodology note:* Vector latencies measure the PostgreSQL retrieval stage only; embedding inference, cross-encoder/decision judging, and network hops add their own latency depending on model hardware.
@@ -379,6 +391,7 @@ flowchart LR
 | `DELPHI_NATS_INGEST_CONCURRENCY` | `8` | Ingest workers; version fencing makes concurrent apply order-independent |
 | `DELPHI_NATS_CONTROL_ENABLED` | `false` | Consume `delphi.control.<collection>.upsert\|delete\|reconcile` (stream `DELPHI_CONTROL`, serial): collection lifecycle and fenced reconcile from [pg_delphi](extensions/pg_delphi/README.md). Lets NATS-authorized publishers create collections |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | *(empty — tracing off)* | OTLP/HTTP trace export. HTTP server spans, one consumer span per JetStream message continuing the producer's `traceparent`, and `trace_id`/`span_id` on every log line. Standard `OTEL_*` variables apply |
+| `DELPHI_FILTER_INDEX_INTERVAL` | `1m` | How often written records are checked into the filtered BM25 index. The first pass after an upgrade backfills existing collections and builds the index concurrently; searches use the previous index until it is ready. `0` disables |
 | `DELPHI_INSECURE_DEV_AUTH` | `false` | Local dev only (`true` in `docker-compose.yml`); accepts `dev:<iss>\|<sub>\|<roles>[\|<json-claims>]` tokens |
 
 </details>

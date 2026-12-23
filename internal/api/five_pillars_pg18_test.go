@@ -20,6 +20,7 @@ import (
 	delphimcp "github.com/shedrachokonofua/delphi/internal/mcp"
 	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
+	sqlschema "github.com/shedrachokonofua/delphi/sql"
 )
 
 // TestFivePillarsLivePG18 exercises derived.* filtering, the scoped SQL `media` table,
@@ -200,6 +201,9 @@ CREATE TABLE ltr_models (
 `)
 	if err != nil {
 		t.Fatalf("bootstrap five pillars tables: %v", err)
+	}
+	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL); err != nil {
+		t.Fatalf("apply Migration0010SQL: %v", err)
 	}
 
 	schemaRaw, _ := json.Marshal(map[string]db.FieldDef{

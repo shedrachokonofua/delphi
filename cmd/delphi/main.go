@@ -139,6 +139,9 @@ func main() {
 	if cfg.TTLSweepInterval > 0 {
 		go ing.RunTTLSweeper(ctx, cfg.TTLSweepInterval, cfg.TTLSweepBatchSize, logger)
 	}
+	if cfg.FilterIndexInterval > 0 {
+		go ing.RunFilterIndexer(ctx, cfg.FilterIndexInterval, logger)
+	}
 	var natsConsumer *ingest.NATSConsumer
 	if cfg.NATSIngestEnabled {
 		if np, ok := pub.(*events.NATSPublisher); ok && np.Conn() != nil {

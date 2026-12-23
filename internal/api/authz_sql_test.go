@@ -28,6 +28,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
+	sqlschema "github.com/shedrachokonofua/delphi/sql"
 )
 
 type stubSQLSearcher struct{}
@@ -276,6 +277,9 @@ CREATE TABLE record_links (
 `)
 	if err != nil {
 		t.Fatalf("bootstrap tables: %v", err)
+	}
+	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL); err != nil {
+		t.Fatalf("apply Migration0010SQL: %v", err)
 	}
 
 	// Provision 2 collections manually (no bm25/pgvector needed for these tests)

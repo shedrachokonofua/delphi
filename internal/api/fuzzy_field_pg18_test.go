@@ -20,6 +20,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
+	sqlschema "github.com/shedrachokonofua/delphi/sql"
 )
 
 // TestFieldScopedFuzzyMatchingLivePG18 verifies every acceptance criterion for field-scoped
@@ -200,6 +201,9 @@ CREATE TABLE jobs (
 `)
 	if err != nil {
 		t.Fatalf("bootstrap fuzzy schema: %v", err)
+	}
+	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL); err != nil {
+		t.Fatalf("apply Migration0010SQL: %v", err)
 	}
 
 	schemaRaw, _ := json.Marshal(map[string]db.FieldDef{
