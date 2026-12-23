@@ -320,6 +320,7 @@ type Registry struct {
 	sqlDuration     *histogramVec
 	sqlROFallback   atomic.Uint64
 	workerJobs      *counterVec
+	embeddings      *counterVec
 	fuzzyRequests   *counterVec
 	fuzzyDuration   *histogramVec
 	fuzzyCandidates *histogramVec
@@ -404,6 +405,11 @@ func NewRegistry(src DBStatsSource) *Registry {
 			"delphi_worker_jobs_total",
 			"Background worker job completions grouped by kind and status.",
 			"kind", "status",
+		),
+		embeddings: newCounterVec(
+			"delphi_embeddings_total",
+			"Passage embeddings stored by the worker, computed by the model or reused from identical text.",
+			"source",
 		),
 		fuzzyRequests: newCounterVec(
 			"delphi_fuzzy_requests_total",
@@ -687,6 +693,15 @@ func (r *Registry) IncWorkerJob(kind, status string) {
 	r.workerJobs.inc(kind, status)
 }
 
+// AddEmbeddings counts the passage embeddings of one batch.
+func (r *Registry) AddEmbeddings(computed, reused int) {
+	if r == nil {
+		return
+	}
+	r.embeddings.add(uint64(computed), "model")
+	r.embeddings.add(uint64(reused), "reused")
+}
+
 // ObserveContextPack records batch context packing latency and deduplicated chunk savings.
 func (r *Registry) ObserveContextPack(status string, dedupedChunks int, dur time.Duration) {
 	if r == nil {
@@ -764,6 +779,7 @@ func (r *Registry) Render(ctx context.Context) []byte {
 	buf.WriteByte('\n')
 
 	r.workerJobs.writePrometheus(&buf)
+	r.embeddings.writePrometheus(&buf)
 	r.fuzzyRequests.writePrometheus(&buf)
 	r.fuzzyDuration.writePrometheus(&buf)
 	r.fuzzyCandidates.writePrometheus(&buf)

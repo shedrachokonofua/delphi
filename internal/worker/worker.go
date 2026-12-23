@@ -824,6 +824,19 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 		}
 		rows.Close()
 	}
+	var hashes []string
+	for _, pps := range passagesBySet {
+		for _, pp := range pps {
+			if pp.modality == "text" {
+				hashes = append(hashes, pp.inputHash)
+			}
+		}
+	}
+	known, err := storedEmbeddings(ctx, tx, genID, hashes)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return true, fmt.Errorf("look up stored embeddings (%s): %w", colName, err)
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return true, err
@@ -861,9 +874,25 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 		return true, nil
 	}
 
-	embedInputs := make([]EmbedInput, len(items))
+	// The model reads each new text once. sameAs points an item at the earlier one with the same text.
+	vecs := make([][]float32, len(items))
+	sameAs := map[int]int{}
+	firstWith := map[string]int{}
+	var toEmbed []int
+	var embedInputs []EmbedInput
 	hasMM := false
 	for i, it := range items {
+		if it.pp.modality == "text" {
+			if vec, ok := known[it.pp.inputHash]; ok {
+				vecs[i] = vec
+				continue
+			}
+			if first, ok := firstWith[it.pp.inputHash]; ok {
+				sameAs[i] = first
+				continue
+			}
+			firstWith[it.pp.inputHash] = i
+		}
 		ei := EmbedInput{Text: ingest.FormatEmbedInput(it.title, it.pp.text)}
 		if it.pp.modality != "" && it.pp.modality != "text" && it.pp.mediaURI != "" && w.MediaFetcher != nil {
 			blob, ferr := w.MediaFetcher.Fetch(ctx, it.pp.mediaURI, it.pp.mediaMime, it.pp.mediaSHA)
@@ -887,30 +916,42 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 				hasMM = true
 			}
 		}
-		embedInputs[i] = ei
+		toEmbed = append(toEmbed, i)
+		embedInputs = append(embedInputs, ei)
 	}
-	var vecs [][]float32
-	if hasMM {
+	var fresh [][]float32
+	if len(toEmbed) == 0 {
+		// Everything is known already.
+	} else if hasMM {
 		if mme, ok := w.Scheduler.Embedder.(MultimodalEmbedder); ok {
-			vecs, err = mme.EmbedMultimodal(ctx, litellmModel, embedInputs)
+			fresh, err = mme.EmbedMultimodal(ctx, litellmModel, embedInputs)
 		} else {
 			plain := make([]string, len(embedInputs))
 			for i, ei := range embedInputs {
 				plain[i] = ei.Text
 			}
-			vecs, err = w.Scheduler.Embedder.Embed(ctx, litellmModel, plain)
+			fresh, err = w.Scheduler.Embedder.Embed(ctx, litellmModel, plain)
 		}
 	} else {
 		plain := make([]string, len(embedInputs))
 		for i, ei := range embedInputs {
 			plain[i] = ei.Text
 		}
-		vecs, err = w.Scheduler.Embedder.Embed(ctx, litellmModel, plain)
+		fresh, err = w.Scheduler.Embedder.Embed(ctx, litellmModel, plain)
 	}
 	if err != nil {
 		w.failJobs(ctx, liveJobIDs, leaseToken, err.Error())
-		return true, fmt.Errorf("embed batch (%d jobs, %d passages, %s): %w", len(liveJobs), len(items), colName, err)
+		return true, fmt.Errorf("embed batch (%d jobs, %d passages, %s): %w", len(liveJobs), len(toEmbed), colName, err)
 	}
+	for n, i := range toEmbed {
+		if n < len(fresh) {
+			vecs[i] = fresh[n]
+		}
+	}
+	for i, first := range sameAs {
+		vecs[i] = vecs[first]
+	}
+	w.Metrics.AddEmbeddings(len(toEmbed), len(items)-len(toEmbed))
 
 	// Phase 3: Final CAS-fenced publication transaction!
 	pubTx, err := w.beginPublish(ctx, recTable, recIDs)

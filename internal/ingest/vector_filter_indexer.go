@@ -51,6 +51,9 @@ func indexVectorFilters(ctx context.Context, conn *pgxpool.Conn, col *db.Collect
 		return err
 	}
 	for _, g := range gens {
+		if err := indexEmbeddingHashes(ctx, conn, col, g.id, logger); err != nil {
+			return err
+		}
 		started := time.Now()
 		if !g.ready {
 			// Passages are verified up to the collection's own position. Edits after it are checked again below.
@@ -95,6 +98,24 @@ func indexVectorFilters(ctx context.Context, conn *pgxpool.Conn, col *db.Collect
 		}
 		logger.InfoContext(ctx, "filtered vector index ready", "collection", col.Name, "generation", g.id, "build", time.Since(started).Round(time.Millisecond))
 	}
+	return nil
+}
+
+// indexEmbeddingHashes gives a generation from an earlier release the index that lets workers reuse its embeddings.
+func indexEmbeddingHashes(ctx context.Context, conn *pgxpool.Conn, col *db.Collection, genID int64, logger *slog.Logger) error {
+	idx := db.EmbeddingHashIndex(genID)
+	if err := dropInvalidIndex(ctx, conn, idx.Name); err != nil {
+		return err
+	}
+	var exists bool
+	if err := conn.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, "public."+idx.Name).Scan(&exists); err != nil || exists {
+		return err
+	}
+	started := time.Now()
+	if _, err := conn.Exec(ctx, idx.CreateSQL(true)); err != nil {
+		return err
+	}
+	logger.InfoContext(ctx, "embedding reuse ready", "collection", col.Name, "generation", genID, "build", time.Since(started).Round(time.Millisecond))
 	return nil
 }
 

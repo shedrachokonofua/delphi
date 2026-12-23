@@ -309,7 +309,7 @@ func generationDDL(genID int64) []string {
 		fmt.Sprintf(`CREATE INDEX %[1]s_b1_idx ON public.%[1]s (slot_b1) WHERE slot_b1 IS NOT NULL`, bits),
 		fmt.Sprintf(`CREATE INDEX %[1]s_occ_idx ON public.%[1]s (occurred_at DESC) WHERE occurred_at IS NOT NULL`, bits),
 		fmt.Sprintf(`CREATE INDEX %[1]s_tags_idx ON public.%[1]s USING gin (tags)`, bits),
-	}, indexStatements(VectorFilterIndexes(genID), false)...)
+	}, indexStatements(append(VectorFilterIndexes(genID), EmbeddingHashIndex(genID)), false)...)
 }
 
 // Index is a named index and the rest of its CREATE INDEX statement.
@@ -324,6 +324,13 @@ func VectorFilterIndexes(genID int64) []Index {
 		// Holds only the rows that still need tokens, so it is normally empty.
 		{bits + "_untok_idx", fmt.Sprintf(`public.%s (passage_id) WHERE filter_tokens IS NULL`, bits)},
 	}
+}
+
+// EmbeddingHashIndex returns the index that finds a stored embedding by the text it was made from.
+func EmbeddingHashIndex(genID int64) Index {
+	vecs := fmt.Sprintf("passage_vectors_g%d", genID)
+	// Not a hash index: that is sized by the table's statistics, and grows twentyfold when there are none yet.
+	return Index{vecs + "_input_idx", fmt.Sprintf(`public.%s (chunk_input_hash)`, vecs)}
 }
 
 // CreateSQL returns the statement that builds the index. Building concurrently does not block writers.
