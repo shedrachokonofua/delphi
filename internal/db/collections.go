@@ -202,6 +202,7 @@ type Collection struct {
 	FieldTermsFastupdate bool                    `json:"field_terms_fastupdate"`
 	ProfileVersion       int                     `json:"profile_version"`
 	ActiveGeneration     int64                   `json:"active_generation"`
+	FilterIndexReady     bool                    `json:"-"` // passages_cN_bm25f_idx is complete and serves lexical search
 	CreatedAt            time.Time               `json:"created_at"`
 	UpdatedAt            time.Time               `json:"updated_at"`
 }
@@ -278,8 +279,33 @@ func (c *Collection) PassagesTable() string     { return fmt.Sprintf("passages_c
 func (c *Collection) BitsTable() string         { return fmt.Sprintf("passage_bits_g%d", c.ActiveGeneration) }
 func (c *Collection) VectorsTable() string      { return fmt.Sprintf("passage_vectors_g%d", c.ActiveGeneration) }
 func (c *Collection) PassagesBM25Idx() string   { return fmt.Sprintf("passages_c%d_bm25_idx", c.ID) }
+func (c *Collection) PassagesFilterBM25Idx() string { return fmt.Sprintf("passages_c%d_bm25f_idx", c.ID) }
 func (c *Collection) RecordsBM25Idx() string    { return fmt.Sprintf("records_c%d_bm25_idx", c.ID) }
 func (c *Collection) RecordsTitleBM25Idx() string { return fmt.Sprintf("records_c%d_title_bm25_idx", c.ID) }
+
+// PassageText returns the expression that ranks passages for the given table alias, and the BM25 index built
+// on that same expression. PostgreSQL only uses the index when a query repeats its expression exactly.
+func (c *Collection) PassageText(alias string) (expr, index string) {
+	if c.FilterIndexReady {
+		return fmt.Sprintf(`(%s.filter_tokens || ' '::text || %s.chunk_text)`, alias, alias), c.PassagesFilterBM25Idx()
+	}
+	return alias + ".chunk_text", c.PassagesBM25Idx()
+}
+
+// FilterIndexDDL returns the statements that build PassagesFilterBM25Idx, to be run one at a time. All of them
+// may be repeated once the index exists.
+func FilterIndexDDL(colID int, textConfig string, concurrently bool) []string {
+	mode := ""
+	if concurrently {
+		mode = "CONCURRENTLY "
+	}
+	return []string{
+		fmt.Sprintf(`CREATE INDEX %sIF NOT EXISTS passages_c%d_bm25f_idx ON public.passages_c%d USING bm25 ((filter_tokens || ' '::text || chunk_text)) WITH (text_config='%s')`,
+			mode, colID, colID, indexTextConfig(textConfig)),
+		// With statistics, planning each search would parse every sampled passage again (about 6 ms).
+		fmt.Sprintf(`ALTER INDEX public.passages_c%d_bm25f_idx ALTER COLUMN 1 SET STATISTICS 0`, colID),
+	}
+}
 
 // ResolveProfile returns the requested profile merged with sane defaults.
 func (c *Collection) ResolveProfile(name string) (string, QueryProfile, error) {
@@ -522,8 +548,8 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 
 	var colID int
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO collections (name, trust_domain, description, egress_allowed, valid_time_default, source_epoch, field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		INSERT INTO collections (name, trust_domain, description, egress_allowed, valid_time_default, source_epoch, field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate, filter_index_ready_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now())
 		RETURNING id`,
 		p.Name, p.TrustDomain, p.Description, egress, p.ValidTimeDefault, p.SourceEpoch, schemaJSON, profilesJSON, enrichmentJSON, synonymsJSON, p.StorageClass, p.TextConfig, fastupdate,
 	).Scan(&colID); err != nil {
@@ -594,8 +620,8 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 			fmt.Sprintf(`ALTER TABLE public.passages_c%d ADD CONSTRAINT fk_p_ps_c%d FOREIGN KEY (collection_id, set_id) REFERENCES public.passage_sets_c%d(collection_id, id) ON DELETE CASCADE`, colID, colID, colID),
 			fmt.Sprintf(`CREATE INDEX passages_c%d_rec_idx ON public.passages_c%d (record_id)`, colID, colID),
 			fmt.Sprintf(`CREATE INDEX passages_c%d_set_idx ON public.passages_c%d (set_id)`, colID, colID),
-			fmt.Sprintf(`CREATE INDEX passages_c%d_bm25_idx ON public.passages_c%d USING bm25 (chunk_text) WITH (text_config='%s')`, colID, colID, indexTextConfig(p.TextConfig)),
 		)
+		ddl = append(ddl, FilterIndexDDL(colID, p.TextConfig, false)...)
 		grantTbls = append(grantTbls,
 			fmt.Sprintf("passage_sets_c%d", colID),
 			fmt.Sprintf("passages_c%d", colID),
@@ -652,13 +678,13 @@ func (s *Store) getCollectionBy(ctx context.Context, whereSQL string, arg any) (
 		SELECT id, name, trust_domain, description, egress_allowed, valid_time_default,
 		       source_epoch, epoch_seq, write_seq, last_reconciled_at,
 		       field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate,
-		       profile_version, active_generation, created_at, updated_at
+		       profile_version, active_generation, created_at, updated_at, filter_index_ready_at IS NOT NULL
 		FROM collections WHERE `+whereSQL, arg,
 	).Scan(
 		&c.ID, &c.Name, &c.TrustDomain, &c.Description, &c.EgressAllowed, &c.ValidTimeDefault,
 		&c.SourceEpoch, &c.EpochSeq, &c.WriteSeq, &c.LastReconciledAt,
 		&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.StorageClass, &c.TextConfig, &c.FieldTermsFastupdate,
-		&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt,
+		&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt, &c.FilterIndexReady,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -690,7 +716,7 @@ func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
 		SELECT id, name, trust_domain, description, egress_allowed, valid_time_default,
 		       source_epoch, epoch_seq, write_seq, last_reconciled_at,
 		       field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate,
-		       profile_version, active_generation, created_at, updated_at
+		       profile_version, active_generation, created_at, updated_at, filter_index_ready_at IS NOT NULL
 		FROM collections ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -706,7 +732,7 @@ func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
 			&c.ID, &c.Name, &c.TrustDomain, &c.Description, &c.EgressAllowed, &c.ValidTimeDefault,
 			&c.SourceEpoch, &c.EpochSeq, &c.WriteSeq, &c.LastReconciledAt,
 			&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.StorageClass, &c.TextConfig, &c.FieldTermsFastupdate,
-			&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt,
+			&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt, &c.FilterIndexReady,
 		); err != nil {
 			return nil, err
 		}

@@ -21,6 +21,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
+	sqlschema "github.com/shedrachokonofua/delphi/sql"
 )
 
 type stubSearcher struct {
@@ -240,6 +241,9 @@ CREATE TABLE record_links (
 `
 	if _, err := pool.Exec(ctx, ddl); err != nil {
 		t.Fatalf("bootstrap core SQL tables: %v", err)
+	}
+	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL); err != nil {
+		t.Fatalf("apply Migration0010SQL: %v", err)
 	}
 }
 

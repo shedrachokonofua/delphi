@@ -479,6 +479,8 @@ func (s *Service) upsertRecordTx(
 		bodyStr = *in.Text
 	}
 
+	filterTokens := filter.RecordTokens(in.Fields, in.Tags)
+
 	// Fast path: metadata-only edit (content_hash unchanged & not previously deleted)
 	if hasExisting && !existingDeleted && existingContentHash == in.ContentHash && (existingSetID != nil || !hasPassages || (in.SkipEmbedding && len(in.Chunks) == 0 && len(in.Media) == 0)) {
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`
@@ -496,6 +498,15 @@ func (s *Service) upsertRecordTx(
 			slots.tags, fieldsJSON, mediaJSON, mediaModalities,
 		); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("update metadata-only record: %w", err)
+		}
+		if existingSetID != nil && hasPassages {
+			// The index entry holds these tokens, so only a real change rewrites the passage.
+			if _, err := tx.Exec(ctx, fmt.Sprintf(`
+				UPDATE %s SET filter_tokens = $2 WHERE record_id = $1 AND filter_tokens <> $2`, col.PassagesTable()),
+				existingID, filterTokens,
+			); err != nil {
+				return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("sync passage filter tokens: %w", err)
+			}
 		}
 		if existingSetID != nil && hasVectors {
 			// Sync hot filter columns on narrow passage_bits partition (cheap, zero re-embed!)
@@ -722,11 +733,11 @@ func (s *Service) upsertRecordTx(
 			}
 			var passageID int64
 			if err := tx.QueryRow(ctx, fmt.Sprintf(`
-				INSERT INTO %s (collection_id, set_id, record_id, chunk_index, chunk_id, chunk_input_hash, token_count, chunk_text, provenance, modality, media_index, media_uri, media_mime, media_sha256, locator)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+				INSERT INTO %s (collection_id, set_id, record_id, chunk_index, chunk_id, chunk_input_hash, token_count, chunk_text, provenance, modality, media_index, media_uri, media_mime, media_sha256, locator, filter_tokens)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 				RETURNING id`, col.PassagesTable()),
 				col.ID, newSetID, recordID, ch.ChunkIndex, ch.ChunkID, ch.InputHash, ch.TokenCount, ch.Text, provJSON,
-				mod, ch.MediaIndex, ch.MediaURI, ch.MediaMime, ch.MediaSHA256, locJSON,
+				mod, ch.MediaIndex, ch.MediaURI, ch.MediaMime, ch.MediaSHA256, locJSON, filterTokens,
 			).Scan(&passageID); err != nil {
 				return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("insert passage: %w", err)
 			}

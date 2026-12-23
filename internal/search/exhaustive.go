@@ -61,16 +61,17 @@ func (e *Engine) ScoreExhaustive(
 		args := append([]any{lexQ}, compiled.Args...)
 		var q string
 		if col.HasPassages() {
+			text, idx := col.PassageText("p")
 			q = fmt.Sprintf(`
-				SELECT r.external_id, MIN(p.chunk_text <@> to_bm25query($1, '%s')) AS best_neg_bm25
+				SELECT r.external_id, MIN(%s <@> to_bm25query($1, '%s')) AS best_neg_bm25
 				FROM %s p
 				JOIN %s r ON r.id = p.record_id
 				WHERE NOT r.deleted AND (%s)
 				GROUP BY r.external_id
-				HAVING MIN(p.chunk_text <@> to_bm25query($1, '%s')) < 0
+				HAVING MIN(%s <@> to_bm25query($1, '%s')) < 0
 				ORDER BY best_neg_bm25 ASC
 				LIMIT %d`,
-				col.PassagesBM25Idx(), col.PassagesTable(), col.RecordsTable(), compiled.SQL, col.PassagesBM25Idx(), maxRecords,
+				text, idx, col.PassagesTable(), col.RecordsTable(), compiled.SQL, text, idx, maxRecords,
 			)
 		} else {
 			q = fmt.Sprintf(`

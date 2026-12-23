@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	pgvector "github.com/pgvector/pgvector-go"
 	"github.com/shedrachokonofua/delphi/internal/analytics"
 	"github.com/shedrachokonofua/delphi/internal/db"
@@ -221,6 +222,7 @@ type Engine struct {
 	RouteL2      L2Cache
 	embedCache   *ttlLRU[string, []float32]
 	routeCache   *ttlLRU[string, *judge.RouteDecision]
+	lexemeCache  *ttlLRU[string, []string]
 }
 
 func NewEngine(store *db.Store, sched *worker.Scheduler, judges ...judge.Judge) *Engine {
@@ -231,11 +233,12 @@ func NewEngine(store *db.Store, sched *worker.Scheduler, judges ...judge.Judge) 
 		}
 	}
 	return &Engine{
-		Store:      store,
-		Scheduler:  sched,
-		Judges:     jm,
-		embedCache: newTTLLRU[string, []float32](1024, 15*time.Minute),
-		routeCache: newTTLLRU[string, *judge.RouteDecision](512, 10*time.Minute),
+		Store:       store,
+		Scheduler:   sched,
+		Judges:      jm,
+		embedCache:  newTTLLRU[string, []float32](1024, 15*time.Minute),
+		routeCache:  newTTLLRU[string, *judge.RouteDecision](512, 10*time.Minute),
+		lexemeCache: newTTLLRU[string, []string](lexemeCacheSize, lexemeCacheTTL),
 	}
 }
 
@@ -1452,6 +1455,27 @@ func (e *Engine) runLexicalLeg(
 		modWhere += fmt.Sprintf(" AND r.id = ANY(%s::bigint[])", p)
 	}
 
+	// Evaluate what the filter implies inside the BM25 index. The full predicate above still applies.
+	text, idx := col.PassageText("p")
+	recordJoin := fmt.Sprintf("JOIN %s r ON r.id = p.record_id", col.RecordsTable())
+	var conditions []string
+	if target != "records" && col.FilterIndexReady {
+		if pd := filter.PushdownFor(col, refinements, mandatoryFilter, rootFilter); pd.TSQuery != "" {
+			lexemes, err := e.queryLexemes(ctx, col.TextConfig, query)
+			if err != nil {
+				return nil, fmt.Errorf("query lexemes: %w", err)
+			}
+			if len(lexemes) == 0 {
+				return nil, nil // only stop words: nothing can score
+			}
+			conditions = indexConditions(pd, lexemes)
+			modWhere += fmt.Sprintf(" AND %s @@ $%d::tsquery", text, len(args)+1)
+			// OFFSET 0 keeps the filter out of the subquery, so records can only be reached by primary key.
+			// Otherwise a filter the planner believes is rare makes it scan the whole table to apply it.
+			recordJoin = fmt.Sprintf("CROSS JOIN LATERAL (SELECT * FROM %s WHERE collection_id = %d AND id = p.record_id OFFSET 0) r", col.RecordsTable(), col.ID)
+		}
+	}
+
 	// CRITICAL pg_textsearch optimization: SELECT the exact same `<@>` expression as ORDER BY
 	// (NO unary minus in SQL!) and omit TOASTed body/chunk_text/fields so Postgres reuses the
 	// BM25 index score directly instead of detoasting & re-tokenizing every document (100x+ faster!).
@@ -1467,44 +1491,44 @@ func (e *Engine) runLexicalLeg(
 	} else {
 		q = fmt.Sprintf(`
 			SELECT r.id, p.id, r.external_id, r.version, COALESCE(r.group_key,''), r.occurred_at,
-			       p.chunk_text <@> to_bm25query($1, '%s') AS neg_bm25
+			       %s <@> to_bm25query($1, '%s') AS neg_bm25
 			FROM %s p
-			JOIN %s r ON r.id = p.record_id
+			%s
 			WHERE NOT r.deleted AND (%s)%s
-			ORDER BY p.chunk_text <@> to_bm25query($1, '%s')
-			LIMIT %d`, col.PassagesBM25Idx(), col.PassagesTable(), col.RecordsTable(), compiled.SQL, modWhere, col.PassagesBM25Idx(), candLimit)
+			ORDER BY %s <@> to_bm25query($1, '%s')
+			LIMIT %d`, text, idx, col.PassagesTable(), recordJoin, compiled.SQL, modWhere, text, idx, candLimit)
 	}
 
-	rows, err := e.Store.Pool.Query(ctx, q, args...)
+	var found []lexicalRow
+	if len(conditions) > 0 {
+		found, err = e.rankWithinIndex(ctx, col.TextConfig, q, args, conditions, candLimit)
+	} else {
+		var rows pgx.Rows
+		if rows, err = e.Store.Pool.Query(ctx, q, args...); err == nil {
+			found, err = pgx.CollectRows(rows, scanLexicalRow)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var ids []string
 	rank := 0
-	for rows.Next() {
-		var recID, pasID, ver int64
-		var extID, grpVal string
-		var occ *time.Time
-		var negBM25 float64
-		if err := rows.Scan(&recID, &pasID, &extID, &ver, &grpVal, &occ, &negBM25); err != nil {
-			return nil, err
-		}
-		bm25 := -negBM25
+	for _, r := range found {
+		bm25 := -r.negBM25
 		if bm25 <= 0 {
 			continue
 		}
 		rank++
-		key := fmt.Sprintf("p:%d", pasID)
-		if pasID == 0 {
-			key = fmt.Sprintf("r:%d", recID)
+		key := fmt.Sprintf("p:%d", r.passageID)
+		if r.passageID == 0 {
+			key = fmt.Sprintf("r:%d", r.recordID)
 		}
 		c, ok := cands[key]
 		if !ok {
 			c = &candItem{
-				key: key, recordID: recID, passageID: pasID, externalID: extID,
-				version: ver, groupVal: grpVal, occurredAt: occ,
+				key: key, recordID: r.recordID, passageID: r.passageID, externalID: r.externalID,
+				version: r.version, groupVal: r.groupVal, occurredAt: r.occurredAt,
 			}
 			cands[key] = c
 		}
@@ -1515,7 +1539,7 @@ func (e *Engine) runLexicalLeg(
 		}
 		ids = append(ids, key)
 	}
-	return ids, rows.Err()
+	return ids, nil
 }
 
 func (e *Engine) runVectorLeg(
