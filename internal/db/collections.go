@@ -91,6 +91,15 @@ func ResolveTextConfig(cfg string) (string, error) {
 	return "", fmt.Errorf("%w: invalid text_config %q (allowed: english, simple, code, delphi_code, or standard PostgreSQL language configs)", ErrBadRequest, cfg)
 }
 
+// indexTextConfig qualifies a resolved text config for index DDL. Since PostgreSQL 17 index builds run with
+// search_path = pg_catalog, where Delphi's own configuration is not visible.
+func indexTextConfig(cfg string) string {
+	if cfg == "delphi_code" {
+		return "public.delphi_code"
+	}
+	return cfg
+}
+
 // ValidNamespacePrefix validates delegated namespace prefix format (must end with '.', '_', or '-').
 func ValidNamespacePrefix(prefix string) bool {
 	return validPrefixRe.MatchString(prefix)
@@ -568,8 +577,8 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 		fmt.Sprintf(`CREATE INDEX records_c%d_media_mod_idx ON public.records_c%d USING gin (media_modalities)`, colID, colID),
 		fmt.Sprintf(`CREATE INDEX records_c%d_actor_trgm_idx ON public.records_c%d USING gin (actor_label gin_trgm_ops) WHERE actor_label IS NOT NULL`, colID, colID),
 		fmt.Sprintf(`CREATE INDEX records_c%d_title_trgm_idx ON public.records_c%d USING gin (title gin_trgm_ops) WHERE title IS NOT NULL`, colID, colID),
-		fmt.Sprintf(`CREATE INDEX records_c%d_bm25_idx ON public.records_c%d USING bm25 (body) WITH (text_config='%s')`, colID, colID, p.TextConfig),
-		fmt.Sprintf(`CREATE INDEX records_c%d_title_bm25_idx ON public.records_c%d USING bm25 (title) WITH (text_config='%s')`, colID, colID, p.TextConfig),
+		fmt.Sprintf(`CREATE INDEX records_c%d_bm25_idx ON public.records_c%d USING bm25 (body) WITH (text_config='%s')`, colID, colID, indexTextConfig(p.TextConfig)),
+		fmt.Sprintf(`CREATE INDEX records_c%d_title_bm25_idx ON public.records_c%d USING bm25 (title) WITH (text_config='%s')`, colID, colID, indexTextConfig(p.TextConfig)),
 	}
 
 	grantTbls := []string{
@@ -585,7 +594,7 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 			fmt.Sprintf(`ALTER TABLE public.passages_c%d ADD CONSTRAINT fk_p_ps_c%d FOREIGN KEY (collection_id, set_id) REFERENCES public.passage_sets_c%d(collection_id, id) ON DELETE CASCADE`, colID, colID, colID),
 			fmt.Sprintf(`CREATE INDEX passages_c%d_rec_idx ON public.passages_c%d (record_id)`, colID, colID),
 			fmt.Sprintf(`CREATE INDEX passages_c%d_set_idx ON public.passages_c%d (set_id)`, colID, colID),
-			fmt.Sprintf(`CREATE INDEX passages_c%d_bm25_idx ON public.passages_c%d USING bm25 (chunk_text) WITH (text_config='%s')`, colID, colID, p.TextConfig),
+			fmt.Sprintf(`CREATE INDEX passages_c%d_bm25_idx ON public.passages_c%d USING bm25 (chunk_text) WITH (text_config='%s')`, colID, colID, indexTextConfig(p.TextConfig)),
 		)
 		grantTbls = append(grantTbls,
 			fmt.Sprintf("passage_sets_c%d", colID),
