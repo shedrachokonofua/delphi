@@ -26,7 +26,7 @@ const (
 // Writers already store tokens in the same transaction as the record. The indexer re-checks each write once,
 // in write_seq order, which covers what writers cannot: rows that predate tokens, and rows written by an older
 // replica during a rolling deploy or a rollback. When a collection is fully checked it builds the filtered
-// BM25 index and switches search over to it.
+// BM25 index and switches search over to it. Each embedding generation then gets the same treatment.
 
 // RunFilterIndexer checks all collections every interval until ctx ends. Any number of replicas may run it;
 // an advisory lock lets one work at a time.
@@ -84,6 +84,10 @@ func (s *Service) IndexFilters(ctx context.Context, logger *slog.Logger) error {
 		}
 		if err := indexCollectionFilters(ctx, conn, &cols[i], logger); err != nil {
 			logger.WarnContext(ctx, "filter indexing failed", "collection", cols[i].Name, "err", err)
+			continue // vectors copy their tokens from the passages
+		}
+		if err := indexVectorFilters(ctx, conn, &cols[i], logger); err != nil {
+			logger.WarnContext(ctx, "vector filter indexing failed", "collection", cols[i].Name, "err", err)
 		}
 	}
 	return nil
@@ -215,13 +219,13 @@ func staleTokenRecords(ctx context.Context, conn *pgxpool.Conn, col *db.Collecti
 }
 
 // rewriteFilterTokens recomputes tokens under a row lock, so a concurrent metadata edit cannot be overwritten
-// with older values. The short lock_timeout makes the indexer, never an ingesting writer, give way.
+// with older values, and a concurrent embedding cannot be published with the tokens it replaces. The short lock_timeout makes the indexer, never an ingesting writer, give way.
 func rewriteFilterTokens(ctx context.Context, conn *pgxpool.Conn, col *db.Collection, ids []int64) error {
 	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '500ms'`); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, fmt.Sprintf(`SELECT id, fields, tags FROM %s WHERE id = ANY($1) ORDER BY id FOR SHARE`, col.RecordsTable()), ids)
+		rows, err := tx.Query(ctx, fmt.Sprintf(`SELECT id, fields, tags FROM %s WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE`, col.RecordsTable()), ids)
 		if err != nil {
 			return err
 		}
@@ -265,17 +269,8 @@ func storedRecordTokens(fieldsRaw []byte, tags []string) (string, error) {
 // buildFilterIndex creates the index without blocking writers. An interrupted concurrent build leaves an
 // invalid index behind, which is dropped and built again.
 func buildFilterIndex(ctx context.Context, conn *pgxpool.Conn, col *db.Collection) error {
-	var exists, valid bool
-	if err := conn.QueryRow(ctx, `
-		SELECT count(*) > 0, COALESCE(bool_and(indisvalid), false)
-		FROM pg_index WHERE indexrelid = to_regclass($1)`, "public."+col.PassagesFilterBM25Idx(),
-	).Scan(&exists, &valid); err != nil {
+	if err := dropInvalidIndex(ctx, conn, col.PassagesFilterBM25Idx()); err != nil {
 		return err
-	}
-	if exists && !valid {
-		if _, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY public.`+col.PassagesFilterBM25Idx()); err != nil {
-			return err
-		}
 	}
 	for _, stmt := range db.FilterIndexDDL(col.ID, col.TextConfig, true) {
 		if _, err := conn.Exec(ctx, stmt); err != nil {
@@ -283,6 +278,17 @@ func buildFilterIndex(ctx context.Context, conn *pgxpool.Conn, col *db.Collectio
 		}
 	}
 	return nil
+}
+
+func dropInvalidIndex(ctx context.Context, conn *pgxpool.Conn, name string) error {
+	var invalid bool
+	if err := conn.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass($1) AND NOT indisvalid)`, "public."+name,
+	).Scan(&invalid); err != nil || !invalid {
+		return err
+	}
+	_, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY public.`+name)
+	return err
 }
 
 func dropLegacyPassageIndex(ctx context.Context, conn *pgxpool.Conn, col *db.Collection, logger *slog.Logger) error {

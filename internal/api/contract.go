@@ -382,7 +382,10 @@ type TimingMs struct {
 	QueryEmbed int `json:"query_embed"`
 	Vector     int `json:"vector"`
 	Graph      int `json:"graph"`
+	Load       int `json:"load" doc:"Reading the text and fields of candidates and hits"`
 	Judge      int `json:"judge"`
+	Rank       int `json:"rank" doc:"Learned ranking and diversity"`
+	Facets     int `json:"facets"`
 	Total      int `json:"total"`
 }
 

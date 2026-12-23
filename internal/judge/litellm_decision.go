@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/shedrachokonofua/delphi/internal/lru"
 )
 
 // ClassifyRequest runs a single-pass predicate/choice classification for async derived.* auto-tagging.
@@ -69,6 +71,8 @@ type LiteLLMDecisionJudge struct {
 	Model        string // LiteLLM model_name, e.g. "gemini/gemini-decision-1"
 	Egress       bool   // true for external cloud decision models
 	Client       *http.Client
+
+	scores *lru.Cache[scoreKey, cachedScore]
 }
 
 func NewLiteLLMDecisionJudge(providerName, baseURL, apiKey, model string, requiresEgress bool) *LiteLLMDecisionJudge {
@@ -84,12 +88,13 @@ func NewLiteLLMDecisionJudge(providerName, baseURL, apiKey, model string, requir
 		APIKey:       apiKey,
 		Model:        model,
 		Egress:       requiresEgress,
-		Client:       &http.Client{Timeout: 30 * time.Second},
+		Client:       &http.Client{Timeout: 30 * time.Second, Transport: decisionTransport()},
+		scores:       lru.New[scoreKey, cachedScore](scoreCacheSize, scoreCacheTTL),
 	}
 }
 
-func (j *LiteLLMDecisionJudge) Name() string          { return j.ProviderName }
-func (j *LiteLLMDecisionJudge) RequiresEgress() bool  { return j.Egress }
+func (j *LiteLLMDecisionJudge) Name() string            { return j.ProviderName }
+func (j *LiteLLMDecisionJudge) RequiresEgress() bool    { return j.Egress }
 func (j *LiteLLMDecisionJudge) Prewarm(context.Context) {}
 
 func (j *LiteLLMDecisionJudge) endpoint() string {
@@ -145,148 +150,13 @@ func (j *LiteLLMDecisionJudge) call(ctx context.Context, input string, questions
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	lat := time.Since(start).Milliseconds()
 	if resp.StatusCode >= 300 {
-		return nil, lat, fmt.Errorf("%s HTTP %d: %s", j.ProviderName, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, lat, &statusError{provider: j.ProviderName, code: resp.StatusCode, body: strings.TrimSpace(string(raw))}
 	}
 	var parsed decisionResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, lat, fmt.Errorf("parse /v1/decisions response: %w", err)
 	}
 	return &parsed, lat, nil
-}
-
-// Score evaluates up to 128 candidates in one forward pass via LiteLLM POST /v1/decisions.
-func (j *LiteLLMDecisionJudge) Score(ctx context.Context, req ScoreRequest) (*ScoreResponse, error) {
-	if len(req.Candidates) == 0 {
-		return &ScoreResponse{
-			Provider:         j.Name(),
-			ModelRev:         j.Model,
-			CalibrationState: "calibrated",
-			Scores:           map[string]ScoreItem{},
-		}, nil
-	}
-	maxCand := req.MaxCandidates
-	if maxCand <= 0 || maxCand > 128 {
-		maxCand = 40
-	}
-	maxTok := req.MaxTokens
-	if maxTok <= 0 {
-		maxTok = 32000
-	}
-	deadlineMs := req.DeadlineMs
-	if deadlineMs <= 0 {
-		deadlineMs = 4000
-	}
-
-	budgeted := make([]Candidate, 0, min(len(req.Candidates), maxCand))
-	usedTokens := 0
-	var inputBuf strings.Builder
-	inputBuf.WriteString("Query: ")
-	inputBuf.WriteString(req.Query)
-	if strings.TrimSpace(req.Criteria) != "" {
-		inputBuf.WriteString("\nCriteria: ")
-		inputBuf.WriteString(strings.TrimSpace(req.Criteria))
-	}
-	inputBuf.WriteString("\n\nCandidate Passages:\n")
-
-	questions := make([]map[string]any, 0, min(len(req.Candidates), maxCand))
-	qNameToKey := make(map[string]string, min(len(req.Candidates), maxCand))
-	for _, c := range req.Candidates {
-		if len(budgeted) >= maxCand {
-			break
-		}
-		ct := c.TokenCount
-		if ct <= 0 {
-			ct = max(1, len(strings.Fields(c.Text))*13/10)
-		}
-		if len(budgeted) > 0 && usedTokens+ct > maxTok {
-			break
-		}
-		usedTokens += ct
-		idx := len(budgeted)
-		budgeted = append(budgeted, c)
-		qName := fmt.Sprintf("p_%d", idx)
-		qNameToKey[qName] = c.Key
-		fmt.Fprintf(&inputBuf, "[P%d]\n%s\n\n", idx, c.Text)
-
-		if req.Mode == "rubric" {
-			questions = append(questions, map[string]any{
-				"type":         "score",
-				"name":         qName,
-				"instructions": fmt.Sprintf("Rate how strongly passage [P%d] matches the query and criteria.", idx),
-				"levels": []map[string]string{
-					{"label": "irrelevant"},
-					{"label": "weak"},
-					{"label": "partial"},
-					{"label": "good"},
-					{"label": "strong"},
-					{"label": "exact"},
-				},
-			})
-		} else {
-			questions = append(questions, map[string]any{
-				"type":         "predicate",
-				"name":         qName,
-				"instructions": fmt.Sprintf("Does passage [P%d] contain concrete evidence relevant to the query and criteria?", idx),
-			})
-		}
-	}
-
-	callCtx, cancel := context.WithTimeout(ctx, time.Duration(deadlineMs)*time.Millisecond)
-	defer cancel()
-
-	parsed, lat, err := j.call(callCtx, inputBuf.String(), questions)
-	if err != nil {
-		return nil, err
-	}
-
-	scores := make(map[string]ScoreItem, len(parsed.Answers))
-	for i, a := range parsed.Answers {
-		key := ""
-		if orig, ok := qNameToKey[a.Name]; ok {
-			key = orig
-		} else if a.Name != "" {
-			key = a.Name
-		} else if i < len(budgeted) {
-			key = budgeted[i].Key
-		}
-		if req.Mode == "rubric" || a.Type == "score" {
-			norm := a.Score / 5.0
-			scores[key] = ScoreItem{
-				Key:          key,
-				RawScore:     norm,
-				Prob:         nil, // ordinal score != calibrated binary probability
-				DecisionType: "score",
-			}
-		} else {
-			p := a.Probability
-			scores[key] = ScoreItem{
-				Key:          key,
-				RawScore:     p,
-				Prob:         &p,
-				DecisionType: "predicate",
-			}
-		}
-	}
-
-	modelRev := parsed.Model
-	if modelRev == "" {
-		modelRev = j.Model
-	}
-	calRev := modelRev + ":decisions"
-	calState := "calibrated"
-	if req.Mode == "rubric" {
-		calState = "none"
-	}
-	return &ScoreResponse{
-		Provider:         j.Name(),
-		ModelRev:         modelRev,
-		CalibrationState: calState,
-		CalibrationRev:   &calRev,
-		JudgedCount:      len(scores),
-		BudgetedCount:    len(budgeted),
-		Scores:           scores,
-		LatencyMs:        int(lat),
-	}, nil
 }
 
 // Classify executes a single predicate or choice question via LiteLLM POST /v1/decisions.

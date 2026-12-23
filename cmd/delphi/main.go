@@ -157,6 +157,7 @@ func main() {
 	}
 	analyticsRec := analytics.NewRecorder(store, reg, 4096)
 	defer analyticsRec.Close()
+	defer ltrSvc.FlushFeatureLogs()
 	analyticsSvc := analytics.NewService(store)
 
 	eng := search.NewEngine(store, sched, localJudge, decisionJudge, geminiJudge, jevJudge)

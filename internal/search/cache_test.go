@@ -1,12 +1,13 @@
 package search
 
 import (
+	"github.com/shedrachokonofua/delphi/internal/lru"
 	"testing"
 	"time"
 )
 
 func TestTTLLRUEvictionAndExpiry(t *testing.T) {
-	c := newTTLLRU[string, int](2, 50*time.Millisecond)
+	c := lru.New[string, int](2, 50*time.Millisecond)
 	c.Set("a", 1)
 	c.Set("b", 2)
 	if v, ok := c.Get("a"); !ok || v != 1 {

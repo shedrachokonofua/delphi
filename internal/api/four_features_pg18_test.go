@@ -91,7 +91,9 @@ CREATE TABLE embedding_generations (
   chunker_version    TEXT NOT NULL DEFAULT 'v1',
   modalities         TEXT[] NOT NULL DEFAULT ARRAY['text'],
   status             TEXT NOT NULL DEFAULT 'active',
-  created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  filter_index_seq   BIGINT,
+  filter_index_ready_at TIMESTAMPTZ
 );
 CREATE TABLE records (
   collection_id      INT NOT NULL,

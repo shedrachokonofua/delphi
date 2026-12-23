@@ -3,6 +3,8 @@ package filter
 import (
 	"crypto/sha256"
 	"encoding/base32"
+	"encoding/binary"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -10,8 +12,9 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/db"
 )
 
-// Filter tokens put a record's exact-match metadata inside the passage BM25 index, so a filtered search
-// intersects posting lists instead of ranking the whole collection and discarding other tenants' rows.
+// Filter tokens put a record's exact-match metadata inside the passage BM25 index and beside each vector, so a
+// filtered search intersects posting lists instead of ranking the whole collection and discarding other
+// tenants' rows.
 //
 // A token is a short hash of one (field, value) pair or one tag. Every field is tokenized, declared or not:
 // tokens then never depend on the field schema, and a schema change needs no rebuild.
@@ -30,6 +33,24 @@ var tokenEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithP
 func hashToken(parts ...string) string {
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return "x0" + tokenEncoding.EncodeToString(sum[:])[:10]
+}
+
+// TokenIDs converts the tokens stored beside a passage into the integers stored beside its vector. An integer is a
+// token's first 32 bits: rows stay small, and a collision still only costs one rejected row.
+func TokenIDs(tokens string) []int32 {
+	ids := []int32{}
+	for t := range strings.FieldsSeq(tokens) {
+		ids = append(ids, tokenID(t))
+	}
+	return ids
+}
+
+func tokenID(token string) int32 {
+	raw, err := tokenEncoding.DecodeString(token[2:10])
+	if err != nil {
+		panic("filter: malformed token " + strconv.Quote(token)) // only hashToken makes tokens
+	}
+	return int32(binary.BigEndian.Uint32(raw))
 }
 
 func fieldToken(field, value string) string { return hashToken("f", field, value) }
@@ -83,10 +104,44 @@ func parseSQLInt(raw string) (int64, bool) {
 	return n, err == nil
 }
 
-// Pushdown is a tsquery over filter tokens that every row matching the filter satisfies.
+// Pushdown is a condition over filter tokens that every row matching the filter satisfies.
 type Pushdown struct {
 	TSQuery string // empty when no part of the filter can be evaluated in the index
 	Tokens  int
+	Exact   bool // apart from hash collisions, only rows matching the filter satisfy it
+
+	op    string // " & " or " | " between parts, empty for a single token
+	parts []Pushdown
+}
+
+// SQL returns the same condition over a column of TokenIDs, with its arguments numbered from startArg.
+func (p Pushdown) SQL(column string, startArg int) (string, []any) {
+	if p.TSQuery == "" {
+		return "TRUE", nil
+	}
+	if p.op == "" {
+		return fmt.Sprintf("%s @> $%d::int4[]", column, startArg), []any{[]int32{tokenID(p.TSQuery)}}
+	}
+	operator, join := "@>", " AND "
+	if p.op == " | " {
+		operator, join = "&&", " OR "
+	}
+	var ids []int32
+	var conds []string
+	var args []any
+	for _, part := range p.parts {
+		if part.op == "" {
+			ids = append(ids, tokenID(part.TSQuery))
+			continue
+		}
+		sql, a := part.SQL(column, startArg+len(args))
+		conds, args = append(conds, sql), append(args, a...)
+	}
+	if len(ids) > 0 {
+		conds = append(conds, fmt.Sprintf("%s %s $%d::int4[]", column, operator, startArg+len(args)))
+		args = append(args, ids)
+	}
+	return "(" + strings.Join(conds, join) + ")", args
 }
 
 // PushdownFor derives the index-side condition implied by the conjunction of the given filters and facet
@@ -126,30 +181,33 @@ func implied(col *db.Collection, n *Node, budget int) Pushdown {
 
 // impliedAll keeps whichever conjuncts fit: dropping one only widens the condition.
 func impliedAll(col *db.Collection, nodes []Node, budget int) Pushdown {
-	var parts []string
-	used := 0
+	var parts []Pushdown
+	used, exact := 0, true
 	for i := range nodes {
-		if p := implied(col, &nodes[i], budget-used); p.TSQuery != "" {
-			parts = append(parts, p.TSQuery)
+		p := implied(col, &nodes[i], budget-used)
+		exact = exact && p.Exact
+		if p.TSQuery != "" {
+			parts = append(parts, p)
 			used += p.Tokens
 		}
 	}
-	return joinTokens(parts, " & ", used)
+	return combine(parts, " & ", exact)
 }
 
 // impliedAny needs every alternative: a missing one would drop rows that match only it.
 func impliedAny(col *db.Collection, nodes []Node, budget int) Pushdown {
-	parts := make([]string, 0, len(nodes))
-	used := 0
+	parts := make([]Pushdown, 0, len(nodes))
+	used, exact := 0, true
 	for i := range nodes {
 		p := implied(col, &nodes[i], budget-used)
 		if p.TSQuery == "" {
 			return Pushdown{}
 		}
-		parts = append(parts, p.TSQuery)
+		exact = exact && p.Exact
+		parts = append(parts, p)
 		used += p.Tokens
 	}
-	return joinTokens(parts, " | ", used)
+	return combine(parts, " | ", exact)
 }
 
 func impliedLeaf(col *db.Collection, n *Node, budget int) Pushdown {
@@ -198,19 +256,29 @@ func tokenSet(vals []string, op string, budget int, tok func(string) string) Pus
 	if len(vals) == 0 || len(vals) > budget {
 		return Pushdown{}
 	}
-	parts := make([]string, len(vals))
+	parts := make([]Pushdown, len(vals))
 	for i, v := range vals {
-		parts[i] = tok(v)
+		parts[i] = Pushdown{TSQuery: tok(v), Tokens: 1, Exact: true}
 	}
-	return joinTokens(parts, op, len(vals))
+	return combine(parts, op, true)
 }
 
-func joinTokens(parts []string, op string, tokens int) Pushdown {
+// combine joins conditions with op. Without any part it returns the empty condition, which is exact only when there
+// was no filter to begin with.
+func combine(parts []Pushdown, op string, exact bool) Pushdown {
 	switch len(parts) {
 	case 0:
-		return Pushdown{}
+		return Pushdown{Exact: exact}
 	case 1:
-		return Pushdown{TSQuery: parts[0], Tokens: tokens}
+		p := parts[0]
+		p.Exact = exact
+		return p
 	}
-	return Pushdown{TSQuery: "(" + strings.Join(parts, op) + ")", Tokens: tokens}
+	sql := make([]string, len(parts))
+	tokens := 0
+	for i, p := range parts {
+		sql[i] = p.TSQuery
+		tokens += p.Tokens
+	}
+	return Pushdown{TSQuery: "(" + strings.Join(sql, op) + ")", Tokens: tokens, Exact: exact, op: op, parts: parts}
 }

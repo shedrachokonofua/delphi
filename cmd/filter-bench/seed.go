@@ -188,6 +188,7 @@ func seed(ctx context.Context, store *db.Store, name string, total int) error {
 		fmt.Sprintf(`CREATE INDEX %s ON public.%s USING bm25 (chunk_text) WITH (text_config='english')`, col.PassagesBM25Idx(), col.PassagesTable()),
 		// Start as a collection from before filter tokens, so a seeded run also exercises the upgrade.
 		fmt.Sprintf(`UPDATE collections SET filter_index_ready_at = NULL WHERE id = %d`, col.ID),
+		fmt.Sprintf(`UPDATE embedding_generations SET filter_index_ready_at = NULL, filter_index_seq = NULL WHERE id = %d`, col.ActiveGeneration),
 		fmt.Sprintf(`CREATE INDEX %s ON public.%s USING bm25 (body) WITH (text_config='english')`, col.RecordsBM25Idx(), col.RecordsTable()),
 		fmt.Sprintf(`CREATE INDEX %s ON public.%s USING bm25 (title) WITH (text_config='english')`, col.RecordsTitleBM25Idx(), col.RecordsTable()),
 		fmt.Sprintf(`VACUUM ANALYZE public.%s, public.%s, public.%s, public.%s`, col.RecordsTable(), col.PassagesTable(), col.BitsTable(), col.VectorsTable()),

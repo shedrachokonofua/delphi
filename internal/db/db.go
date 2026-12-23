@@ -15,12 +15,6 @@ import (
 	sqlschema "github.com/shedrachokonofua/delphi/sql"
 )
 
-type freshnessCacheEntry struct {
-	pendingEmbedJobs   int
-	generationCoverage float64
-	expiresAt          time.Time
-}
-
 // Store wraps pgxpool and serializes partition DDL lifecycle operations cleanly.
 type Store struct {
 	Pool          *pgxpool.Pool
@@ -381,6 +375,18 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return fmt.Errorf("0010_filter_tokens.sql: %w", err)
 		}
 		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0010_filter_tokens') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
+	var m11 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0011_vector_filter_tokens')`).Scan(&m11); err != nil {
+		return err
+	}
+	if !m11 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0011SQL); err != nil {
+			return fmt.Errorf("0011_vector_filter_tokens.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0011_vector_filter_tokens') ON CONFLICT DO NOTHING`); err != nil {
 			return err
 		}
 	}

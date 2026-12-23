@@ -315,7 +315,7 @@ func TestHAMigrationsReadOnlyGrantsAndDDLConcurrency(t *testing.T) {
 	if err := adminPool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatal(err)
 	}
-	if migCount != 10 {
+	if migCount != 11 {
 		t.Fatalf("expected 10 schema_migrations rows, got %d", migCount)
 	}
 

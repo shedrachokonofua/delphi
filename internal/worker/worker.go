@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,9 +20,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	pgvector "github.com/pgvector/pgvector-go"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/events"
+	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
 	"github.com/shedrachokonofua/delphi/internal/media"
@@ -908,11 +911,58 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	}
 
 	// Phase 3: Final CAS-fenced publication transaction!
-	pubTx, err := w.Store.Pool.Begin(ctx)
+	pubTx, err := w.beginPublish(ctx, recTable, recIDs)
 	if err != nil {
 		return true, err
 	}
 	defer pubTx.Rollback(ctx)
+
+	// The records may have been edited while the model ran. They cannot change any more, so read what goes beside
+	// the vectors again.
+	recRows, err = pubTx.Query(ctx, fmt.Sprintf(`
+		SELECT id, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags
+		FROM %s WHERE id = ANY($1)`, recTable), recIDs)
+	if err != nil {
+		return true, err
+	}
+	for recRows.Next() {
+		var cur recordMeta
+		if err := recRows.Scan(&cur.id, &cur.groupKey, &cur.occurredAt, &cur.validFrom, &cur.validUntil, &cur.k1, &cur.k2, &cur.b1, &cur.tags); err != nil {
+			recRows.Close()
+			return true, err
+		}
+		if rm := recordsByID[cur.id]; rm != nil {
+			rm.groupKey, rm.occurredAt, rm.validFrom, rm.validUntil = cur.groupKey, cur.occurredAt, cur.validFrom, cur.validUntil
+			rm.k1, rm.k2, rm.b1 = cur.k1, cur.k2, cur.b1
+			if cur.tags != nil {
+				rm.tags = cur.tags
+			}
+		}
+	}
+	if err := recRows.Err(); err != nil {
+		return true, err
+	}
+	passageIDs := make([]int64, 0, len(items))
+	for _, it := range items {
+		passageIDs = append(passageIDs, it.pp.id)
+	}
+	tokenRows, err := pubTx.Query(ctx, fmt.Sprintf(`SELECT id, filter_tokens FROM %s WHERE id = ANY($1)`, pasTable), passageIDs)
+	if err != nil {
+		return true, err
+	}
+	filterTokens := make(map[int64][]int32, len(items))
+	for tokenRows.Next() {
+		var id int64
+		var tokens string
+		if err := tokenRows.Scan(&id, &tokens); err != nil {
+			tokenRows.Close()
+			return true, err
+		}
+		filterTokens[id] = filter.TokenIDs(tokens)
+	}
+	if err := tokenRows.Err(); err != nil {
+		return true, err
+	}
 
 	validRows, err := pubTx.Query(ctx, fmt.Sprintf(`
 		SELECT j.id, r.current_set_id
@@ -948,8 +998,8 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	validRows.Close()
 
 	insertBitsSQL := fmt.Sprintf(`
-		INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags, modality)
-		VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags, modality, filter_tokens)
+		VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		ON CONFLICT (generation_id, passage_id) DO UPDATE SET
 			bits = EXCLUDED.bits,
 			group_key = EXCLUDED.group_key,
@@ -960,7 +1010,8 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 			slot_k2 = EXCLUDED.slot_k2,
 			slot_b1 = EXCLUDED.slot_b1,
 			tags = EXCLUDED.tags,
-			modality = EXCLUDED.modality`, bitsTable)
+			modality = EXCLUDED.modality,
+			filter_tokens = EXCLUDED.filter_tokens`, bitsTable)
 	insertVecSQL := fmt.Sprintf(`
 		INSERT INTO %s (generation_id, passage_id, chunk_input_hash, embedding)
 		VALUES ($1,$2,$3,$4)
@@ -993,7 +1044,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 			if mod == "" {
 				mod = "text"
 			}
-			batch.Queue(insertBitsSQL, genID, pp.id, rm.id, bits, rm.groupKey, rm.occurredAt, rm.validFrom, rm.validUntil, rm.k1, rm.k2, rm.b1, rm.tags, mod)
+			batch.Queue(insertBitsSQL, genID, pp.id, rm.id, bits, rm.groupKey, rm.occurredAt, rm.validFrom, rm.validUntil, rm.k1, rm.k2, rm.b1, rm.tags, mod, filterTokens[pp.id])
 			batch.Queue(insertVecSQL, genID, pp.id, pp.inputHash, hv)
 			publishedPassage[pp.id] = struct{}{}
 		}
@@ -1036,6 +1087,37 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 		}
 	}
 	return true, nil
+}
+
+const (
+	publishLockTries = 50
+	publishLockPause = 100 * time.Millisecond
+)
+
+// beginPublish starts the transaction that stores embeddings and locks their records against edits, so the vectors
+// cannot miss a metadata change. It never waits while holding a lock, because a batch of edits that holds some of the
+// same records in another order would then deadlock. Instead it lets go and tries again.
+func (w *Worker) beginPublish(ctx context.Context, recTable string, recIDs []int64) (pgx.Tx, error) {
+	for try := 1; ; try++ {
+		tx, err := w.Store.Pool.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		_, err = tx.Exec(ctx, fmt.Sprintf(`SELECT 1 FROM %s WHERE id = ANY($1) FOR SHARE NOWAIT`, recTable), recIDs)
+		if err == nil {
+			return tx, nil
+		}
+		_ = tx.Rollback(ctx)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" || try == publishLockTries {
+			return nil, fmt.Errorf("lock records to publish embeddings: %w", err)
+		}
+		select {
+		case <-time.After(publishLockPause):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (w *Worker) processEvalJob(ctx context.Context, job leasedJob) error {

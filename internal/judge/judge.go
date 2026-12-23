@@ -31,6 +31,7 @@ type ScoreRequest struct {
 	MaxTokens         int
 	MaxImages         int
 	DeadlineMs        int
+	CacheScope        string // scores are only reused between requests with the same scope
 }
 
 // ScoreItem holds the honest judge output for one candidate.

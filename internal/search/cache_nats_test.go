@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/shedrachokonofua/delphi/internal/lru"
 	"math"
 	"net"
 	"os/exec"
@@ -236,7 +237,7 @@ func TestNATSJetStreamL2LiveServer(t *testing.T) {
 }
 
 func BenchmarkTTLLRUGet(b *testing.B) {
-	c := newTTLLRU[string, []float32](1024, 15*time.Minute)
+	c := lru.New[string, []float32](1024, 15*time.Minute)
 	k := ScopedCacheKey("scope", "model", "instruct", "ripgrep regex")
 	c.Set(k, make([]float32, 1024))
 	b.ResetTimer()

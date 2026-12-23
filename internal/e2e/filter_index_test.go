@@ -25,6 +25,11 @@ type filterFixture struct {
 
 func newFilterFixture(t *testing.T, name, textConfig string) *filterFixture {
 	t.Helper()
+	return newFixture(t, name, textConfig, db.StorageClassLexicalOnly)
+}
+
+func newFixture(t *testing.T, name, textConfig, storageClass string) *filterFixture {
+	t.Helper()
 	dsn := os.Getenv("DELPHI_TEST_DSN")
 	if dsn == "" {
 		t.Skip("set DELPHI_TEST_DSN to run live PostgreSQL integration tests")
@@ -37,7 +42,7 @@ func newFilterFixture(t *testing.T, name, textConfig string) *filterFixture {
 	t.Cleanup(store.Close)
 	_ = store.DeleteCollection(ctx, name)
 	if _, err := store.UpsertCollection(ctx, db.UpsertCollectionParams{
-		Name: name, StorageClass: db.StorageClassLexicalOnly, TextConfig: textConfig,
+		Name: name, StorageClass: storageClass, TextConfig: textConfig,
 		FieldSchema: map[string]db.FieldDef{
 			"source": {Type: "keyword"},
 			"kind":   {Type: "keyword", Slot: "slot_k1"},
@@ -146,13 +151,13 @@ func (f *filterFixture) parse(expr string) *filter.Node {
 	return n
 }
 
-func (f *filterFixture) checkMatchesExact() {
-	f.t.Helper()
+// awkwardFilters covers every operator, alone and combined, over the values that seed writes.
+func awkwardFilters() []string {
 	longList := make([]string, 60)
 	for i := range longList {
 		longList[i] = fmt.Sprintf("%q", fmt.Sprintf("missing-%d", i))
 	}
-	filters := []string{
+	return []string{
 		`source = "github:a/b@1.0"`, `source = "o'brien & co"`, `source = "c:\\dir | (x)"`, `source = "日本語 источник"`,
 		`source = ""`, `source = "x0abc"`, `source = "absent"`,
 		`kind = guide`, `code = true`, `code = false`, `line = 7`, `line IN [7, 8, 9]`,
@@ -163,6 +168,11 @@ func (f *filterFixture) checkMatchesExact() {
 		`NOT source = "x0abc"`, `source != "x0abc" AND kind = guide`, `source NOT IN ["x0abc"]`,
 		`line >= 40`, `source PREFIX "git"`, `kind EXISTS`, `kind = guide AND NOT code = true`,
 	}
+}
+
+func (f *filterFixture) checkMatchesExact() {
+	f.t.Helper()
+	filters := awkwardFilters()
 	// More terms than one index condition holds, with the words that matter at both ends of the alphabet.
 	longQuery := "configure wrote"
 	for i := range 150 {

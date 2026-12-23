@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
+	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/shedrachokonofua/delphi/internal/db"
 )
 
@@ -261,10 +264,18 @@ func EvaluatePairwiseNDCG10(weights []float64, pairs []PairwiseSample) float64 {
 // Service manages feature logging, pure-Go LTR training, gated promotion, and rollback.
 type Service struct {
 	Store *db.Store
+
+	logSlots chan struct{} // one per feature log write in progress
+	flushMu  sync.Mutex
 }
 
+const (
+	maxLogWrites    = 4
+	logWriteTimeout = 10 * time.Second
+)
+
 func NewService(store *db.Store) *Service {
-	return &Service{Store: store}
+	return &Service{Store: store, logSlots: make(chan struct{}, maxLogWrites)}
 }
 
 // LoggedCandidate holds one candidate's extracted feature vector for async feature logging.
@@ -274,20 +285,48 @@ type LoggedCandidate struct {
 	Features         []float64
 }
 
-// LogSearchFeatures records top-K candidate features for future LTR training (best-effort).
+// LogSearchFeatures records the features of the top candidates for later training. It returns at once and writes in
+// the background, so a search never waits for the disk. If the database falls behind, entries are dropped.
 func (s *Service) LogSearchFeatures(ctx context.Context, searchID string, colID int, profileName, query string, cands []LoggedCandidate) {
 	if s == nil || s.Store == nil || len(cands) == 0 || searchID == "" {
 		return
 	}
-	maxLog := min(20, len(cands))
-	for i := 0; i < maxLog; i++ {
-		c := cands[i]
-		_, _ = s.Store.Pool.Exec(ctx, `
+	select {
+	case s.logSlots <- struct{}{}:
+	default:
+		return
+	}
+	batch := &pgx.Batch{} // sent as one transaction, so one commit
+	for _, c := range cands[:min(20, len(cands))] {
+		batch.Queue(`
 			INSERT INTO search_feature_logs (search_id, collection_id, profile_name, query_text, record_external_id, position, features)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
 			ON CONFLICT (search_id, record_external_id) DO NOTHING`,
 			searchID, colID, profileName, query, c.RecordExternalID, c.Position, c.Features,
 		)
+	}
+	go func() {
+		defer func() { <-s.logSlots }()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logWriteTimeout)
+		defer cancel()
+		if err := s.Store.Pool.SendBatch(ctx, batch).Close(); err != nil {
+			slog.Warn("log search features", "error", err)
+		}
+	}()
+}
+
+// FlushFeatureLogs waits until every entry logged before the call is stored.
+func (s *Service) FlushFeatureLogs() {
+	if s == nil {
+		return
+	}
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	for range cap(s.logSlots) {
+		s.logSlots <- struct{}{}
+	}
+	for range cap(s.logSlots) {
+		<-s.logSlots
 	}
 }
 
@@ -379,6 +418,7 @@ func (s *Service) TrainAndGate(ctx context.Context, colID int, profileName strin
 	}
 
 	// Collect logged searches with their candidate feature vectors
+	s.FlushFeatureLogs()
 	rows, err := s.Store.Pool.Query(ctx, `
 		SELECT search_id, record_external_id, position, features
 		FROM search_feature_logs

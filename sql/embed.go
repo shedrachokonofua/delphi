@@ -31,3 +31,6 @@ var Migration0009SQL string
 
 //go:embed 0010_filter_tokens.sql
 var Migration0010SQL string
+
+//go:embed 0011_vector_filter_tokens.sql
+var Migration0011SQL string

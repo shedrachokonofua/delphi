@@ -2,6 +2,7 @@ package filter
 
 import (
 	"math/rand/v2"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -106,6 +107,56 @@ func TestPushdownStaysWithinTheOperandBudget(t *testing.T) {
 		if got := strings.Count(pd.TSQuery, "x0"); got != pd.Tokens || got > MaxPushdownTokens {
 			t.Fatalf("%d operands reported as %d in %q", got, pd.Tokens, pd.TSQuery)
 		}
+	}
+}
+
+// An exact condition lets a search stop at the first matching rows, so it must never be claimed for a filter with a
+// part that tokens cannot decide.
+func TestPushdownIsExactOnlyWhenTokensDecideTheWholeFilter(t *testing.T) {
+	seven := int64(7)
+	eq := Node{Field: "source", Op: "eq", StringValue: str("a")}
+	kind := Node{Field: "kind", Op: "in", Strings: []string{"guide", "api"}}
+	above := Node{Field: "line", Op: "gt", IntValue: &seven}
+	long := Node{Field: "source", Op: "in", Strings: make([]string, MaxPushdownTokens+1)}
+	for _, c := range []struct {
+		name    string
+		filters []*Node
+		exact   bool
+	}{
+		{"no filter", nil, true},
+		{"equal", []*Node{&eq}, true},
+		{"nested", []*Node{{Or: []Node{{And: []Node{eq, kind}}, kind}}}, true},
+		{"range", []*Node{&above}, false},
+		{"scope and range", []*Node{&eq, &above}, false},
+		{"and with a range", []*Node{{And: []Node{eq, above}}}, false},
+		{"range inside an alternative", []*Node{{Or: []Node{{And: []Node{eq, above}}, kind}}}, false},
+		{"or with a range", []*Node{{Or: []Node{eq, above}}}, false},
+		{"negation", []*Node{&eq, {Not: &kind}}, false},
+		{"list over budget", []*Node{&kind, &long}, false},
+		{"unknown field", []*Node{{Field: "nope", Op: "eq", StringValue: str("a")}}, false},
+	} {
+		if got := PushdownFor(tokenTestCollection, nil, c.filters...).Exact; got != c.exact {
+			t.Errorf("%s: exact = %v, want %v", c.name, got, c.exact)
+		}
+	}
+}
+
+func TestPushdownSQL(t *testing.T) {
+	id := func(field, value string) int32 { return TokenIDs(fieldToken(field, value))[0] }
+	eq := Node{Field: "source", Op: "eq", StringValue: str("a")}
+	kind := Node{Field: "kind", Op: "in", Strings: []string{"guide", "api"}}
+	sql, args := PushdownFor(tokenTestCollection, nil, &eq, &kind).SQL("b.t", 3)
+	if want := "((b.t && $3::int4[]) AND b.t @> $4::int4[])"; sql != want {
+		t.Errorf("got %s, want %s", sql, want)
+	}
+	if want := []any{[]int32{id("kind", "guide"), id("kind", "api")}, []int32{id("source", "a")}}; !reflect.DeepEqual(args, want) {
+		t.Errorf("arguments %v, want %v", args, want)
+	}
+	if sql, args := (Pushdown{}).SQL("b.t", 3); sql != "TRUE" || args != nil {
+		t.Errorf("no condition gives %s with %v", sql, args)
+	}
+	if ids := TokenIDs(""); ids == nil || len(ids) != 0 {
+		t.Errorf("a record without metadata must have an empty list, not NULL: %#v", ids)
 	}
 }
 

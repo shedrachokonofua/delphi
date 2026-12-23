@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"sort"
 
-	pgvector "github.com/pgvector/pgvector-go"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
+	"github.com/shedrachokonofua/delphi/internal/nearest"
 )
 
 // ExhaustiveScore pairs a record external_id with its exhaustive hybrid relevance score.
@@ -104,52 +104,17 @@ func (e *Engine) ScoreExhaustive(
 		litellmModel := e.Store.GetGenerationLiteLLMModel(ctx, col.ActiveGeneration)
 		qv, embErr := e.Scheduler.EmbedInteractive(ctx, litellmModel, prof.QueryInstruct, query)
 		if embErr == nil && len(qv) > 0 {
-			compiled, cerr := filter.CompileScoped(col, mandatoryFilter, nil, nil, "", nil, "b", "r", 4)
-			if cerr == nil {
-				bitsStr := ingest.BinaryQuantize(qv)
-				hv := pgvector.NewHalfVector(qv)
-				vecDim := len(qv)
-				fromBits := fmt.Sprintf("FROM %s b", col.BitsTable())
-				if compiled.NeedsRecordsJoin {
-					fromBits = fmt.Sprintf("FROM %s b JOIN %s r ON r.id = b.record_id", col.BitsTable(), col.RecordsTable())
-				}
-				sqlStr := fmt.Sprintf(`
-					WITH cand AS MATERIALIZED (
-						SELECT b.passage_id, b.record_id
-						%s
-						WHERE (%s)
-						ORDER BY b.bits <~> $1::bit(%d)
-						LIMIT $3
-					),
-					rescored AS (
-						SELECT c.record_id, MAX(1.0 - (v.embedding <=> $2)) AS cosine
-						FROM cand c
-						JOIN %s v ON v.generation_id = %d AND v.passage_id = c.passage_id
-						GROUP BY c.record_id
-					)
-					SELECT r.external_id, rs.cosine
-					FROM rescored rs
-					JOIN %s r ON r.id = rs.record_id
-					WHERE NOT r.deleted AND rs.cosine > 0
-					ORDER BY rs.cosine DESC
-					LIMIT %d`,
-					fromBits, compiled.SQL, vecDim,
-					col.VectorsTable(), col.ActiveGeneration,
-					col.RecordsTable(), maxRecords,
-				)
-				args := append([]any{bitsStr, hv, maxRecords}, compiled.Args...)
-				rows, qerr := e.Store.Pool.Query(ctx, sqlStr, args...)
-				if qerr == nil {
-					rank := 0
-					for rows.Next() {
-						var extID string
-						var cos float64
-						if rows.Scan(&extID, &cos) == nil {
-							rank++
-							scores[extID] += 1.0 / (rrfK + float64(rank))
-						}
+			found, ferr := nearest.Find(ctx, e.Store, col, qv, ingest.BinaryQuantize(qv), maxRecords, nearest.Filter{Mandatory: mandatoryFilter})
+			if ferr == nil {
+				rank := 0
+				seen := map[string]bool{} // a record ranks by its closest passage
+				for _, p := range found {
+					if p.Cosine <= 0 || seen[p.ExternalID] {
+						continue
 					}
-					rows.Close()
+					seen[p.ExternalID] = true
+					rank++
+					scores[p.ExternalID] += 1.0 / (rrfK + float64(rank))
 				}
 			}
 		}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	pgvector "github.com/pgvector/pgvector-go"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/filter"
@@ -297,22 +298,21 @@ func (e *Engine) applyMMRDiversity(
 			}
 		}
 		if len(pasIDs) > 0 {
-			rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
+			// Without vectors the order stays by relevance alone.
+			_ = e.Store.QueryByID(ctx, fmt.Sprintf(`
 				SELECT passage_id, embedding
 				FROM %s
 				WHERE generation_id = $1 AND passage_id = ANY($2)`, col.VectorsTable()),
-				col.ActiveGeneration, pasIDs,
-			)
-			if err == nil {
-				for rows.Next() {
+				[]any{col.ActiveGeneration, pasIDs},
+				func(rows pgx.Rows) error {
 					var pid int64
 					var hv pgvector.HalfVector
-					if err := rows.Scan(&pid, &hv); err == nil {
-						vecs[pid] = hv.Slice()
+					if err := rows.Scan(&pid, &hv); err != nil {
+						return err
 					}
-				}
-				rows.Close()
-			}
+					vecs[pid] = hv.Slice()
+					return nil
+				})
 		}
 	}
 

@@ -141,13 +141,13 @@ func NewService(store *db.Store, pub ...events.Publisher) *Service {
 }
 
 type slotValues struct {
-	groupKey   *string
-	occurredAt *time.Time
-	actorLabel *string
-	tags       []string
+	groupKey       *string
+	occurredAt     *time.Time
+	actorLabel     *string
+	tags           []string
 	k1, k2, k3, k4 *string
-	b1, b2     *bool
-	i1, i2     *int64
+	b1, b2         *bool
+	i1, i2         *int64
 }
 
 func extractSlots(col *db.Collection, fields map[string]string, tags []string) (slotValues, error) {
@@ -480,6 +480,7 @@ func (s *Service) upsertRecordTx(
 	}
 
 	filterTokens := filter.RecordTokens(in.Fields, in.Tags)
+	vectorTokens := filter.TokenIDs(filterTokens)
 
 	// Fast path: metadata-only edit (content_hash unchanged & not previously deleted)
 	if hasExisting && !existingDeleted && existingContentHash == in.ContentHash && (existingSetID != nil || !hasPassages || (in.SkipEmbedding && len(in.Chunks) == 0 && len(in.Media) == 0)) {
@@ -510,15 +511,21 @@ func (s *Service) upsertRecordTx(
 		}
 		if existingSetID != nil && hasVectors {
 			// Sync hot filter columns on narrow passage_bits partition (cheap, zero re-embed!)
-			if _, err := tx.Exec(ctx, fmt.Sprintf(`
-				UPDATE %s
-				SET group_key = $2, occurred_at = $3, valid_from = $4, valid_until = $5,
-				    slot_k1 = $6, slot_k2 = $7, slot_b1 = $8, tags = $9
-				WHERE record_id = $1`, col.BitsTable()),
-				existingID, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil,
-				slots.k1, slots.k2, slots.b1, slots.tags,
-			); err != nil {
-				return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("sync passage_bits metadata: %w", err)
+			gens, err := liveGenerations(ctx, tx, col.ID)
+			if err != nil {
+				return nil, events.RecordIndexedEvent{}, false, err
+			}
+			for _, gen := range gens {
+				if _, err := tx.Exec(ctx, fmt.Sprintf(`
+					UPDATE passage_bits_g%d
+					SET group_key = $2, occurred_at = $3, valid_from = $4, valid_until = $5,
+					    slot_k1 = $6, slot_k2 = $7, slot_b1 = $8, tags = $9, filter_tokens = $10
+					WHERE record_id = $1`, gen),
+					existingID, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil,
+					slots.k1, slots.k2, slots.b1, slots.tags, vectorTokens,
+				); err != nil {
+					return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("sync passage_bits metadata: %w", err)
+				}
 			}
 		}
 		if err := s.replaceLinksTx(ctx, tx, col.ID, in.ExternalID, in.Links); err != nil {
@@ -744,9 +751,9 @@ func (s *Service) upsertRecordTx(
 			if hasVectors && !in.SkipEmbedding {
 				if cached, ok := reusable[ch.InputHash]; ok {
 					if _, err := tx.Exec(ctx, fmt.Sprintf(`
-						INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags, modality)
-						VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12,$13)`, col.BitsTable()),
-						activeGen, passageID, recordID, cached.bits, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil, slots.k1, slots.k2, slots.b1, slots.tags, mod,
+						INSERT INTO %s (generation_id, passage_id, record_id, bits, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags, modality, filter_tokens)
+						VALUES ($1,$2,$3,$4::bit(1024),$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, col.BitsTable()),
+						activeGen, passageID, recordID, cached.bits, slots.groupKey, slots.occurredAt, in.ValidFrom, in.ValidUntil, slots.k1, slots.k2, slots.b1, slots.tags, mod, vectorTokens,
 					); err != nil {
 						return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("reuse passage_bits: %w", err)
 					}
@@ -774,10 +781,7 @@ func (s *Service) upsertRecordTx(
 
 	if existingSetID != nil && hasPassages {
 		if hasVectors {
-			if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE set_id = $1)`, col.BitsTable(), col.PassagesTable()), *existingSetID); err != nil {
-				return nil, events.RecordIndexedEvent{}, false, err
-			}
-			if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE set_id = $1)`, col.VectorsTable(), col.PassagesTable()), *existingSetID); err != nil {
+			if err := deleteVectors(ctx, tx, col, "set_id", *existingSetID); err != nil {
 				return nil, events.RecordIndexedEvent{}, false, err
 			}
 		}
@@ -1148,15 +1152,40 @@ func (s *Service) DeleteRecord(ctx context.Context, col *db.Collection, external
 	}, nil
 }
 
-func (s *Service) tombstoneRecordTx(ctx context.Context, tx pgx.Tx, col *db.Collection, recID int64, externalID string, epochSeq, newVer, writeSeq int64) error {
-	if col.HasVectors() && col.ActiveGeneration > 0 {
-		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id = $1`, col.BitsTable()), recID); err != nil {
-			return err
-		}
-		if col.HasPassages() {
-			if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE passage_id IN (SELECT id FROM %s WHERE record_id = $1)`, col.VectorsTable(), col.PassagesTable()), recID); err != nil {
+// liveGenerations returns every generation that serves searches or may be promoted to. An edit must reach all of them:
+// one that is being built, or kept for rollback, would otherwise bring outdated rows back when it takes over.
+func liveGenerations(ctx context.Context, tx pgx.Tx, colID int) ([]int64, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id FROM embedding_generations
+		WHERE collection_id = $1 AND status IN ('active', 'building', 'ready') ORDER BY id`, colID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[int64])
+}
+
+// deleteVectors removes the vectors of all passages whose column (set_id or record_id) equals id, in every generation.
+func deleteVectors(ctx context.Context, tx pgx.Tx, col *db.Collection, column string, id int64) error {
+	gens, err := liveGenerations(ctx, tx, col.ID)
+	if err != nil {
+		return err
+	}
+	for _, gen := range gens {
+		for _, table := range []string{"passage_bits", "passage_vectors"} {
+			if _, err := tx.Exec(ctx, fmt.Sprintf(`
+				DELETE FROM %s_g%[2]d WHERE generation_id = %[2]d AND passage_id IN (SELECT id FROM %[3]s WHERE %[4]s = $1)`,
+				table, gen, col.PassagesTable(), column), id); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) tombstoneRecordTx(ctx context.Context, tx pgx.Tx, col *db.Collection, recID int64, externalID string, epochSeq, newVer, writeSeq int64) error {
+	if col.HasVectors() && col.ActiveGeneration > 0 {
+		if err := deleteVectors(ctx, tx, col, "record_id", recID); err != nil {
+			return err
 		}
 	}
 	if col.HasPassages() {

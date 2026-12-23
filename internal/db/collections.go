@@ -203,6 +203,7 @@ type Collection struct {
 	ProfileVersion       int                     `json:"profile_version"`
 	ActiveGeneration     int64                   `json:"active_generation"`
 	FilterIndexReady     bool                    `json:"-"` // passages_cN_bm25f_idx is complete and serves lexical search
+	VectorFilterReady    bool                    `json:"-"` // passage_bits_gN_tok_idx of the active generation is complete
 	CreatedAt            time.Time               `json:"created_at"`
 	UpdatedAt            time.Time               `json:"updated_at"`
 }
@@ -562,8 +563,8 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 	var genID int64
 	if hasVectors {
 		if err := tx.QueryRow(ctx, `
-			INSERT INTO embedding_generations (collection_id, embed_model, litellm_model, dimensions, chunker_version, status)
-			VALUES ($1, $2, $3, 1024, 'v1', 'active')
+			INSERT INTO embedding_generations (collection_id, embed_model, litellm_model, dimensions, chunker_version, status, filter_index_seq, filter_index_ready_at)
+			VALUES ($1, $2, $3, 1024, 'v1', 'active', (SELECT last_value FROM delphi_write_seq), now())
 			RETURNING id`,
 			colID, p.EmbedModel, p.LiteLLMModel,
 		).Scan(&genID); err != nil {
@@ -629,17 +630,7 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 	}
 
 	if hasVectors {
-		ddl = append(ddl,
-			fmt.Sprintf(`CREATE TABLE public.passage_bits_g%d PARTITION OF public.passage_bits FOR VALUES IN (%d)`, genID, genID),
-			fmt.Sprintf(`CREATE TABLE public.passage_vectors_g%d PARTITION OF public.passage_vectors FOR VALUES IN (%d)`, genID, genID),
-			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_rec_idx ON public.passage_bits_g%d (record_id)`, genID, genID),
-			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_mod_idx ON public.passage_bits_g%d (modality)`, genID, genID),
-			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k1_idx ON public.passage_bits_g%d (slot_k1) WHERE slot_k1 IS NOT NULL`, genID, genID),
-			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k2_idx ON public.passage_bits_g%d (slot_k2) WHERE slot_k2 IS NOT NULL`, genID, genID),
-			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_b1_idx ON public.passage_bits_g%d (slot_b1) WHERE slot_b1 IS NOT NULL`, genID, genID),
-			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_occ_idx ON public.passage_bits_g%d (occurred_at DESC) WHERE occurred_at IS NOT NULL`, genID, genID),
-			fmt.Sprintf(`CREATE INDEX passage_bits_g%d_tags_idx ON public.passage_bits_g%d USING gin (tags)`, genID, genID),
-		)
+		ddl = append(ddl, generationDDL(genID)...)
 		grantTbls = append(grantTbls,
 			fmt.Sprintf("passage_bits_g%d", genID),
 			fmt.Sprintf("passage_vectors_g%d", genID),
@@ -678,13 +669,14 @@ func (s *Store) getCollectionBy(ctx context.Context, whereSQL string, arg any) (
 		SELECT id, name, trust_domain, description, egress_allowed, valid_time_default,
 		       source_epoch, epoch_seq, write_seq, last_reconciled_at,
 		       field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate,
-		       profile_version, active_generation, created_at, updated_at, filter_index_ready_at IS NOT NULL
+		       profile_version, active_generation, created_at, updated_at, filter_index_ready_at IS NOT NULL,
+		       EXISTS (SELECT 1 FROM embedding_generations g WHERE g.id = active_generation AND g.filter_index_ready_at IS NOT NULL)
 		FROM collections WHERE `+whereSQL, arg,
 	).Scan(
 		&c.ID, &c.Name, &c.TrustDomain, &c.Description, &c.EgressAllowed, &c.ValidTimeDefault,
 		&c.SourceEpoch, &c.EpochSeq, &c.WriteSeq, &c.LastReconciledAt,
 		&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.StorageClass, &c.TextConfig, &c.FieldTermsFastupdate,
-		&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt, &c.FilterIndexReady,
+		&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt, &c.FilterIndexReady, &c.VectorFilterReady,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -716,7 +708,8 @@ func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
 		SELECT id, name, trust_domain, description, egress_allowed, valid_time_default,
 		       source_epoch, epoch_seq, write_seq, last_reconciled_at,
 		       field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate,
-		       profile_version, active_generation, created_at, updated_at, filter_index_ready_at IS NOT NULL
+		       profile_version, active_generation, created_at, updated_at, filter_index_ready_at IS NOT NULL,
+		       EXISTS (SELECT 1 FROM embedding_generations g WHERE g.id = active_generation AND g.filter_index_ready_at IS NOT NULL)
 		FROM collections ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -732,7 +725,7 @@ func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
 			&c.ID, &c.Name, &c.TrustDomain, &c.Description, &c.EgressAllowed, &c.ValidTimeDefault,
 			&c.SourceEpoch, &c.EpochSeq, &c.WriteSeq, &c.LastReconciledAt,
 			&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.StorageClass, &c.TextConfig, &c.FieldTermsFastupdate,
-			&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt, &c.FilterIndexReady,
+			&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt, &c.FilterIndexReady, &c.VectorFilterReady,
 		); err != nil {
 			return nil, err
 		}
@@ -1131,21 +1124,6 @@ type Freshness struct {
 	GenerationCoverage float64
 }
 
-// InvalidateFreshness clears cached passage/bits coverage counts for a collection after mutations.
-func (s *Store) InvalidateFreshness(colID int) {
-	if s == nil {
-		return
-	}
-	prefix := fmt.Sprintf("c%d:", colID)
-	s.freshMu.Lock()
-	for k := range s.freshCache {
-		if strings.HasPrefix(k, prefix) {
-			delete(s.freshCache, k)
-		}
-	}
-	s.freshMu.Unlock()
-}
-
 // GetGenerationLiteLLMModel returns the immutable litellm_model for a generation, cached in memory.
 func (s *Store) GetGenerationLiteLLMModel(ctx context.Context, genID int64) string {
 	s.genModelMu.RLock()
@@ -1167,68 +1145,6 @@ func (s *Store) GetGenerationLiteLLMModel(ctx context.Context, genID int64) stri
 	s.genModelCache[genID] = m
 	s.genModelMu.Unlock()
 	return m
-}
-
-func (s *Store) GetFreshness(ctx context.Context, col *Collection) (Freshness, error) {
-	var f Freshness
-	f.IndexedWriteSeq = col.WriteSeq
-	var seqVal int64
-	if err := s.Pool.QueryRow(ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM delphi_write_seq`).Scan(&seqVal); err == nil && seqVal > f.IndexedWriteSeq {
-		f.IndexedWriteSeq = seqVal
-	}
-
-	cacheKey := fmt.Sprintf("c%d:g%d", col.ID, col.ActiveGeneration)
-	now := time.Now()
-	s.freshMu.RLock()
-	if ent, ok := s.freshCache[cacheKey]; ok && now.Before(ent.expiresAt) {
-		s.freshMu.RUnlock()
-		f.PendingEmbedJobs = ent.pendingEmbedJobs
-		f.GenerationCoverage = ent.generationCoverage
-		return f, nil
-	}
-	s.freshMu.RUnlock()
-
-	if !col.HasVectors() || col.ActiveGeneration == 0 {
-		f.PendingEmbedJobs = 0
-		f.GenerationCoverage = 1.0
-		return f, nil
-	}
-	if err := s.Pool.QueryRow(ctx, `
-		SELECT count(*) FROM jobs
-		WHERE collection_id = $1 AND job_kind = 'embed' AND status IN ('pending', 'processing')`,
-		col.ID,
-	).Scan(&f.PendingEmbedJobs); err != nil {
-		return f, err
-	}
-	var totalPassages, embeddedPassages int64
-	if col.HasPassages() {
-		_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, col.PassagesTable())).Scan(&totalPassages)
-		_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, col.BitsTable())).Scan(&embeddedPassages)
-	}
-	if totalPassages == 0 {
-		f.GenerationCoverage = 1.0
-	} else {
-		f.GenerationCoverage = float64(embeddedPassages) / float64(totalPassages)
-		if f.GenerationCoverage > 1.0 {
-			f.GenerationCoverage = 1.0
-		}
-	}
-
-	// Only cache coverage counts when the embed queue is quiet (5s TTL), avoiding two full-table
-	// count(*) scans per search while staying immediately accurate during active embedding.
-	if f.PendingEmbedJobs == 0 {
-		s.freshMu.Lock()
-		if s.freshCache == nil {
-			s.freshCache = map[string]freshnessCacheEntry{}
-		}
-		s.freshCache[cacheKey] = freshnessCacheEntry{
-			pendingEmbedJobs:   0,
-			generationCoverage: f.GenerationCoverage,
-			expiresAt:          now.Add(5 * time.Second),
-		}
-		s.freshMu.Unlock()
-	}
-	return f, nil
 }
 
 // ValidCollectionName reports whether name is an acceptable collection name (also used to reject

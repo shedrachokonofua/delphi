@@ -14,6 +14,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
+	"github.com/shedrachokonofua/delphi/internal/nearest"
 )
 
 var ErrBadRequest = errors.New("bad request")
@@ -160,11 +161,6 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 	if !col.HasVectors() || col.ActiveGeneration == 0 {
 		return nil, fmt.Errorf("recommendations require storage_class=full (collection %s is %s)", col.Name, col.EffectiveStorageClass())
 	}
-	compiled, err := filter.CompileScoped(col, req.MandatoryFilter, rootFilter, nil, "", nil, "b", "r", 4)
-	if err != nil {
-		return nil, err
-	}
-
 	excludeSet := map[string]bool{}
 	if req.ExcludeSeeds {
 		for _, id := range posIDs {
@@ -175,48 +171,30 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		}
 	}
 
-	bitsStr := ingest.BinaryQuantize(targetVec)
-	hv := pgvector.NewHalfVector(targetVec)
-	fromBits := fmt.Sprintf("FROM %s b", col.BitsTable())
-	if compiled.NeedsRecordsJoin {
-		fromBits = fmt.Sprintf("FROM %s b JOIN %s r ON r.id = b.record_id", col.BitsTable(), col.RecordsTable())
-	}
-
-	extraMod := ""
-	args := append([]any{bitsStr, hv, 480}, compiled.Args...)
-	if len(req.Modalities) > 0 {
-		extraMod = fmt.Sprintf(" AND b.modality = ANY($%d)", len(args)+1)
-		args = append(args, req.Modalities)
-	}
-
 	poolSize := max(limit*4, 60)
-	sql := fmt.Sprintf(`
-		WITH cand AS MATERIALIZED (
-			SELECT b.passage_id
-			%s
-			WHERE (%s)%s
-			ORDER BY b.bits <~> $1::bit(1024)
-			LIMIT $3
-		),
-		rescored AS (
-			SELECT v.passage_id, v.embedding, (1.0 - (v.embedding <=> $2)) AS cosine
-			FROM cand c
-			JOIN %s v ON v.generation_id = %d AND v.passage_id = c.passage_id
-			ORDER BY v.embedding <=> $2
-			LIMIT %d
-		)
-		SELECT DISTINCT ON (r.id)
-		       r.external_id, r.title, COALESCE(r.body,''), r.fields, rs.embedding, rs.cosine
-		FROM rescored rs
-		JOIN %s p ON p.id = rs.passage_id
-		JOIN %s r ON r.id = p.record_id
+	near, err := nearest.Find(ctx, e.Store, col, targetVec, ingest.BinaryQuantize(targetVec), 480,
+		nearest.Filter{Mandatory: req.MandatoryFilter, Where: rootFilter, Modalities: req.Modalities})
+	if err != nil {
+		return nil, err
+	}
+	// Keep each record's closest passage.
+	near = near[:min(poolSize*2, len(near))]
+	cosines := make(map[int64]float64, len(near)) // by record
+	var recordIDs, passageIDs []int64
+	for _, p := range near {
+		if _, ok := cosines[p.RecordID]; !ok {
+			cosines[p.RecordID] = p.Cosine
+			recordIDs = append(recordIDs, p.RecordID)
+			passageIDs = append(passageIDs, p.ID)
+		}
+	}
+	rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
+		SELECT r.id, r.external_id, r.title, COALESCE(r.body,''), r.fields, v.embedding
+		FROM unnest($1::bigint[], $2::bigint[]) AS n(record_id, passage_id)
+		JOIN %s r ON r.id = n.record_id
+		JOIN %s v ON v.generation_id = %d AND v.passage_id = n.passage_id
 		WHERE NOT r.deleted
-		ORDER BY r.id, rs.cosine DESC`,
-		fromBits, compiled.SQL, extraMod, col.VectorsTable(), col.ActiveGeneration, poolSize*2,
-		col.PassagesTable(), col.RecordsTable(),
-	)
-
-	rows, err := e.Store.Pool.Query(ctx, sql, args...)
+		ORDER BY r.id`, col.RecordsTable(), col.VectorsTable(), col.ActiveGeneration), recordIDs, passageIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -238,8 +216,8 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		var title *string
 		var fieldsRaw []byte
 		var emb pgvector.HalfVector
-		var cos float64
-		if err := rows.Scan(&ext, &title, &body, &fieldsRaw, &emb, &cos); err != nil {
+		var recordID int64
+		if err := rows.Scan(&recordID, &ext, &title, &body, &fieldsRaw, &emb); err != nil {
 			return nil, err
 		}
 		if excludeSet[ext] {
@@ -250,11 +228,15 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		v := emb.Slice()
 		normalizeVec(v)
 		// Apply novelty modulation: gently penalize near-clone cosine > 0.96 when novelty > 0
+		cos := cosines[recordID]
 		rel := cos
 		if req.Novelty > 0 && cos > 0.92 {
 			rel -= req.Novelty * (cos - 0.92) * 2.0
 		}
 		cands = append(cands, recCand{ext: ext, title: title, body: body, fields: flds, vec: v, cosine: cos, rel: rel})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].rel > cands[j].rel })
 	if len(cands) > poolSize {

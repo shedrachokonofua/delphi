@@ -4662,6 +4662,10 @@
       "TimingMs": {
         "additionalProperties": false,
         "properties": {
+          "facets": {
+            "format": "int64",
+            "type": "integer"
+          },
           "graph": {
             "format": "int64",
             "type": "integer"
@@ -4674,7 +4678,17 @@
             "format": "int64",
             "type": "integer"
           },
+          "load": {
+            "description": "Reading the text and fields of candidates and hits",
+            "format": "int64",
+            "type": "integer"
+          },
           "query_embed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rank": {
+            "description": "Learned ranking and diversity",
             "format": "int64",
             "type": "integer"
           },
@@ -4697,7 +4711,10 @@
           "query_embed",
           "vector",
           "graph",
+          "load",
           "judge",
+          "rank",
+          "facets",
           "total"
         ],
         "type": "object"

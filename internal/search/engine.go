@@ -1,12 +1,15 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,10 +25,13 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/fuzzy"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
+	"github.com/shedrachokonofua/delphi/internal/lru"
 	"github.com/shedrachokonofua/delphi/internal/ltr"
 	"github.com/shedrachokonofua/delphi/internal/media"
 	"github.com/shedrachokonofua/delphi/internal/metrics"
+	"github.com/shedrachokonofua/delphi/internal/nearest"
 	"github.com/shedrachokonofua/delphi/internal/worker"
+	"golang.org/x/sync/errgroup"
 )
 
 var ErrBadRequest = errors.New("bad request")
@@ -196,7 +202,10 @@ type Execution struct {
 	TimingEmbedMs    int
 	TimingVectorMs   int
 	TimingGraphMs    int
+	TimingLoadMs     int // reading the text and fields of candidates and hits
 	TimingJudgeMs    int
+	TimingRankMs     int // learned ranking and diversity
+	TimingFacetsMs   int
 	TimingTotalMs    int
 }
 
@@ -220,9 +229,9 @@ type Engine struct {
 	Analytics    *analytics.Recorder
 	EmbedL2      L2Cache
 	RouteL2      L2Cache
-	embedCache   *ttlLRU[string, []float32]
-	routeCache   *ttlLRU[string, *judge.RouteDecision]
-	lexemeCache  *ttlLRU[string, []string]
+	embedCache   *lru.Cache[string, []float32]
+	routeCache   *lru.Cache[string, *judge.RouteDecision]
+	lexemeCache  *lru.Cache[string, []string]
 }
 
 func NewEngine(store *db.Store, sched *worker.Scheduler, judges ...judge.Judge) *Engine {
@@ -236,9 +245,9 @@ func NewEngine(store *db.Store, sched *worker.Scheduler, judges ...judge.Judge) 
 		Store:       store,
 		Scheduler:   sched,
 		Judges:      jm,
-		embedCache:  newTTLLRU[string, []float32](1024, 15*time.Minute),
-		routeCache:  newTTLLRU[string, *judge.RouteDecision](512, 10*time.Minute),
-		lexemeCache: newTTLLRU[string, []string](lexemeCacheSize, lexemeCacheTTL),
+		embedCache:  lru.New[string, []float32](1024, 15*time.Minute),
+		routeCache:  lru.New[string, *judge.RouteDecision](512, 10*time.Minute),
+		lexemeCache: lru.New[string, []string](lexemeCacheSize, lexemeCacheTTL),
 	}
 }
 
@@ -461,6 +470,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		freshPtr = &fresh
 	}
 
+	freshness := e.startFreshness(ctx, col)
 	execInfo := Execution{
 		SearchID:         searchID,
 		Outcome:          "ok",
@@ -507,8 +517,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 					}
 				}
 			}
-			freshness, _ := e.Store.GetFreshness(ctx, col)
-			execInfo.Freshness = freshness
+			execInfo.Freshness, _ = freshness()
 			execInfo.TimingTotalMs = int(time.Since(tTotal).Milliseconds())
 			return &Response{
 				Hits:          []Hit{},
@@ -753,7 +762,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				case routeDec.Strategy == "semantic" && routeDec.StrategyConfidence >= 0.70:
 					if !col.HasVectors() || col.ActiveGeneration == 0 {
 						mode = "lexical"
-					} else if fr, ferr := e.Store.GetFreshness(ctx, col); ferr == nil && fr.GenerationCoverage >= 0.90 {
+					} else if fr, ferr := freshness(); ferr == nil && fr.GenerationCoverage >= 0.90 {
 						mode = "semantic"
 					} else {
 						mode = "hybrid"
@@ -928,7 +937,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		if ordered[i].finalScore != ordered[j].finalScore {
 			return ordered[i].finalScore > ordered[j].finalScore
 		}
-		return ordered[i].recordID < ordered[j].recordID
+		return candidateOrder(ordered[i], ordered[j])
 	})
 
 	// --- Associative Graph Boost (HippoRAG 2 style 1-2 hop PPR over record_links in <2ms!) ---
@@ -949,11 +958,13 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				if ordered[i].finalScore != ordered[j].finalScore {
 					return ordered[i].finalScore > ordered[j].finalScore
 				}
-				return ordered[i].recordID < ordered[j].recordID
+				return candidateOrder(ordered[i], ordered[j])
 			})
 		}
 		execInfo.TimingGraphMs = int(time.Since(tGraph).Milliseconds())
 	}
+
+	var loadTime, rankTime time.Duration
 
 	// --- Two-Phase PK Hydration (fetch TOASTed text & fields ONLY for top winners, not all 120-240 candidates!) ---
 	if len(ordered) > 0 {
@@ -978,9 +989,11 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			hydrateN = len(ordered)
 		}
 		needText := view != "ids_only" || len(lexOps.Phrases) > 0 || len(lexOps.Near) > 0 || len(lexOps.Terms) > 0
+		tLoad := time.Now()
 		if err := e.hydrateCandidates(ctx, col, ordered[:hydrateN], needText); err != nil {
 			return nil, fmt.Errorf("hydrate candidates: %w", err)
 		}
+		loadTime += time.Since(tLoad)
 
 		// Pillar 2: Exact "phrase" / NEAR/n verification & field-weighted title boost
 		if len(lexOps.Phrases) > 0 || len(lexOps.Near) > 0 {
@@ -1021,13 +1034,14 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				if ordered[i].finalScore != ordered[j].finalScore {
 					return ordered[i].finalScore > ordered[j].finalScore
 				}
-				return ordered[i].recordID < ordered[j].recordID
+				return candidateOrder(ordered[i], ordered[j])
 			})
 		}
 	}
 
 	// --- Pluggable Judge Stage (DB connections already released back to pool!) ---
 	if activeJudge != nil && len(ordered) > 0 && (len(queries) > 0 || queryImageDataURI != "") && view != "ids_only" {
+		tJudge := time.Now()
 		jQuery := "visual similarity"
 		if len(queries) > 0 {
 			jQuery = queries[0]
@@ -1041,6 +1055,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			MaxTokens:         prof.JudgeMaxTokens,
 			MaxImages:         8,
 			DeadlineMs:        prof.JudgeDeadlineMs,
+			CacheScope:        req.ScopeHash,
 		}
 		if req.Judge != nil {
 			if req.Judge.Mode != "" {
@@ -1087,7 +1102,6 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			}
 			jReq.Candidates = append(jReq.Candidates, cand)
 		}
-		tJudge := time.Now()
 		jResp, err := activeJudge.Score(ctx, jReq)
 		judgeStatus := "ok"
 		if err != nil {
@@ -1097,7 +1111,9 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				judgeStatus = "error"
 			}
 		}
-		e.Metrics.ObserveJudge(activeJudge.Name(), judgeStatus, time.Since(tJudge))
+		judgeTime := time.Since(tJudge)
+		execInfo.TimingJudgeMs = int(judgeTime.Milliseconds())
+		e.Metrics.ObserveJudge(activeJudge.Name(), judgeStatus, judgeTime)
 		if err != nil {
 			if prof.JudgeOnFailure == "error" {
 				return nil, fmt.Errorf("judge failed (on_failure=error): %w", err)
@@ -1110,7 +1126,6 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			execInfo.DegradedReason = &reason
 			execInfo.Outcome = "degraded"
 		} else {
-			execInfo.TimingJudgeMs = jResp.LatencyMs
 			execInfo.CalibrationState = jResp.CalibrationState
 			execInfo.CalibrationRev = jResp.CalibrationRev
 			execInfo.JudgedCount = jResp.JudgedCount
@@ -1128,7 +1143,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				if ordered[i].finalScore != ordered[j].finalScore {
 					return ordered[i].finalScore > ordered[j].finalScore
 				}
-				return ordered[i].rrfScore > ordered[j].rrfScore
+				return candidateOrder(ordered[i], ordered[j])
 			})
 			// Calibrated cutoff & abstention ONLY when calibrated and full budgeted set was judged!
 			if jResp.CalibrationState == "calibrated" && jResp.JudgedCount == jResp.BudgetedCount && req.Judge != nil {
@@ -1160,6 +1175,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 
 	// --- Pillar 5: Pure-Go Regularized LTR Scoring & Feature Logging (<0.1ms inference) ---
 	if e.LTR != nil && len(ordered) > 0 && view != "ids_only" {
+		tLTR := time.Now()
 		wantLTR := req.UseLTR == nil || *req.UseLTR
 		var activeLTR *ltr.Model
 		if wantLTR {
@@ -1228,7 +1244,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				if ordered[i].finalScore != ordered[j].finalScore {
 					return ordered[i].finalScore > ordered[j].finalScore
 				}
-				return ordered[i].rrfScore > ordered[j].rrfScore
+				return candidateOrder(ordered[i], ordered[j])
 			})
 		}
 		if len(logEntries) > 0 {
@@ -1238,6 +1254,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			}
 			e.LTR.LogSearchFeatures(ctx, searchID, col.ID, profileName, qText, logEntries)
 		}
+		rankTime += time.Since(tLTR)
 	}
 
 	// --- Optional group_by Collapse (e.g. conversation_id max_per_group: 1) ---
@@ -1279,7 +1296,9 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 
 	// --- Pillar 4: MMR Diversity & max_per_source Cap ---
 	if (req.MMRDiversity > 0 || req.MaxPerSource > 0) && len(ordered) > 1 {
+		tMMR := time.Now()
 		ordered = e.applyMMRDiversity(ctx, col, ordered, limit, req.MMRDiversity, req.MaxPerSource)
+		rankTime += time.Since(tMMR)
 	}
 
 	totalEst := len(ordered)
@@ -1287,12 +1306,14 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		ordered = ordered[:limit]
 	}
 	if len(ordered) > 0 {
+		tLoad := time.Now()
 		if err := e.hydrateCandidates(ctx, col, ordered, view != "ids_only"); err != nil {
 			return nil, fmt.Errorf("hydrate final hits: %w", err)
 		}
 		if req.ExpandNeighbors > 0 && view != "ids_only" && col.HasPassages() {
 			_ = e.expandHitNeighbors(ctx, col, ordered, req.ExpandNeighbors)
 		}
+		loadTime += time.Since(tLoad)
 	}
 	if len(ordered) == 0 && !execInfo.Degraded {
 		execInfo.Outcome = "no_hits"
@@ -1381,6 +1402,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	// --- Explicit-Domain & Query/Fuzzy-Scoped Facets (with max 2 disjunctive refinements) ---
 	var facets map[string]FacetResult
 	if len(req.Facets) > 0 {
+		tFacets := time.Now()
 		var matchedRecIDs []int64
 		needQueryScope := false
 		for _, fs := range req.Facets {
@@ -1404,10 +1426,12 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		if err != nil {
 			return nil, fmt.Errorf("facets: %w", err)
 		}
+		execInfo.TimingFacetsMs = int(time.Since(tFacets).Milliseconds())
 	}
 
-	freshness, _ := e.Store.GetFreshness(ctx, col)
-	execInfo.Freshness = freshness
+	execInfo.Freshness, _ = freshness()
+	execInfo.TimingLoadMs = int(loadTime.Milliseconds())
+	execInfo.TimingRankMs = int(rankTime.Milliseconds())
 	execInfo.TimingTotalMs = int(time.Since(tTotal).Milliseconds())
 
 	return &Response{
@@ -1417,6 +1441,27 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		TotalEstimate: &totalEst,
 		Execution:     execInfo,
 	}, nil
+}
+
+// candidateOrder orders candidates with equal scores: by fused rank, then by ID, so that the same search always
+// returns the same order.
+func candidateOrder(a, b *candItem) bool {
+	return cmp.Or(cmp.Compare(b.rrfScore, a.rrfScore), cmp.Compare(a.recordID, b.recordID), cmp.Compare(a.passageID, b.passageID)) < 0
+}
+
+// startFreshness reads freshness while the search runs, so it adds no time. The returned function waits for the answer.
+func (e *Engine) startFreshness(ctx context.Context, col *db.Collection) func() (db.Freshness, error) {
+	var f db.Freshness
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f, err = e.Store.GetFreshness(ctx, col)
+	}()
+	return func() (db.Freshness, error) {
+		<-done
+		return f, err
+	}
 }
 
 func (e *Engine) runLexicalLeg(
@@ -1557,111 +1602,41 @@ func (e *Engine) runVectorLeg(
 	asOf *time.Time,
 	cands map[string]*candItem,
 ) ([]string, string, error) {
-	compiled, err := filter.CompileScoped(col, mandatoryFilter, rootFilter, refinements, "", asOf, "b", "r", 4)
-	if err != nil {
-		return nil, "none", err
-	}
-
-	bitsStr := ingest.BinaryQuantize(queryVec)
-	hv := pgvector.NewHalfVector(queryVec)
-	vecDim := len(queryVec)
-	if vecDim <= 0 {
-		vecDim = 1024
-	}
+	const path = "split_bits_exact"
 	depth := prof.BinaryDepth
 	if depth <= 0 {
 		depth = 160
 	}
-
-	// Exclude self for similar_to and push down modality & mandatory fuzzy filter record_ids into passage_bits
-	extraWhere := ""
-	extraArgs := []any{}
+	f := nearest.Filter{
+		Mandatory: mandatoryFilter, Where: rootFilter, Refinements: refinements, AsOf: asOf,
+		Modalities: modalities, RecordIDs: allowedRecIDs,
+	}
 	if sim != nil && sim.ExcludeSelf {
-		compiled.NeedsRecordsJoin = true
-		p := fmt.Sprintf("$%d", 4+len(compiled.Args)+len(extraArgs))
-		extraWhere += fmt.Sprintf(" AND r.external_id != %s", p)
-		extraArgs = append(extraArgs, sim.RecordExternalID)
+		f.ExcludeExternalID = sim.RecordExternalID
 	}
-	if len(modalities) > 0 {
-		p := fmt.Sprintf("$%d", 4+len(compiled.Args)+len(extraArgs))
-		extraWhere += fmt.Sprintf(" AND b.modality = ANY(%s::text[])", p)
-		extraArgs = append(extraArgs, modalities)
-	}
-	if len(allowedRecIDs) > 0 {
-		p := fmt.Sprintf("$%d", 4+len(compiled.Args)+len(extraArgs))
-		extraWhere += fmt.Sprintf(" AND b.record_id = ANY(%s::bigint[])", p)
-		extraArgs = append(extraArgs, allowedRecIDs)
-	}
-
-	// M0 Winner: Physically split passage_bits (fits in shared_buffers) -> PK rescore on passage_vectors!
-	// Zero HNSW! Two-phase hydration avoids reading TOASTed chunk_text/fields for discarded candidates.
-	fromBits := fmt.Sprintf("FROM %s b", col.BitsTable())
-	if compiled.NeedsRecordsJoin {
-		fromBits = fmt.Sprintf("FROM %s b JOIN %s r ON r.id = b.record_id", col.BitsTable(), col.RecordsTable())
-	}
-
-	sql := fmt.Sprintf(`
-		WITH cand AS MATERIALIZED (
-			SELECT b.passage_id, b.record_id
-			%s
-			WHERE (%s)%s
-			ORDER BY b.bits <~> $1::bit(%d)
-			LIMIT $3
-		),
-		rescored AS (
-			SELECT c.record_id, v.passage_id, (1.0 - (v.embedding <=> $2)) AS cosine
-			FROM cand c
-			JOIN %s v ON v.generation_id = %d AND v.passage_id = c.passage_id
-			ORDER BY v.embedding <=> $2
-			LIMIT %d
-		)
-		SELECT r.id, rs.passage_id, r.external_id, r.version, COALESCE(r.group_key,''), r.occurred_at, rs.cosine
-		FROM rescored rs
-		JOIN %s r ON r.id = rs.record_id
-		WHERE NOT r.deleted
-		ORDER BY rs.cosine DESC`,
-		fromBits, compiled.SQL, extraWhere, vecDim,
-		col.VectorsTable(), col.ActiveGeneration, candLimit,
-		col.RecordsTable(),
-	)
-
-	args := append([]any{bitsStr, hv, depth}, compiled.Args...)
-	args = append(args, extraArgs...)
-
-	rows, err := e.Store.Pool.Query(ctx, sql, args...)
+	found, err := nearest.Find(ctx, e.Store, col, queryVec, ingest.BinaryQuantize(queryVec), depth, f)
 	if err != nil {
-		return nil, "split_bits_exact", err
+		return nil, path, err
 	}
-	defer rows.Close()
-
-	var ids []string
-	rank := 0
-	for rows.Next() {
-		var recID, pasID, ver int64
-		var extID, grpVal string
-		var occ *time.Time
-		var cosine float64
-		if err := rows.Scan(&recID, &pasID, &extID, &ver, &grpVal, &occ, &cosine); err != nil {
-			return nil, "split_bits_exact", err
-		}
-		rank++
-		key := fmt.Sprintf("p:%d", pasID)
+	ids := make([]string, 0, min(candLimit, len(found)))
+	for i, p := range found[:min(candLimit, len(found))] {
+		key := fmt.Sprintf("p:%d", p.ID)
 		c, ok := cands[key]
 		if !ok {
 			c = &candItem{
-				key: key, recordID: recID, passageID: pasID, externalID: extID,
-				version: ver, groupVal: grpVal, occurredAt: occ,
+				key: key, recordID: p.RecordID, passageID: p.ID, externalID: p.ExternalID,
+				version: p.Version, groupVal: p.GroupKey, occurredAt: p.OccurredAt,
 			}
 			cands[key] = c
 		}
-		if !c.hasVec || cosine > c.fp16Cosine {
+		if !c.hasVec || p.Cosine > c.fp16Cosine {
 			c.hasVec = true
-			c.vecRank = rank
-			c.fp16Cosine = cosine
+			c.vecRank = i + 1
+			c.fp16Cosine = p.Cosine
 		}
 		ids = append(ids, key)
 	}
-	return ids, "split_bits_exact", rows.Err()
+	return ids, path, nil
 }
 
 // hydrateCandidates batch-fetches title, fields, provenance, and (when needText) body/chunk_text
@@ -1685,40 +1660,13 @@ func (e *Engine) hydrateCandidates(ctx context.Context, col *db.Collection, item
 		return nil
 	}
 
-	recIDs := make([]int64, 0, len(recIDSet))
-	for id := range recIDSet {
-		recIDs = append(recIDs, id)
-	}
+	recIDs := slices.Collect(maps.Keys(recIDSet))
+	pasIDs := slices.Collect(maps.Keys(pasIDSet))
 	type recMeta struct {
 		title  *string
 		body   string
 		fields map[string]string
 	}
-	recMap := make(map[int64]recMeta, len(recIDs))
-	bodyCol := "''"
-	if needRecBody {
-		bodyCol = "COALESCE(body,'')"
-	}
-	rRows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
-		SELECT id, title, %s, fields
-		FROM %s
-		WHERE id = ANY($1)`, bodyCol, col.RecordsTable()), recIDs)
-	if err != nil {
-		return err
-	}
-	for rRows.Next() {
-		var id int64
-		var title *string
-		var body string
-		var fieldsRaw []byte
-		if err := rRows.Scan(&id, &title, &body, &fieldsRaw); err == nil {
-			flds := map[string]string{}
-			_ = json.Unmarshal(fieldsRaw, &flds)
-			recMap[id] = recMeta{title: title, body: body, fields: flds}
-		}
-	}
-	rRows.Close()
-
 	type pasMeta struct {
 		setID       int64
 		chunkIndex  int
@@ -1732,45 +1680,62 @@ func (e *Engine) hydrateCandidates(ctx context.Context, col *db.Collection, item
 		derivedText *string
 		locator     map[string]string
 	}
-	pasMap := make(map[int64]pasMeta, len(pasIDSet))
-	if col.HasPassages() && len(pasIDSet) > 0 {
-		pasIDs := make([]int64, 0, len(pasIDSet))
-		for id := range pasIDSet {
-			pasIDs = append(pasIDs, id)
+	recMap := make(map[int64]recMeta, len(recIDs))
+	pasMap := make(map[int64]pasMeta, len(pasIDs))
+
+	loadRecords := func(ctx context.Context) error {
+		bodyCol := "''"
+		if needRecBody {
+			bodyCol = "COALESCE(body,'')"
 		}
+		return e.Store.QueryByID(ctx, fmt.Sprintf(`
+			SELECT id, title, %s, fields
+			FROM %s
+			WHERE id = ANY($1)`, bodyCol, col.RecordsTable()), []any{recIDs}, func(rows pgx.Rows) error {
+			var id int64
+			var rm recMeta
+			var fieldsRaw []byte
+			if err := rows.Scan(&id, &rm.title, &rm.body, &fieldsRaw); err != nil {
+				return err
+			}
+			rm.fields = map[string]string{}
+			_ = json.Unmarshal(fieldsRaw, &rm.fields)
+			recMap[id] = rm
+			return nil
+		})
+	}
+	loadPassages := func(ctx context.Context) error {
 		textCol := "''"
 		if needText {
 			textCol = "chunk_text"
 		}
-		pRows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
+		return e.Store.QueryByID(ctx, fmt.Sprintf(`
 			SELECT id, set_id, chunk_index, chunk_id, %s, token_count, provenance,
 			       COALESCE(modality, 'text'), media_uri, media_mime, derived_text, locator
 			FROM %s
-			WHERE id = ANY($1)`, textCol, col.PassagesTable()), pasIDs)
-		if err != nil {
-			return err
-		}
-		for pRows.Next() {
-			var id, setID int64
-			var chunkIdx, tokCnt int
-			var chunkID, mediaURI, mediaMime, derivedText *string
-			var txt, mod string
+			WHERE id = ANY($1)`, textCol, col.PassagesTable()), []any{pasIDs}, func(rows pgx.Rows) error {
+			var id int64
+			var pm pasMeta
 			var provRaw, locRaw []byte
-			if err := pRows.Scan(&id, &setID, &chunkIdx, &chunkID, &txt, &tokCnt, &provRaw, &mod, &mediaURI, &mediaMime, &derivedText, &locRaw); err == nil {
-				prov := map[string]string{}
-				_ = json.Unmarshal(provRaw, &prov)
-				loc := map[string]string{}
-				if len(locRaw) > 0 {
-					_ = json.Unmarshal(locRaw, &loc)
-				}
-				pasMap[id] = pasMeta{
-					setID: setID, chunkIndex: chunkIdx, chunkID: chunkID, text: txt,
-					tokenCount: tokCnt, provenance: prov, modality: mod,
-					mediaURI: mediaURI, mediaMime: mediaMime, derivedText: derivedText, locator: loc,
-				}
+			if err := rows.Scan(&id, &pm.setID, &pm.chunkIndex, &pm.chunkID, &pm.text, &pm.tokenCount, &provRaw, &pm.modality, &pm.mediaURI, &pm.mediaMime, &pm.derivedText, &locRaw); err != nil {
+				return err
 			}
-		}
-		pRows.Close()
+			pm.provenance, pm.locator = map[string]string{}, map[string]string{}
+			_ = json.Unmarshal(provRaw, &pm.provenance)
+			if len(locRaw) > 0 {
+				_ = json.Unmarshal(locRaw, &pm.locator)
+			}
+			pasMap[id] = pm
+			return nil
+		})
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error { return loadRecords(gctx) })
+	if col.HasPassages() && len(pasIDs) > 0 {
+		g.Go(func() error { return loadPassages(gctx) })
+	}
+	if err := g.Wait(); err != nil {
+		return err
 	}
 
 	for _, c := range items {

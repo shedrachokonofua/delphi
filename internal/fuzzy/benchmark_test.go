@@ -97,6 +97,10 @@ CREATE TABLE collections (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE embedding_generations (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  filter_index_ready_at TIMESTAMPTZ
+);
 CREATE TABLE records (
   collection_id INT NOT NULL,
   id BIGINT GENERATED ALWAYS AS IDENTITY,

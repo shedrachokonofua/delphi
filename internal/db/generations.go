@@ -12,28 +12,28 @@ import (
 
 // AutoTaggerConfig declares a background derived.* classifier (Choice/Noul) for a collection.
 type AutoTaggerConfig struct {
-	Name       string   `json:"name"`               // stored at records.derived[name]
-	Provider   string   `json:"provider"`           // gemini_decision | typesafe_jev
-	Question   string   `json:"question"`
-	Options    []string `json:"options,omitempty"`  // empty => yes/no Noul; non-empty => Choice
-	RubricRev  string   `json:"rubric_rev"`
+	Name      string   `json:"name"`     // stored at records.derived[name]
+	Provider  string   `json:"provider"` // gemini_decision | typesafe_jev
+	Question  string   `json:"question"`
+	Options   []string `json:"options,omitempty"` // empty => yes/no Noul; non-empty => Choice
+	RubricRev string   `json:"rubric_rev"`
 }
 
 // Generation represents one immutable embedding/chunker generation for a collection.
 type Generation struct {
-	ID              int64     `json:"generation_id"`
-	Collection      string    `json:"collection"`
-	EmbedModel      string    `json:"embed_model"`
-	LiteLLMModel    string    `json:"litellm_model"`
-	Dimensions      int       `json:"dimensions"`
-	ChunkerVersion  string    `json:"chunker_version"`
-	Modalities      []string  `json:"modalities"`
-	Status          string    `json:"status"` // building | ready | active | retiring
-	TotalPassages   int64     `json:"total_passages"`
-	EmbeddedCount   int64     `json:"embedded_count"`
-	PendingJobs     int64     `json:"pending_jobs"`
-	FailedJobs      int64     `json:"failed_jobs"`
-	CreatedAt       time.Time `json:"created_at"`
+	ID             int64     `json:"generation_id"`
+	Collection     string    `json:"collection"`
+	EmbedModel     string    `json:"embed_model"`
+	LiteLLMModel   string    `json:"litellm_model"`
+	Dimensions     int       `json:"dimensions"`
+	ChunkerVersion string    `json:"chunker_version"`
+	Modalities     []string  `json:"modalities"`
+	Status         string    `json:"status"` // building | ready | active | retiring
+	TotalPassages  int64     `json:"total_passages"`
+	EmbeddedCount  int64     `json:"embedded_count"`
+	PendingJobs    int64     `json:"pending_jobs"`
+	FailedJobs     int64     `json:"failed_jobs"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 // CreateGeneration provisions a new blue/green embedding generation (new passage_bits_g{id} & passage_vectors_g{id}
@@ -67,26 +67,15 @@ func (s *Store) CreateGeneration(ctx context.Context, col *Collection, embedMode
 
 	var genID int64
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO embedding_generations (collection_id, embed_model, litellm_model, dimensions, chunker_version, status)
-		VALUES ($1, $2, $3, 1024, $4, 'building')
+		INSERT INTO embedding_generations (collection_id, embed_model, litellm_model, dimensions, chunker_version, status, filter_index_seq, filter_index_ready_at)
+		VALUES ($1, $2, $3, 1024, $4, 'building', (SELECT last_value FROM delphi_write_seq), now())
 		RETURNING id`,
 		col.ID, embedModel, litellmModel, chunkerVersion,
 	).Scan(&genID); err != nil {
 		return nil, fmt.Errorf("insert generation: %w", err)
 	}
 
-	ddl := []string{
-		fmt.Sprintf(`CREATE TABLE public.passage_bits_g%d PARTITION OF public.passage_bits FOR VALUES IN (%d)`, genID, genID),
-		fmt.Sprintf(`CREATE TABLE public.passage_vectors_g%d PARTITION OF public.passage_vectors FOR VALUES IN (%d)`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_rec_idx ON public.passage_bits_g%d (record_id)`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_mod_idx ON public.passage_bits_g%d (modality)`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k1_idx ON public.passage_bits_g%d (slot_k1) WHERE slot_k1 IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_k2_idx ON public.passage_bits_g%d (slot_k2) WHERE slot_k2 IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_b1_idx ON public.passage_bits_g%d (slot_b1) WHERE slot_b1 IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_occ_idx ON public.passage_bits_g%d (occurred_at DESC) WHERE occurred_at IS NOT NULL`, genID, genID),
-		fmt.Sprintf(`CREATE INDEX passage_bits_g%d_tags_idx ON public.passage_bits_g%d USING gin (tags)`, genID, genID),
-	}
-	for _, stmt := range ddl {
+	for _, stmt := range generationDDL(genID) {
 		if _, err := tx.Exec(ctx, stmt); err != nil {
 			return nil, fmt.Errorf("create generation partition: %w", err)
 		}
@@ -308,4 +297,51 @@ func (s *Store) SetAutoTaggers(ctx context.Context, colID int, taggers []AutoTag
 	}
 	_, err = s.Pool.Exec(ctx, `UPDATE collections SET auto_taggers = $2, updated_at = now() WHERE id = $1`, colID, raw)
 	return err
+}
+
+// generationDDL returns the statements that create a generation's partitions and indexes.
+func generationDDL(genID int64) []string {
+	bits := fmt.Sprintf("passage_bits_g%d", genID)
+	return append([]string{
+		fmt.Sprintf(`CREATE TABLE public.%s PARTITION OF public.passage_bits FOR VALUES IN (%d)`, bits, genID),
+		fmt.Sprintf(`CREATE TABLE public.passage_vectors_g%d PARTITION OF public.passage_vectors FOR VALUES IN (%d)`, genID, genID),
+		fmt.Sprintf(`CREATE INDEX %[1]s_rec_idx ON public.%[1]s (record_id)`, bits),
+		fmt.Sprintf(`CREATE INDEX %[1]s_mod_idx ON public.%[1]s (modality)`, bits),
+		fmt.Sprintf(`CREATE INDEX %[1]s_k1_idx ON public.%[1]s (slot_k1) WHERE slot_k1 IS NOT NULL`, bits),
+		fmt.Sprintf(`CREATE INDEX %[1]s_k2_idx ON public.%[1]s (slot_k2) WHERE slot_k2 IS NOT NULL`, bits),
+		fmt.Sprintf(`CREATE INDEX %[1]s_b1_idx ON public.%[1]s (slot_b1) WHERE slot_b1 IS NOT NULL`, bits),
+		fmt.Sprintf(`CREATE INDEX %[1]s_occ_idx ON public.%[1]s (occurred_at DESC) WHERE occurred_at IS NOT NULL`, bits),
+		fmt.Sprintf(`CREATE INDEX %[1]s_tags_idx ON public.%[1]s USING gin (tags)`, bits),
+	}, indexStatements(VectorFilterIndexes(genID), false)...)
+}
+
+// Index is a named index and the rest of its CREATE INDEX statement.
+type Index struct{ Name, On string }
+
+// VectorFilterIndexes returns the indexes that filtered vector search and its upkeep need.
+func VectorFilterIndexes(genID int64) []Index {
+	bits := fmt.Sprintf("passage_bits_g%d", genID)
+	return []Index{
+		// Without fastupdate a search never has to scan a list of entries that are not merged yet.
+		{bits + "_tok_idx", fmt.Sprintf(`public.%s USING gin (filter_tokens) WITH (fastupdate = off)`, bits)},
+		// Holds only the rows that still need tokens, so it is normally empty.
+		{bits + "_untok_idx", fmt.Sprintf(`public.%s (passage_id) WHERE filter_tokens IS NULL`, bits)},
+	}
+}
+
+// CreateSQL returns the statement that builds the index. Building concurrently does not block writers.
+func (i Index) CreateSQL(concurrently bool) string {
+	mode := ""
+	if concurrently {
+		mode = "CONCURRENTLY "
+	}
+	return fmt.Sprintf(`CREATE INDEX %sIF NOT EXISTS %s ON %s`, mode, i.Name, i.On)
+}
+
+func indexStatements(idxs []Index, concurrently bool) []string {
+	out := make([]string, len(idxs))
+	for i, idx := range idxs {
+		out[i] = idx.CreateSQL(concurrently)
+	}
+	return out
 }
