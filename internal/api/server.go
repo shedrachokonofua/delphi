@@ -24,6 +24,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
+	"github.com/shedrachokonofua/delphi/internal/telemetry"
 	"github.com/shedrachokonofua/delphi/internal/ui"
 )
 
@@ -282,7 +283,7 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 		mux.Handle("/mcp", s.MCPHandler)
 	}
 
-	var h http.Handler = mux
+	h := telemetry.NameSpansByRoute(mux)
 	if s.Auth != nil {
 		h = s.Auth.Middleware(h)
 	}

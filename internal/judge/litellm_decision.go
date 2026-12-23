@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/shedrachokonofua/delphi/internal/lru"
+	"github.com/shedrachokonofua/delphi/internal/telemetry"
 )
 
 // ClassifyRequest runs a single-pass predicate/choice classification for async derived.* auto-tagging.
@@ -88,7 +89,7 @@ func NewLiteLLMDecisionJudge(providerName, baseURL, apiKey, model string, requir
 		APIKey:       apiKey,
 		Model:        model,
 		Egress:       requiresEgress,
-		Client:       &http.Client{Timeout: 30 * time.Second, Transport: decisionTransport()},
+		Client:       &http.Client{Timeout: 30 * time.Second, Transport: telemetry.Transport(decisionTransport())},
 		scores:       lru.New[scoreKey, cachedScore](scoreCacheSize, scoreCacheTTL),
 	}
 }

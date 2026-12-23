@@ -14,6 +14,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/media"
+	"github.com/shedrachokonofua/delphi/internal/telemetry"
 )
 
 // Enricher generates structured captions/OCR for images and transcripts for audio/video
@@ -38,7 +39,7 @@ func NewLiteLLMEnricher(baseURL, apiKey, visionModel, asrModel string) *LiteLLME
 		APIKey:      apiKey,
 		VisionModel: visionModel,
 		ASRModel:    asrModel,
-		Client:      &http.Client{Timeout: 60 * time.Second},
+		Client:      &http.Client{Timeout: 60 * time.Second, Transport: telemetry.Transport(http.DefaultTransport)},
 	}
 }
 

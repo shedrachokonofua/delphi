@@ -30,7 +30,9 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/media"
 	"github.com/shedrachokonofua/delphi/internal/metrics"
 	"github.com/shedrachokonofua/delphi/internal/nearest"
+	"github.com/shedrachokonofua/delphi/internal/telemetry"
 	"github.com/shedrachokonofua/delphi/internal/worker"
+	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -298,6 +300,10 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	tTotal := time.Now()
 	searchID := uuid.NewString()
 	profileForMetrics := "unknown"
+	ctx, span := telemetry.Tracer(tracerName).Start(ctx, "search")
+	defer func() {
+		endSearchSpan(span, searchID, col, profileForMetrics, req, resp, retErr)
+	}()
 	defer func() {
 		reranked := false
 		status := "ok"
@@ -530,7 +536,10 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 
 	// Explicit sort browse/lexical mode (supports deterministic keyset pagination for Mnemo inbox!)
 	if len(req.Sort) > 0 && req.SimilarTo == nil && (mode == "lexical" || len(queries) == 0) {
-		return e.searchSortedRecords(ctx, col, req, req.MandatoryFilter, rootFilter, queries, allowedRecIDs, fuzzyMatches, limit, view, execInfo, tTotal)
+		stepCtx, endStep := startStep(ctx, "search.sorted")
+		resp, err := e.searchSortedRecords(stepCtx, col, req, req.MandatoryFilter, rootFilter, queries, allowedRecIDs, fuzzyMatches, limit, view, execInfo, tTotal)
+		endStep(err)
+		return resp, err
 	}
 
 	// Pure mandatory-fuzzy-filter mode with no full-text/media/similar query
@@ -606,12 +615,14 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			go func() {
 				defer routeWG.Done()
 				tRoute := time.Now()
-				dec, rerr := activeRouter.Route(ctx, judge.RouteRequest{
+				stepCtx, endStep := startStep(ctx, "search.route")
+				dec, rerr := activeRouter.Route(stepCtx, judge.RouteRequest{
 					CollectionName:        col.Name,
 					CollectionDescription: col.Description,
 					Query:                 queries[0],
 					DeadlineMs:            prof.RouterDeadlineMs,
 				})
+				endStep(rerr)
 				routeDurMs = int(time.Since(tRoute).Milliseconds())
 				routeDec = dec
 				routeErr = rerr
@@ -645,8 +656,10 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		go func() {
 			defer lexWG.Done()
 			tLex := time.Now()
+			stepCtx, endStep := startStep(lexCtx, "search.lexical")
+			defer func() { endStep(lexErr, attribute.Int("delphi.candidates", len(lexCands))) }()
 			for _, q := range lexQueries {
-				ids, err := e.runLexicalLeg(lexCtx, col, target, q, req.Modalities, allowedRecIDs, candLimit, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, lexCands)
+				ids, err := e.runLexicalLeg(stepCtx, col, target, q, req.Modalities, allowedRecIDs, candLimit, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, lexCands)
 				if err != nil {
 					lexErr = err
 					return
@@ -656,7 +669,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			// Pillar 2: Run pg_trgm typo/prefix leg when explicitly requested or when BM25 is sparse
 			needTypoOrPrefix := req.Prefix || req.TypoTolerance || (len(lexCands) < min(3, limit) && len(lexOps.Phrases) == 0 && len(lexOps.Near) == 0)
 			if needTypoOrPrefix && lexOps.CleanQuery != "" {
-				if ids, err := e.runTypoAndPrefixLeg(lexCtx, col, lexOps.CleanQuery, req.Prefix, req.Modalities, allowedRecIDs, candLimit, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, lexCands); err == nil && len(ids) > 0 {
+				if ids, err := e.runTypoAndPrefixLeg(stepCtx, col, lexOps.CleanQuery, req.Prefix, req.Modalities, allowedRecIDs, candLimit, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, lexCands); err == nil && len(ids) > 0 {
 					lexList = append(lexList, ids)
 				}
 			}
@@ -683,16 +696,19 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		go func() {
 			defer vecWG.Done()
 			tEmb := time.Now()
+			embedCtx, endEmbed := startStep(vecCtx, "search.embed")
+			cachedVecs := 0
 			vecs := make([][]float32, 0, max(1, len(queries)))
 			if hasQueryMedia && queryMMInput != nil {
 				mmIn := *queryMMInput
 				if len(queries) > 0 && mmIn.Text == "" {
 					mmIn.Text = queries[0]
 				}
-				v, err := e.Scheduler.EmbedInteractiveMultimodal(vecCtx, litellmModel, prof.QueryInstruct, mmIn)
+				v, err := e.Scheduler.EmbedInteractiveMultimodal(embedCtx, litellmModel, prof.QueryInstruct, mmIn)
 				if err != nil {
 					embedErr = err
 					embedDurMs = int(time.Since(tEmb).Milliseconds())
+					endEmbed(err)
 					return
 				}
 				vecs = append(vecs, v)
@@ -702,23 +718,26 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 					if cached, ok := e.embedCache.Get(embKey); ok {
 						e.Metrics.IncSearchCache("embed", true)
 						vecs = append(vecs, cached)
+						cachedVecs++
 						continue
 					}
 					if e.EmbedL2 != nil {
-						if raw, ok := e.EmbedL2.Get(vecCtx, HashCacheKey(embKey)); ok {
+						if raw, ok := e.EmbedL2.Get(embedCtx, HashCacheKey(embKey)); ok {
 							if v, ok := decodeFloat32Slice(raw); ok {
 								e.Metrics.IncSearchCacheTier("embed", "l2_hit")
 								e.embedCache.Set(embKey, v)
 								vecs = append(vecs, v)
+								cachedVecs++
 								continue
 							}
 						}
 					}
 					e.Metrics.IncSearchCache("embed", false)
-					v, err := e.Scheduler.EmbedInteractive(vecCtx, litellmModel, prof.QueryInstruct, q)
+					v, err := e.Scheduler.EmbedInteractive(embedCtx, litellmModel, prof.QueryInstruct, q)
 					if err != nil {
 						embedErr = err
 						embedDurMs = int(time.Since(tEmb).Milliseconds())
+						endEmbed(err)
 						return
 					}
 					e.embedCache.Set(embKey, v)
@@ -729,10 +748,13 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				}
 			}
 			embedDurMs = int(time.Since(tEmb).Milliseconds())
+			endEmbed(nil, attribute.Int("delphi.embed.vectors", len(vecs)), attribute.Int("delphi.embed.cached", cachedVecs))
 			if len(vecs) > 0 {
 				tVec := time.Now()
+				stepCtx, endStep := startStep(vecCtx, "search.vector")
+				defer func() { endStep(vecErr, attribute.Int("delphi.candidates", len(vecCands))) }()
 				for _, qv := range vecs {
-					ids, vp, err := e.runVectorLeg(vecCtx, col, prof, qv, req.Modalities, allowedRecIDs, candLimit, nil, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, vecCands)
+					ids, vp, err := e.runVectorLeg(stepCtx, col, prof, qv, req.Modalities, allowedRecIDs, candLimit, nil, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, vecCands)
 					if err != nil {
 						vecErr = err
 						return
@@ -848,13 +870,17 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	if wantVec {
 		if req.SimilarTo != nil {
 			tEmb := time.Now()
-			sv, err := e.loadSimilarVector(ctx, col, req.SimilarTo.RecordExternalID, req.MandatoryFilter)
+			stepCtx, endStep := startStep(ctx, "search.embed")
+			sv, err := e.loadSimilarVector(stepCtx, col, req.SimilarTo.RecordExternalID, req.MandatoryFilter)
+			endStep(err)
 			if err != nil {
 				return nil, err
 			}
 			execInfo.TimingEmbedMs = int(time.Since(tEmb).Milliseconds())
 			tVec := time.Now()
-			ids, vp, err := e.runVectorLeg(ctx, col, prof, sv, req.Modalities, allowedRecIDs, candLimit, req.SimilarTo, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, cands)
+			stepCtx, endStep = startStep(ctx, "search.vector")
+			ids, vp, err := e.runVectorLeg(stepCtx, col, prof, sv, req.Modalities, allowedRecIDs, candLimit, req.SimilarTo, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, cands)
+			endStep(err, attribute.Int("delphi.candidates", len(ids)))
 			if err != nil {
 				return nil, fmt.Errorf("vector leg: %w", err)
 			}
@@ -943,12 +969,14 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	// --- Associative Graph Boost (HippoRAG 2 style 1-2 hop PPR over record_links in <2ms!) ---
 	if effGraph != nil && effGraph.Hops > 0 && len(ordered) > 0 {
 		tGraph := time.Now()
+		stepCtx, endStep := startStep(ctx, "search.graph")
 		var gErr error
 		if effGraph.CrossCollection && len(req.AuthorizedCollections) > 0 {
-			gErr = e.applyCrossCollectionPPR(ctx, col, effGraph, req.AuthorizedCollections, ordered, cands)
+			gErr = e.applyCrossCollectionPPR(stepCtx, col, effGraph, req.AuthorizedCollections, ordered, cands)
 		} else {
-			gErr = e.applyGraphPPR(ctx, col, effGraph, req.MandatoryFilter, ordered, cands)
+			gErr = e.applyGraphPPR(stepCtx, col, effGraph, req.MandatoryFilter, ordered, cands)
 		}
+		endStep(gErr)
 		if gErr == nil {
 			ordered = ordered[:0]
 			for _, c := range cands {
@@ -990,7 +1018,10 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		}
 		needText := view != "ids_only" || len(lexOps.Phrases) > 0 || len(lexOps.Near) > 0 || len(lexOps.Terms) > 0
 		tLoad := time.Now()
-		if err := e.hydrateCandidates(ctx, col, ordered[:hydrateN], needText); err != nil {
+		stepCtx, endStep := startStep(ctx, "search.load", attribute.Int("delphi.candidates", hydrateN))
+		err := e.hydrateCandidates(stepCtx, col, ordered[:hydrateN], needText)
+		endStep(err)
+		if err != nil {
 			return nil, fmt.Errorf("hydrate candidates: %w", err)
 		}
 		loadTime += time.Since(tLoad)
@@ -1042,6 +1073,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	// --- Pluggable Judge Stage (DB connections already released back to pool!) ---
 	if activeJudge != nil && len(ordered) > 0 && (len(queries) > 0 || queryImageDataURI != "") && view != "ids_only" {
 		tJudge := time.Now()
+		stepCtx, endStep := startStep(ctx, "search.judge", attribute.String("delphi.judge", activeJudge.Name()))
 		jQuery := "visual similarity"
 		if len(queries) > 0 {
 			jQuery = queries[0]
@@ -1093,7 +1125,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			if e.MediaFetcher != nil && imagesAttached < jReq.MaxImages &&
 				(c.modality == "image" || c.modality == "pdf_page") &&
 				c.mediaURI != nil && *c.mediaURI != "" {
-				if fetched, ferr := e.MediaFetcher.Fetch(ctx, *c.mediaURI, "", ""); ferr == nil {
+				if fetched, ferr := e.MediaFetcher.Fetch(stepCtx, *c.mediaURI, "", ""); ferr == nil {
 					if norm, nmime, _, _, nerr := media.NormalizeImage(fetched.Data, fetched.MimeType, 768); nerr == nil {
 						cand.ImageDataURI = media.ToDataURI(nmime, norm)
 						imagesAttached++
@@ -1102,7 +1134,8 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			}
 			jReq.Candidates = append(jReq.Candidates, cand)
 		}
-		jResp, err := activeJudge.Score(ctx, jReq)
+		jResp, err := activeJudge.Score(stepCtx, jReq)
+		endStep(err, attribute.Int("delphi.candidates", len(jReq.Candidates)))
 		judgeStatus := "ok"
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -1297,7 +1330,9 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	// --- Pillar 4: MMR Diversity & max_per_source Cap ---
 	if (req.MMRDiversity > 0 || req.MaxPerSource > 0) && len(ordered) > 1 {
 		tMMR := time.Now()
-		ordered = e.applyMMRDiversity(ctx, col, ordered, limit, req.MMRDiversity, req.MaxPerSource)
+		stepCtx, endStep := startStep(ctx, "search.diversify")
+		ordered = e.applyMMRDiversity(stepCtx, col, ordered, limit, req.MMRDiversity, req.MaxPerSource)
+		endStep(nil)
 		rankTime += time.Since(tMMR)
 	}
 
@@ -1307,11 +1342,14 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	}
 	if len(ordered) > 0 {
 		tLoad := time.Now()
-		if err := e.hydrateCandidates(ctx, col, ordered, view != "ids_only"); err != nil {
-			return nil, fmt.Errorf("hydrate final hits: %w", err)
+		stepCtx, endStep := startStep(ctx, "search.load", attribute.Int("delphi.candidates", len(ordered)))
+		err := e.hydrateCandidates(stepCtx, col, ordered, view != "ids_only")
+		if err == nil && req.ExpandNeighbors > 0 && view != "ids_only" && col.HasPassages() {
+			_ = e.expandHitNeighbors(stepCtx, col, ordered, req.ExpandNeighbors)
 		}
-		if req.ExpandNeighbors > 0 && view != "ids_only" && col.HasPassages() {
-			_ = e.expandHitNeighbors(ctx, col, ordered, req.ExpandNeighbors)
+		endStep(err)
+		if err != nil {
+			return nil, fmt.Errorf("hydrate final hits: %w", err)
 		}
 		loadTime += time.Since(tLoad)
 	}
@@ -1422,7 +1460,9 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			}
 		}
 		queryTruncated := len(lexCands) >= candLimit || len(vecCands) >= candLimit
-		facets, err = e.computeFacets(ctx, col, req.Facets, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, mode, allowedRecIDs, matchedRecIDs, queryTruncated)
+		stepCtx, endStep := startStep(ctx, "search.facets")
+		facets, err = e.computeFacets(stepCtx, col, req.Facets, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, mode, allowedRecIDs, matchedRecIDs, queryTruncated)
+		endStep(err)
 		if err != nil {
 			return nil, fmt.Errorf("facets: %w", err)
 		}

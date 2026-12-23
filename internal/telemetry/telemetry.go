@@ -146,18 +146,13 @@ func ExtractNATSHeaders(ctx context.Context, hdr nats.Header) context.Context {
 	return otel.GetTextMapPropagator().Extract(ctx, NATSHeaderCarrier(hdr))
 }
 
-// WrapHTTPHandler instruments the Delphi API with otelhttp SERVER spans. Span names use
-// METHOD + route-ish path; inbound W3C traceparent continues the caller's trace.
+// WrapHTTPHandler instruments the Delphi API with otelhttp SERVER spans, which NameSpansByRoute names. An inbound
+// W3C traceparent continues the caller's trace.
 func WrapHTTPHandler(h http.Handler) http.Handler {
 	return otelhttp.NewHandler(
 		h,
 		"delphi.http",
-		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-			if r.Pattern != "" {
-				return r.Pattern
-			}
-			return r.Method
-		}),
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return serverSpanName(r) }),
 		otelhttp.WithFilter(func(r *http.Request) bool {
 			switch r.URL.Path {
 			case "/healthz", "/readyz", "/metrics":

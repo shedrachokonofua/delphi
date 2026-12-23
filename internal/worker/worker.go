@@ -29,6 +29,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/judge"
 	"github.com/shedrachokonofua/delphi/internal/media"
 	"github.com/shedrachokonofua/delphi/internal/metrics"
+	"github.com/shedrachokonofua/delphi/internal/telemetry"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -87,7 +88,7 @@ func NewLiteLLMEmbedder(baseURL, apiKey string) *LiteLLMEmbedder {
 	return &LiteLLMEmbedder{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
-		Client:  &http.Client{Timeout: 30 * time.Second},
+		Client:  &http.Client{Timeout: 30 * time.Second, Transport: telemetry.Transport(http.DefaultTransport)},
 	}
 }
 
@@ -373,8 +374,9 @@ func (s *Scheduler) EmbedInteractive(ctx context.Context, model, queryInstruct, 
 		s.activeInteractive.Add(1)
 		defer s.activeInteractive.Add(-1)
 
-		// Detached short timeout so one caller aborting does not poison sibling singleflight waiters.
-		callCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		// Detached short timeout so one caller aborting does not poison sibling singleflight waiters. The call
+		// shows up in the trace of the search that started it.
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		select {
 		case s.p0Sem <- struct{}{}:

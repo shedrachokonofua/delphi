@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/shedrachokonofua/delphi/internal/telemetry"
 )
 
 // Candidate is one passage/record submitted to a Judge.
@@ -80,7 +82,7 @@ func NewLocalRerankJudge(baseURL, apiKey, model string) *LocalRerankJudge {
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
 		Model:   model,
-		Client:  &http.Client{Timeout: 30 * time.Second},
+		Client:  &http.Client{Timeout: 30 * time.Second, Transport: telemetry.Transport(http.DefaultTransport)},
 	}
 }
 

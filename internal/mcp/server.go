@@ -63,6 +63,7 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		Name:    "delphi",
 		Version: "0.1.0",
 	}, nil)
+	srv.AddReceivingMiddleware(traceTools)
 
 	type listInput struct{}
 	mcp.AddTool(srv, &mcp.Tool{
