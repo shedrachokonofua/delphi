@@ -177,6 +177,8 @@ curl --fail-with-body -sS -X POST "$DELPHI_URL/v1/collections/notes/search" \
   }'
 ```
 
+A hybrid search waits at most 5 s for query embeddings, in total for all its `queries`. After that it returns the keyword results with `degraded: true`, `degraded_reason: "embed_unavailable"` and, unless a judge abstains, `outcome: "degraded"`. A search whose mode ends up `semantic`, by request or by the query router, has no such limit and fails if embedding fails. A search whose caller cancels the request is answered and counted as `499`.
+
 *Abbreviated response excerpt (unjudged hybrid search; full schema in [`api/openapi-3.0.json`](api/openapi-3.0.json)):*
 
 ```json
