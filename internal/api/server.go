@@ -400,6 +400,34 @@ func (s *Server) listAuthorizedCollections(ctx context.Context) ([]sqlquery.Auth
 	return out, nil
 }
 
+// statusClientClosedRequest is the de facto status for a request whose caller went away before the answer.
+const statusClientClosedRequest = 499
+
+// searchError is the response to a search that ran under ctx and returned err, or nil if the search can be
+// answered. Searches fail open in places, so a cancelled request is checked even when err is nil.
+func searchError(ctx context.Context, err error) error {
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		return huma.NewError(statusClientClosedRequest, "client closed request")
+	case err == nil:
+		return nil
+	case errors.Is(err, search.ErrBadRequest), errors.Is(err, filter.ErrInvalidFilter):
+		return huma.Error422UnprocessableEntity(err.Error())
+	default:
+		return huma.Error500InternalServerError(err.Error())
+	}
+}
+
+// resolveSearchAccess is resolveCollectionAccess for the search routes. A lookup cut short because the request
+// ended is reported as that, not as a denial.
+func (s *Server) resolveSearchAccess(ctx context.Context, colName string) (*db.Collection, *auth.AccessDecision, error) {
+	col, dec, err := s.resolveCollectionAccess(ctx, colName, "read")
+	if err != nil && ctx.Err() != nil {
+		return nil, nil, searchError(ctx, ctx.Err())
+	}
+	return col, dec, err
+}
+
 func (s *Server) registerRoutes(humaAPI huma.API) {
 	// 1. Collections & Grants
 	huma.Register(humaAPI, huma.Operation{
@@ -980,7 +1008,7 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		Col  string        `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body SearchRequest `json:"body"`
 	}) (*struct{ Body SearchResult }, error) {
-		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
+		col, dec, err := s.resolveSearchAccess(ctx, in.Col)
 		if err != nil {
 			return nil, err
 		}
@@ -1003,11 +1031,8 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 			}
 		}
 		resp, err := s.Search.Search(ctx, col, sreq)
-		if err != nil {
-			if errors.Is(err, search.ErrBadRequest) || errors.Is(err, filter.ErrInvalidFilter) {
-				return nil, huma.Error422UnprocessableEntity(err.Error())
-			}
-			return nil, huma.Error500InternalServerError(err.Error())
+		if failed := searchError(ctx, err); failed != nil {
+			return nil, failed
 		}
 		return &struct{ Body SearchResult }{Body: convertSearchResult(resp)}, nil
 	})

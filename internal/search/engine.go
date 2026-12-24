@@ -220,7 +220,16 @@ type Response struct {
 	Execution     Execution
 }
 
+// defaultHybridEmbedWait leaves callers that give up after 10 s time to receive the keyword results.
+const defaultHybridEmbedWait = 5 * time.Second
+
+var errEmbedWaitExceeded = errors.New("query embedding exceeded the hybrid wait")
+
 type Engine struct {
+	// HybridEmbedWait is how long a hybrid search waits, in total for all its queries, for their embeddings
+	// before it answers with keyword results only.
+	HybridEmbedWait time.Duration
+
 	Store        *db.Store
 	Scheduler    *worker.Scheduler
 	Judges       map[string]judge.Judge
@@ -244,6 +253,8 @@ func NewEngine(store *db.Store, sched *worker.Scheduler, judges ...judge.Judge) 
 		}
 	}
 	return &Engine{
+		HybridEmbedWait: defaultHybridEmbedWait,
+
 		Store:       store,
 		Scheduler:   sched,
 		Judges:      jm,
@@ -680,90 +691,53 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	// Launch Goroutine 2: Query Embedding (pure LRU cache) -> Split Exact Vector Leg into its own isolated map.
 	vecCtx, vecCancel := context.WithCancel(ctx)
 	defer vecCancel()
+	// The embedding step can be abandoned on its own, so it has its own context. The router may still change
+	// the mode, so no deadline is set here.
+	embedCtx, abandonEmbed := context.WithCancelCause(vecCtx)
+	defer abandonEmbed(nil)
+	embedded := make(chan struct{})
 	vecCands := map[string]*candItem{}
 	var (
-		vecList     [][]string
-		vecPath     = "none"
-		embedErr    error
-		vecErr      error
-		embedDurMs  int
-		vecDurMs    int
-		vecWG       sync.WaitGroup
+		vecList    [][]string
+		vecPath    = "none"
+		embedStart time.Time
+		embedTook  time.Duration
+		embedErr   error
+		vecErr     error
+		vecDurMs   int
+		vecWG      sync.WaitGroup
 	)
 	if specVec {
 		litellmModel := e.Store.GetGenerationLiteLLMModel(ctx, col.ActiveGeneration)
 		vecWG.Add(1)
+		embedStart = time.Now()
 		go func() {
 			defer vecWG.Done()
-			tEmb := time.Now()
-			embedCtx, endEmbed := startStep(vecCtx, "search.embed")
-			cachedVecs := 0
-			vecs := make([][]float32, 0, max(1, len(queries)))
-			if hasQueryMedia && queryMMInput != nil {
-				mmIn := *queryMMInput
-				if len(queries) > 0 && mmIn.Text == "" {
-					mmIn.Text = queries[0]
-				}
-				v, err := e.Scheduler.EmbedInteractiveMultimodal(embedCtx, litellmModel, prof.QueryInstruct, mmIn)
+			stepCtx, endEmbed := startStep(embedCtx, "search.embed")
+			vecs, cachedVecs, err := e.embedQueries(stepCtx, litellmModel, prof.QueryInstruct, req.ScopeHash, queries, queryMMInput)
+			embedTook = time.Since(embedStart)
+			if err != nil && errors.Is(context.Cause(embedCtx), errEmbedWaitExceeded) {
+				err = errEmbedWaitExceeded
+			}
+			embedErr = err
+			endEmbed(err, attribute.Int("delphi.embed.vectors", len(vecs)), attribute.Int("delphi.embed.cached", cachedVecs))
+			close(embedded)
+			if err != nil || len(vecs) == 0 {
+				return
+			}
+			tVec := time.Now()
+			stepCtx, endStep := startStep(vecCtx, "search.vector")
+			defer func() { endStep(vecErr, attribute.Int("delphi.candidates", len(vecCands))) }()
+			for _, qv := range vecs {
+				ids, vp, err := e.runVectorLeg(stepCtx, col, prof, qv, req.Modalities, allowedRecIDs, candLimit, nil, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, vecCands)
 				if err != nil {
-					embedErr = err
-					embedDurMs = int(time.Since(tEmb).Milliseconds())
-					endEmbed(err)
+					vecErr = err
 					return
 				}
-				vecs = append(vecs, v)
-			} else {
-				for _, q := range queries {
-					embKey := ScopedCacheKey(req.ScopeHash, litellmModel, prof.QueryInstruct, q)
-					if cached, ok := e.embedCache.Get(embKey); ok {
-						e.Metrics.IncSearchCache("embed", true)
-						vecs = append(vecs, cached)
-						cachedVecs++
-						continue
-					}
-					if e.EmbedL2 != nil {
-						if raw, ok := e.EmbedL2.Get(embedCtx, HashCacheKey(embKey)); ok {
-							if v, ok := decodeFloat32Slice(raw); ok {
-								e.Metrics.IncSearchCacheTier("embed", "l2_hit")
-								e.embedCache.Set(embKey, v)
-								vecs = append(vecs, v)
-								cachedVecs++
-								continue
-							}
-						}
-					}
-					e.Metrics.IncSearchCache("embed", false)
-					v, err := e.Scheduler.EmbedInteractive(embedCtx, litellmModel, prof.QueryInstruct, q)
-					if err != nil {
-						embedErr = err
-						embedDurMs = int(time.Since(tEmb).Milliseconds())
-						endEmbed(err)
-						return
-					}
-					e.embedCache.Set(embKey, v)
-					if e.EmbedL2 != nil {
-						e.EmbedL2.Set(HashCacheKey(embKey), encodeFloat32Slice(v))
-					}
-					vecs = append(vecs, v)
-				}
+				vecPath = vp
+				vecList = append(vecList, ids)
 			}
-			embedDurMs = int(time.Since(tEmb).Milliseconds())
-			endEmbed(nil, attribute.Int("delphi.embed.vectors", len(vecs)), attribute.Int("delphi.embed.cached", cachedVecs))
-			if len(vecs) > 0 {
-				tVec := time.Now()
-				stepCtx, endStep := startStep(vecCtx, "search.vector")
-				defer func() { endStep(vecErr, attribute.Int("delphi.candidates", len(vecCands))) }()
-				for _, qv := range vecs {
-					ids, vp, err := e.runVectorLeg(stepCtx, col, prof, qv, req.Modalities, allowedRecIDs, candLimit, nil, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, vecCands)
-					if err != nil {
-						vecErr = err
-						return
-					}
-					vecPath = vp
-					vecList = append(vecList, ids)
-				}
-				vecDurMs = int(time.Since(tVec).Milliseconds())
-			}
+			vecDurMs = int(time.Since(tVec).Milliseconds())
 		}()
 	}
 
@@ -853,6 +827,16 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	if !wantVec {
 		vecCancel()
 	}
+	// Only now is the mode final: a hybrid search can do without its embeddings, a semantic one cannot.
+	if specVec && mode == "hybrid" {
+		timeout := time.NewTimer(e.HybridEmbedWait - time.Since(embedStart))
+		select {
+		case <-embedded:
+		case <-timeout.C:
+			abandonEmbed(errEmbedWaitExceeded)
+		}
+		timeout.Stop()
+	}
 	lexWG.Wait()
 	vecWG.Wait()
 
@@ -888,9 +872,14 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			execInfo.TimingVectorMs = int(time.Since(tVec).Milliseconds())
 			vecList = append(vecList, ids)
 		} else if specVec {
-			execInfo.TimingEmbedMs = embedDurMs
+			execInfo.TimingEmbedMs = int(embedTook.Milliseconds())
+			// Embeddings that arrived late while the router was still deciding do not count either.
+			if mode == "hybrid" && embedTook > e.HybridEmbedWait {
+				embedErr = errEmbedWaitExceeded
+			}
 			if embedErr != nil {
-				if mode == "hybrid" {
+				// A caller that is gone gets no degraded answer.
+				if mode == "hybrid" && ctx.Err() == nil {
 					execInfo.Degraded = true
 					reason := "embed_unavailable"
 					execInfo.DegradedReason = &reason
@@ -1202,7 +1191,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				}
 			}
 		}
-	} else if activeJudge == nil && !skippedJudge && len(ordered) > 0 {
+	} else if activeJudge == nil && !skippedJudge && len(ordered) > 0 && execInfo.Outcome != "degraded" {
 		execInfo.Outcome = "unjudged"
 	}
 
@@ -1490,6 +1479,53 @@ func candidateOrder(a, b *candItem) bool {
 }
 
 // startFreshness reads freshness while the search runs, so it adds no time. The returned function waits for the answer.
+// embedQueries returns one vector for a media query, or else one per text query, and how many came from a cache.
+func (e *Engine) embedQueries(ctx context.Context, model, queryInstruct, scopeHash string, queries []string, mm *worker.EmbedInput) (vecs [][]float32, cached int, err error) {
+	if mm != nil {
+		in := *mm
+		if len(queries) > 0 && in.Text == "" {
+			in.Text = queries[0]
+		}
+		v, err := e.Scheduler.EmbedInteractiveMultimodal(ctx, model, queryInstruct, in)
+		if err != nil {
+			return nil, 0, err
+		}
+		return [][]float32{v}, 0, nil
+	}
+	vecs = make([][]float32, 0, len(queries))
+	for _, q := range queries {
+		embKey := ScopedCacheKey(scopeHash, model, queryInstruct, q)
+		if v, ok := e.embedCache.Get(embKey); ok {
+			e.Metrics.IncSearchCache("embed", true)
+			vecs = append(vecs, v)
+			cached++
+			continue
+		}
+		if e.EmbedL2 != nil {
+			if raw, ok := e.EmbedL2.Get(ctx, HashCacheKey(embKey)); ok {
+				if v, ok := decodeFloat32Slice(raw); ok {
+					e.Metrics.IncSearchCacheTier("embed", "l2_hit")
+					e.embedCache.Set(embKey, v)
+					vecs = append(vecs, v)
+					cached++
+					continue
+				}
+			}
+		}
+		e.Metrics.IncSearchCache("embed", false)
+		v, err := e.Scheduler.EmbedInteractive(ctx, model, queryInstruct, q)
+		if err != nil {
+			return vecs, cached, err
+		}
+		e.embedCache.Set(embKey, v)
+		if e.EmbedL2 != nil {
+			e.EmbedL2.Set(HashCacheKey(embKey), encodeFloat32Slice(v))
+		}
+		vecs = append(vecs, v)
+	}
+	return vecs, cached, nil
+}
+
 func (e *Engine) startFreshness(ctx context.Context, col *db.Collection) func() (db.Freshness, error) {
 	var f db.Freshness
 	var err error
