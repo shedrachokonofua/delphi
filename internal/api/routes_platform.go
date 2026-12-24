@@ -804,7 +804,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 	}) (*struct{ Body FederatedSearchResult }, error) {
 		targets := make([]search.FederatedTarget, 0, len(in.Body.Collections))
 		for _, tc := range in.Body.Collections {
-			col, dec, err := s.resolveCollectionAccess(ctx, tc.Name, "read")
+			col, dec, err := s.resolveSearchAccess(ctx, tc.Name)
 			if err != nil {
 				return nil, err
 			}
@@ -835,11 +835,8 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			PartialFailure:   in.Body.PartialFailure,
 			Explain:          in.Body.Explain,
 		})
-		if err != nil {
-			if errors.Is(err, search.ErrBadRequest) {
-				return nil, huma.Error422UnprocessableEntity(err.Error())
-			}
-			return nil, huma.Error500InternalServerError(err.Error())
+		if failed := searchError(ctx, err); failed != nil {
+			return nil, failed
 		}
 		hits := make([]FederatedHitDTO, 0, len(resp.Hits))
 		for _, h := range resp.Hits {
