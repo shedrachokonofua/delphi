@@ -179,6 +179,8 @@ test:e2e:
   needs:
     - job: build:postgres-test
       optional: true
+    - job: build:postgres-test:mr
+      optional: true
   services:
     - name: "$CI_REGISTRY_IMAGE/postgres-test:18-pgts1.6.1"
       alias: postgres
