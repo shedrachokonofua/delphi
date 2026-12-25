@@ -132,6 +132,7 @@ include:
 
 # The image that builds the release binary (Dockerfile), so checks and release share a toolchain.
 check:go-and-openapi:
+  tags: [build-stack-medium]
   extends: .check
   image: &golang docker.io/library/golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
   script:
@@ -149,6 +150,7 @@ check:go-and-openapi:
 compile:delphi:
   extends: .check
   stage: build
+  tags: [build-stack-heavy]
   image: *golang
   variables:
     KUBERNETES_CPU_LIMIT: "4"
@@ -166,6 +168,7 @@ compile:delphi:
 # A glibc image: Quint's Rust evaluator cannot start in the Nix image, and the TypeScript one used
 # there took 3 minutes instead of 15 seconds.
 verify:model:
+  tags: [build-stack-medium]
   extends: .check
   image: docker.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
   script:
@@ -174,6 +177,7 @@ verify:model:
 test:e2e:
   extends: .tool-cache
   stage: test
+  tags: [build-stack-medium]
   image: *golang
   # Not after the checks: images and charts wait for all of them anyway.
   needs:
@@ -194,6 +198,7 @@ test:e2e:
 
 publish:clients:
   stage: publish
+  tags: [build-stack-protected]
   image: docker.io/nixos/nix:2.36.1@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90
   needs: [check:go-and-openapi, verify:model, test:e2e, build:delphi]
   interruptible: false
@@ -211,6 +216,7 @@ publish:clients:
 # pipeline with VERIFY_NIGHTLY=1. Apalache needs a JVM, which only this job installs.
 verify-nightly:
   stage: test
+  tags: [build-stack-heavy]
   image: docker.io/nixos/nix:2.36.1@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule" && $VERIFY_NIGHTLY == "1"
