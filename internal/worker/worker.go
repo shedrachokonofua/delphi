@@ -543,12 +543,9 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	leaseToken := uuid.New()
 	var job leasedJob
 
-	// Phase 1: Acquire CAS lease (brief DB tx, released before GPU/HTTP call)
-	tx, err := w.Store.Pool.Begin(ctx)
-	if err != nil {
-		return false, err
-	}
-	err = tx.QueryRow(ctx, `
+	// Phase 1: Acquire CAS lease in a single autocommit statement so idle polls
+	// never open a transaction or emit a ROLLBACK.
+	err := w.Store.Pool.QueryRow(ctx, `
 		WITH next_job AS (
 			SELECT id FROM jobs
 			WHERE (
@@ -570,8 +567,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 		leaseToken,
 	).Scan(&job.id, &job.jobKind, &job.collectionID, &job.generationID, &job.recordID, &job.epochSeq, &job.recordVersion, &job.payloadRaw)
 	if err != nil {
-		_ = tx.Rollback(ctx)
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
 		return false, err
@@ -579,23 +575,18 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	job.leaseToken = leaseToken
 
 	if job.jobKind == "eval" {
-		_ = tx.Commit(ctx)
 		return true, w.processEvalJob(ctx, job)
 	}
 	if job.jobKind == "tag" {
-		_ = tx.Commit(ctx)
 		return true, w.processTagJob(ctx, job)
 	}
 	if job.jobKind == "enrich" {
-		_ = tx.Commit(ctx)
 		return true, w.processEnrichJob(ctx, job)
 	}
 	if job.jobKind == "ltr_train" {
-		_ = tx.Commit(ctx)
 		return true, w.processLTRTrainJob(ctx, job)
 	}
 	if job.jobKind == "reindex_fields" {
-		_ = tx.Commit(ctx)
 		return true, w.processReindexFieldsJob(ctx, job)
 	}
 
@@ -611,12 +602,28 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	}()
 
 	if job.generationID == nil || job.recordID == nil {
-		_, _ = tx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
-		_ = tx.Commit(ctx)
+		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
 		return true, nil
 	}
 	genID := *job.generationID
 	colID := job.collectionID
+
+	// Phase 1b: Coalesce sibling embed jobs and read snapshot metadata inside a
+	// brief DB transaction, released before any GPU/HTTP call.
+	tx, err := w.Store.Pool.Begin(ctx)
+	if err != nil {
+		w.failJob(ctx, job.id, leaseToken, err.Error())
+		return true, err
+	}
+	txCommitted := false
+	defer func() {
+		if !txCommitted {
+			_ = tx.Rollback(ctx)
+			if retErr != nil {
+				w.failJob(ctx, job.id, leaseToken, retErr.Error())
+			}
+		}
+	}()
 
 	// Coalesce up to EmbedBatchJobs-1 sibling embed jobs for the same
 	// (collection_id, generation_id) under the same CAS lease token so single-passage
@@ -653,14 +660,12 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 			leaseToken, colID, genID, maxBatchJobs-1,
 		)
 		if err != nil {
-			_ = tx.Rollback(ctx)
 			return true, err
 		}
 		for extraRows.Next() {
 			var ej leasedJob
 			if err := extraRows.Scan(&ej.id, &ej.jobKind, &ej.collectionID, &ej.generationID, &ej.recordID, &ej.epochSeq, &ej.recordVersion, &ej.payloadRaw); err != nil {
 				extraRows.Close()
-				_ = tx.Rollback(ctx)
 				return true, err
 			}
 			ej.leaseToken = leaseToken
@@ -668,18 +673,15 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 		}
 		if err := extraRows.Err(); err != nil {
 			extraRows.Close()
-			_ = tx.Rollback(ctx)
 			return true, err
 		}
 		extraRows.Close()
-		leasedCount = len(leased)
 	}
 
 	// Read collection model once for the whole batch.
 	var colName, litellmModel string
 	if err := tx.QueryRow(ctx, `SELECT c.name, g.litellm_model FROM collections c JOIN embedding_generations g ON g.id = $2 WHERE c.id = $1`, colID, genID).
 		Scan(&colName, &litellmModel); err != nil {
-		_ = tx.Rollback(ctx)
 		return true, err
 	}
 
@@ -723,7 +725,6 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 		SELECT id, external_id, version, write_seq, title, group_key, occurred_at, valid_from, valid_until, slot_k1, slot_k2, slot_b1, tags, deleted, current_set_id
 		FROM %s WHERE id = ANY($1)`, recTable), recIDs)
 	if err != nil {
-		_ = tx.Rollback(ctx)
 		return true, err
 	}
 	recordsByID := make(map[int64]*recordMeta, len(recIDs))
@@ -731,7 +732,6 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 		rm := &recordMeta{}
 		if err := recRows.Scan(&rm.id, &rm.externalID, &rm.version, &rm.writeSeq, &rm.title, &rm.groupKey, &rm.occurredAt, &rm.validFrom, &rm.validUntil, &rm.k1, &rm.k2, &rm.b1, &rm.tags, &rm.deleted, &rm.curSetID); err != nil {
 			recRows.Close()
-			_ = tx.Rollback(ctx)
 			return true, err
 		}
 		if rm.tags == nil {
@@ -741,7 +741,6 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	}
 	if err := recRows.Err(); err != nil {
 		recRows.Close()
-		_ = tx.Rollback(ctx)
 		return true, err
 	}
 	recRows.Close()
@@ -780,7 +779,6 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 
 	if len(staleJobIDs) > 0 {
 		if _, err := tx.Exec(ctx, `DELETE FROM jobs WHERE id = ANY($1) AND lease_token = $2`, staleJobIDs, leaseToken); err != nil {
-			_ = tx.Rollback(ctx)
 			return true, err
 		}
 	}
@@ -805,21 +803,18 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 			WHERE p.set_id = ANY($1) AND (v.passage_id IS NULL OR v.chunk_input_hash IS DISTINCT FROM p.chunk_input_hash)
 			ORDER BY p.set_id, p.chunk_index`, pasTable, vecTable), setIDs, genID)
 		if err != nil {
-			_ = tx.Rollback(ctx)
 			return true, err
 		}
 		for rows.Next() {
 			var pp pendingPassage
 			if err := rows.Scan(&pp.id, &pp.setID, &pp.inputHash, &pp.text, &pp.modality, &pp.mediaURI, &pp.mediaMime, &pp.mediaSHA); err != nil {
 				rows.Close()
-				_ = tx.Rollback(ctx)
 				return true, err
 			}
 			passagesBySet[pp.setID] = append(passagesBySet[pp.setID], pp)
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			_ = tx.Rollback(ctx)
 			return true, err
 		}
 		rows.Close()
@@ -834,13 +829,14 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	}
 	known, err := storedEmbeddings(ctx, tx, genID, hashes)
 	if err != nil {
-		_ = tx.Rollback(ctx)
 		return true, fmt.Errorf("look up stored embeddings (%s): %w", colName, err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return true, err
 	}
+	txCommitted = true
+	leasedCount = len(leased)
 
 	if len(liveJobs) == 0 {
 		return true, nil
