@@ -34,7 +34,13 @@ include:
       charts: chart
       check_stage: check
       publish_stage: publish
-      publish_needs: [check:go-and-openapi, verify:model, test:e2e, chart:check, build:delphi]
+      publish_needs:
+        - check:go-and-openapi
+        - verify:model
+        - test:e2e
+        - chart:check
+        - job: build:delphi
+          optional: true
   - project: so/ci-templates
     ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
     file: /templates-v2/image/template.yml
@@ -70,6 +76,14 @@ include:
       # Only packages compile:delphi's binaries, so there are no layers worth caching.
       build_args: BINARY=prebuilt
       needs: [check:go-and-openapi, verify:model, test:e2e, compile:delphi]
+      # Keep in sync with compile:delphi rules below.
+      mr_rules:
+        - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+          changes: [Dockerfile, .gitlab-ci.yml, go.mod, go.sum, cmd/**/*, internal/**/*, sql/**/*, scripts/build-release.sh]
+      protected_rules:
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: [Dockerfile, .gitlab-ci.yml, go.mod, go.sum, cmd/**/*, internal/**/*, sql/**/*, scripts/build-release.sh]
+        - if: $CI_COMMIT_TAG
   - project: so/ci-templates
     ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
     file: /templates-v2/image/template.yml
@@ -162,6 +176,14 @@ compile:delphi:
   stage: build
   tags: [build-stack-heavy]
   image: *golang
+  interruptible: false
+  # Keep in sync with build:delphi mr_rules/protected_rules above.
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: [Dockerfile, .gitlab-ci.yml, go.mod, go.sum, cmd/**/*, internal/**/*, sql/**/*, scripts/build-release.sh]
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: [Dockerfile, .gitlab-ci.yml, go.mod, go.sum, cmd/**/*, internal/**/*, sql/**/*, scripts/build-release.sh]
+    - if: $CI_COMMIT_TAG
   variables:
     KUBERNETES_CPU_LIMIT: "4"
   before_script:
@@ -174,6 +196,10 @@ compile:delphi:
   artifacts:
     paths: [dist/delphi-amd64, dist/delphi-arm64]
     expire_in: 1 day
+
+# Keep the protected source build running if a chart-only commit arrives on main afterward.
+build:delphi:
+  interruptible: false
 
 # A glibc image: Quint's Rust evaluator cannot start in the Nix image, and the TypeScript one used
 # there took 3 minutes instead of 15 seconds.
