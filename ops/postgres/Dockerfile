@@ -1,6 +1,6 @@
 # CloudNativePG Postgres 18 with pg_textsearch (BM25) and pgvector.
 # Pinned by version and SHA-256 checksum per architecture.
-FROM ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie@sha256:098d55e73d851849dc7eb0cc4d7f2c93c33c57696bcccccedbde746641e21b54
+FROM ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie@sha256:2c01920338218c98ca3187ab7a7af35e2398dce8cfda934c37defffbb602843c
 
 ARG TARGETARCH
 ARG PG_TEXTSEARCH_VERSION=1.6.1
