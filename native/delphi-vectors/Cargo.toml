@@ -1,0 +1,14 @@
+[package]
+name = "delphi-vectors"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Dense vector projections and deterministic filtered ranking for embedded Delphi clients"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+matrixmultiply = "0.3"
+rayon = "1"

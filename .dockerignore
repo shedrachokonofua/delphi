@@ -1,0 +1,4 @@
+# Keep local test fixtures, build products and contributor state out of images.
+.tmp/
+.git/
+**/target/

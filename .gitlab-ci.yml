@@ -130,6 +130,16 @@ include:
     max: 2
     when: [runner_system_failure, unknown_failure, stuck_or_timeout_failure]
 
+test:vectors:
+  extends: .check
+  stage: test
+  tags: [build-stack-medium]
+  image: docker.io/library/rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+  before_script: []
+  script:
+    - cd native/delphi-vectors
+    - cargo test --locked --release
+
 # The image that builds the release binary (Dockerfile), so checks and release share a toolchain.
 check:go-and-openapi:
   tags: [build-stack-medium]

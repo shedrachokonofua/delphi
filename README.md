@@ -320,6 +320,12 @@ Every SQL query runs inside a `READ ONLY` PostgreSQL transaction (optionally rou
 
 ## Clients
 
+For in-process retrieval over application-owned immutable arrays, use the
+[delphi-vectors Rust crate](native/delphi-vectors/). It provides signed
+inner products, batched projections, filtered top-k, grouped selection and
+optional quantized candidate generation. It runs without a server or database.
+The Go server and HTTP clients build independently of the crate.
+
 ### One API. Five languages. Zero hand-maintained SDKs.
 
 Delphi commits both its [OpenAPI 3.0.3 client-generation spec](api/openapi-3.0.json) (normalized: zero `oneOf`/`prefixItems`, decimal-string 64-bit fences for JavaScript safety, explicit error schemas) and its [OpenAPI 3.1 native spec](api/openapi-3.1.json), also served live at `/openapi-3.0.json`, `/openapi.json`, `/openapi.yaml`, and `/docs`.
