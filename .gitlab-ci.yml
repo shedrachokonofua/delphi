@@ -134,7 +134,7 @@ test:vectors:
   extends: .check
   stage: test
   tags: [build-stack-medium]
-  image: docker.io/library/rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+  image: docker.io/library/rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
   before_script: []
   script:
     - cd native/delphi-vectors
