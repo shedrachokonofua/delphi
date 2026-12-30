@@ -24,7 +24,7 @@ var ErrBadRequest = errors.New("bad request")
 type Request struct {
 	PositiveExternalIDs []string
 	NegativeExternalIDs []string
-	UseFeedbackProfile  bool    // pull caller's durable positive/negative signals from feedback_events
+	UseFeedbackProfile  bool // pull caller's durable positive/negative signals from feedback_events
 	Issuer              string
 	Subject             string
 	FilterExpr          *string
@@ -50,12 +50,12 @@ type Item struct {
 }
 
 type RecommendResult struct {
-	Collection      string `json:"collection"`
-	Items           []Item `json:"items" nullable:"false"`
-	PositiveSeeds   int    `json:"positive_seeds"`
-	NegativeSeeds   int    `json:"negative_seeds"`
-	RubricApplied   bool   `json:"rubric_applied"`
-	TimingTotalMs   int    `json:"timing_total_ms"`
+	Collection    string `json:"collection"`
+	Items         []Item `json:"items" nullable:"false"`
+	PositiveSeeds int    `json:"positive_seeds"`
+	NegativeSeeds int    `json:"negative_seeds"`
+	RubricApplied bool   `json:"rubric_applied"`
+	TimingTotalMs int    `json:"timing_total_ms"`
 }
 
 type Engine struct {
@@ -74,6 +74,9 @@ func NewEngine(store *db.Store, judges ...judge.Judge) *Engine {
 }
 
 func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request) (*RecommendResult, error) {
+	if col.Vector != nil {
+		return nil, fmt.Errorf("%w: recommendations use managed passage vectors, use record search with vector_query or similar_to for provided vectors", ErrBadRequest)
+	}
 	t0 := time.Now()
 	limit := req.Limit
 	if limit <= 0 {
@@ -158,7 +161,7 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		}
 		rootFilter = parsed
 	}
-	if !col.HasVectors() || col.ActiveGeneration == 0 {
+	if !col.HasManagedVectors() || col.ActiveGeneration == 0 {
 		return nil, fmt.Errorf("recommendations require storage_class=full (collection %s is %s)", col.Name, col.EffectiveStorageClass())
 	}
 	excludeSet := map[string]bool{}
@@ -344,7 +347,7 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 }
 
 func (e *Engine) loadRecordVectors(ctx context.Context, col *db.Collection, extIDs []string, mandatory *filter.Node) ([][]float32, error) {
-	if len(extIDs) == 0 || !col.HasVectors() || col.ActiveGeneration == 0 {
+	if len(extIDs) == 0 || !col.HasManagedVectors() || col.ActiveGeneration == 0 {
 		return nil, nil
 	}
 	compiled, err := filter.CompilePredicateOnly(col, mandatory, "r", "r", 3)

@@ -303,7 +303,9 @@ func (s *Service) ApplyFencedReconcilePage(ctx context.Context, col *db.Collecti
 		}
 		var upserts, confirm []UpsertInput
 		for _, r := range records {
-			if DecidePageEntry(existing[r.ExternalID], r.ContentHash, r.MetaHash, fs.force) == PageConfirm {
+			// The hashes do not cover caller-provided coordinates. Use
+			// the normal row-locked upsert for vector identity and versioning.
+			if col.Vector == nil && r.Vector == nil && DecidePageEntry(existing[r.ExternalID], r.ContentHash, r.MetaHash, fs.force) == PageConfirm {
 				confirm = append(confirm, r)
 			} else {
 				upserts = append(upserts, r)

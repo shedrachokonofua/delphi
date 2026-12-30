@@ -474,7 +474,7 @@ func (e *Executor) evalSimilarMacro(ctx context.Context, m SearchMacro) ([]Score
 	if col.ActiveGeneration == 0 {
 		return nil, nil
 	}
-	if !col.HasVectors() || col.ActiveGeneration == 0 {
+	if !col.HasManagedVectors() || col.ActiveGeneration == 0 {
 		return nil, nil
 	}
 	compiled, err := filter.CompilePredicateOnly(col, m.AuthCol.MandatoryFilter, "r", "r", 3)
@@ -608,7 +608,7 @@ type recordVec struct {
 }
 
 func (e *Executor) loadAuthorizedRecordVectors(ctx context.Context, ac *AuthorizedCollection, maxRows int) ([]recordVec, error) {
-	if e.Store == nil || e.Store.Pool == nil || !ac.Collection.HasVectors() || ac.Collection.ActiveGeneration == 0 {
+	if e.Store == nil || e.Store.Pool == nil || !ac.Collection.HasManagedVectors() || ac.Collection.ActiveGeneration == 0 {
 		return nil, nil
 	}
 	col := ac.Collection

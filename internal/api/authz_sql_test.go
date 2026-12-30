@@ -280,8 +280,8 @@ CREATE TABLE record_links (
 	if err != nil {
 		t.Fatalf("bootstrap tables: %v", err)
 	}
-	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL); err != nil {
-		t.Fatalf("apply Migration0010SQL: %v", err)
+	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL+"\n"+sqlschema.Migration0012SQL); err != nil {
+		t.Fatalf("apply collection migrations: %v", err)
 	}
 
 	// Provision 2 collections manually (no bm25/pgvector needed for these tests)

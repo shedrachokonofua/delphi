@@ -30,7 +30,7 @@ const (
 // indexVectorFilters brings every generation of a collection up to date. The collection's passages must have been
 // verified in the same pass.
 func indexVectorFilters(ctx context.Context, conn *pgxpool.Conn, col *db.Collection, logger *slog.Logger) error {
-	if !col.HasVectors() {
+	if !col.HasManagedVectors() {
 		return nil
 	}
 	rows, err := conn.Query(ctx, `

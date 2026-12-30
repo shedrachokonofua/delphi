@@ -34,3 +34,6 @@ var Migration0010SQL string
 
 //go:embed 0011_vector_filter_tokens.sql
 var Migration0011SQL string
+
+//go:embed 0012_record_vectors.sql
+var Migration0012SQL string

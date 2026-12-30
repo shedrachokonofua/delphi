@@ -45,6 +45,7 @@ type IngestMetrics interface {
 // NATSIngestMessage is the JetStream wire payload published on
 // `delphi.ingest.<collection>.upsert` or `delphi.ingest.<collection>.delete`.
 type NATSIngestMessage struct {
+	Vector           []float32            `json:"vector,omitempty"`
 	Collection       string               `json:"collection,omitempty"`
 	Op               string               `json:"op,omitempty"`
 	ExternalID       string               `json:"external_id"`
@@ -402,6 +403,7 @@ func (c *NATSConsumer) processPayload(ctx context.Context, subject string, data 
 			Version:          payload.Version,
 			ContentHash:      payload.ContentHash,
 			MetaHash:         payload.MetaHash,
+			Vector:           payload.Vector,
 			ValidFrom:        payload.ValidFrom,
 			ValidUntil:       payload.ValidUntil,
 			Title:            payload.Title,

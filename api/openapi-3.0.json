@@ -405,6 +405,9 @@
           "valid_time_default": {
             "type": "string"
           },
+          "vector": {
+            "$ref": "#/components/schemas/RecordVectorConfig"
+          },
           "write_seq": {
             "type": "string"
           }
@@ -1010,7 +1013,8 @@
               "none",
               "exact_fp16",
               "split_bits_exact",
-              "split_bits_hnsw"
+              "split_bits_hnsw",
+              "record_exact"
             ],
             "type": "string"
           },
@@ -3550,6 +3554,17 @@
             "format": "date-time",
             "type": "string"
           },
+          "vector": {
+            "description": "One finite vector per record, required only in provided vector collections.",
+            "items": {
+              "format": "float",
+              "type": "number"
+            },
+            "maxItems": 16000,
+            "minItems": 1,
+            "nullable": true,
+            "type": "array"
+          },
           "version": {
             "description": "Monotonic 64-bit integer version fence encoded as decimal string.",
             "pattern": "^[0-9]+$",
@@ -3642,6 +3657,36 @@
           "chunk_count",
           "embedded_count",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "RecordVectorConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "dimensions": {
+            "format": "int64",
+            "maximum": 16000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "metric": {
+            "enum": [
+              "cosine",
+              "inner_product"
+            ],
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "provided"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "dimensions",
+          "metric"
         ],
         "type": "object"
       },
@@ -4222,6 +4267,11 @@
           "title": {
             "type": "string"
           },
+          "vector_score": {
+            "description": "Unfused inner product or cosine for a matching provided record vector.",
+            "format": "double",
+            "type": "number"
+          },
           "version": {
             "type": "string"
           }
@@ -4398,6 +4448,17 @@
           },
           "use_ltr": {
             "type": "boolean"
+          },
+          "vector_query": {
+            "description": "Signed weights in the collection vector space. Sends no embedding request. Combine with text for hybrid retrieval.",
+            "items": {
+              "format": "float",
+              "type": "number"
+            },
+            "maxItems": 16000,
+            "minItems": 1,
+            "nullable": true,
+            "type": "array"
           },
           "view": {
             "enum": [
@@ -4809,6 +4870,10 @@
               "current"
             ],
             "type": "string"
+          },
+          "vector": {
+            "$ref": "#/components/schemas/RecordVectorConfig",
+            "description": "Immutable caller-provided vector space. Omit for the default embedding policy."
           }
         },
         "type": "object"

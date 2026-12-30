@@ -160,6 +160,15 @@ Additional measured results:
 
 ## API
 
+### Search caller-provided record vectors
+
+Declare a vector space on collection creation to supply one vector per
+record. The HTTP service stores it atomically with the record in a separate
+pgvector table. It runs exact filtered search in PostgreSQL with no embedding
+requests or model generation. [Write, query and versioning examples](docs/record-vectors.md)
+cover cosine, signed inner products, hybrid fusion and scoped reference rows.
+Collections created without this option keep their existing behavior.
+
 ### Search with observable `execution`
 
 ```bash

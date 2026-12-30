@@ -40,8 +40,8 @@ type Generation struct {
 // CreateGeneration provisions a new blue/green embedding generation (new passage_bits_g{id} & passage_vectors_g{id}
 // leaf partitions) and enqueues P2 backfill jobs for all live records without interrupting the active generation.
 func (s *Store) CreateGeneration(ctx context.Context, col *Collection, embedModel, litellmModel, chunkerVersion string) (*Generation, error) {
-	if !col.HasVectors() {
-		return nil, fmt.Errorf("%w: embedding generations are not enabled for storage_class %q", ErrBadRequest, col.EffectiveStorageClass())
+	if !col.HasManagedVectors() {
+		return nil, fmt.Errorf("%w: embedding generations require a full collection with managed passage vectors", ErrBadRequest)
 	}
 	embedModel = cmp.Or(embedModel, s.EmbedModel, "qwen3-0.6b-q8-1024d-v1")
 	litellmModel = cmp.Or(litellmModel, s.LiteLLMModel, "qwen3-embedding:0.6b")
@@ -121,7 +121,7 @@ func (s *Store) GetGeneration(ctx context.Context, col *Collection, genID int64)
 	if col.HasPassages() {
 		_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, col.PassagesTable())).Scan(&g.TotalPassages)
 	}
-	if g.Status != "retiring" && col.HasVectors() {
+	if g.Status != "retiring" && col.HasManagedVectors() {
 		_ = s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM public.passage_bits_g%d`, genID)).Scan(&g.EmbeddedCount)
 	}
 	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE collection_id=$1 AND generation_id=$2 AND job_kind='embed' AND status IN ('pending','processing')`, col.ID, genID).Scan(&g.PendingJobs)
@@ -134,7 +134,7 @@ func (s *Store) GetGeneration(ctx context.Context, col *Collection, genID int64)
 }
 
 func (s *Store) ListGenerations(ctx context.Context, col *Collection) ([]Generation, error) {
-	if !col.HasVectors() {
+	if !col.HasManagedVectors() {
 		return []Generation{}, nil
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT id FROM embedding_generations WHERE collection_id = $1 ORDER BY id DESC`, col.ID)
@@ -161,8 +161,8 @@ func (s *Store) ListGenerations(ctx context.Context, col *Collection) ([]Generat
 // PromoteGeneration atomically swaps collections.active_generation and marks the prior generation 'ready' for instant rollback.
 // It refuses to promote an incomplete 'building' generation unless force is true.
 func (s *Store) PromoteGeneration(ctx context.Context, col *Collection, genID int64, force ...bool) (*Generation, error) {
-	if !col.HasVectors() {
-		return nil, fmt.Errorf("%w: embedding generations are not enabled for storage_class %q", ErrBadRequest, col.EffectiveStorageClass())
+	if !col.HasManagedVectors() {
+		return nil, fmt.Errorf("%w: embedding generations require a full collection with managed passage vectors", ErrBadRequest)
 	}
 	forcePromote := len(force) > 0 && force[0]
 

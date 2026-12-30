@@ -240,8 +240,8 @@ CREATE TABLE record_links (
 	if _, err := pool.Exec(ctx, sqlschema.Migration0009SQL); err != nil {
 		t.Fatalf("apply Migration0009SQL: %v", err)
 	}
-	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL); err != nil {
-		t.Fatalf("apply Migration0010SQL: %v", err)
+	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL+"\n"+sqlschema.Migration0012SQL); err != nil {
+		t.Fatalf("apply collection migrations: %v", err)
 	}
 
 	store := &db.Store{Pool: pool}

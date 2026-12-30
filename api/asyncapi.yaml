@@ -187,6 +187,12 @@ components:
               weight: { type: number }
         valid_from: { type: string, format: date-time }
         valid_until: { type: string, format: date-time }
+        vector:
+          type: array
+          description: Required on upsert for a provided vector collection. Coordinates use its declared dimension.
+          minItems: 1
+          maxItems: 16000
+          items: { type: number, format: float }
         skip_embedding: { type: boolean }
         chunking: { type: string }
     FieldDef:

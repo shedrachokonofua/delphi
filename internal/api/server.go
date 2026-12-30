@@ -31,6 +31,7 @@ import (
 // --- Collection, Grant, Epoch, Record Details & Stats DTOs (OpenAPI 3.0.3-safe) ---
 
 type CollectionSummary struct {
+	Vector               *db.RecordVectorConfig     `json:"vector,omitempty"`
 	Name                 string                     `json:"name"`
 	TrustDomain          string                     `json:"trust_domain"`
 	Description          string                     `json:"description"`
@@ -55,6 +56,7 @@ type ListCollectionsResult struct {
 }
 
 type UpsertCollectionRequest struct {
+	Vector               *db.RecordVectorConfig     `json:"vector,omitempty" doc:"Immutable caller-provided vector space. Omit for the default embedding policy."`
 	TrustDomain          string                     `json:"trust_domain,omitempty" required:"false"`
 	Description          string                     `json:"description,omitempty" required:"false"`
 	EgressAllowed        *bool                      `json:"egress_allowed,omitempty"`
@@ -126,10 +128,10 @@ type RecordResult struct {
 }
 
 type StatsResult struct {
-	Collections  int `json:"collections"`
-	PendingJobs  int `json:"pending_jobs"`
-	FailedJobs   int `json:"failed_jobs"`
-	RunningJobs  int `json:"running_jobs"`
+	Collections int `json:"collections"`
+	PendingJobs int `json:"pending_jobs"`
+	FailedJobs  int `json:"failed_jobs"`
+	RunningJobs int `json:"running_jobs"`
 }
 
 // DLQRedriver abstracts JetStream dead-letter redrive for admin HTTP endpoints.
@@ -506,6 +508,7 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 			LiteLLMModel:         s.LiteLLMMod,
 			TextConfig:           in.Body.TextConfig,
 			StorageClass:         in.Body.StorageClass,
+			Vector:               in.Body.Vector,
 			FieldTermsFastupdate: in.Body.FieldTermsFastupdate,
 		})
 		if err != nil {
@@ -1105,6 +1108,7 @@ func toUpsertInput(body RecordPayload) (ingest.UpsertInput, error) {
 		Version:          ver,
 		ContentHash:      body.ContentHash,
 		MetaHash:         body.MetaHash,
+		Vector:           body.Vector,
 		ValidFrom:        body.ValidFrom,
 		ValidUntil:       body.ValidUntil,
 		Title:            body.Title,
@@ -1163,6 +1167,7 @@ func toCollectionSummary(c *db.Collection) CollectionSummary {
 		ProfileVersion:       c.ProfileVersion,
 		ActiveGeneration:     strconv.FormatInt(c.ActiveGeneration, 10),
 		StorageClass:         c.EffectiveStorageClass(),
+		Vector:               c.Vector,
 		TextConfig:           tc,
 		FieldTermsFastupdate: c.FieldTermsFastupdate,
 		FieldSchema:          c.FieldSchema,
@@ -1350,6 +1355,7 @@ func convertSearchRequest(b SearchRequest) (search.Request, error) {
 		return search.Request{}, err
 	}
 	req := search.Request{
+		VectorQuery:     b.VectorQuery,
 		Profile:         b.Profile,
 		Query:           b.Query,
 		Queries:         b.Queries,
@@ -1447,6 +1453,7 @@ func convertSearchResult(resp *search.Response) SearchResult {
 			ChunkID:          h.ChunkID,
 			Version:          strconv.FormatInt(h.Version, 10),
 			Score:            h.Score,
+			VectorScore:      h.VectorScore,
 			JudgeProb:        h.JudgeProb,
 			Modality:         h.Modality,
 			MediaURI:         h.MediaURI,

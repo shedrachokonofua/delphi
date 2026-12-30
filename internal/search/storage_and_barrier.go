@@ -20,7 +20,7 @@ func resolveEffectiveModeTarget(col *db.Collection, mode, target string, hasSimi
 	if col == nil {
 		return mode, target, nil
 	}
-	if !col.HasVectors() {
+	if !col.HasManagedVectors() {
 		if hasSimilarTo {
 			return "", "", fmt.Errorf("%w: similar_to requires storage_class=full (collection %s is %s)", ErrBadRequest, col.Name, col.EffectiveStorageClass())
 		}

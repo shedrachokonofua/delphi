@@ -70,6 +70,7 @@ type FieldTermInput struct {
 }
 
 type UpsertInput struct {
+	Vector           []float32
 	ExternalID       string
 	ParentExternalID *string
 	SourceEpoch      string
@@ -274,7 +275,7 @@ func (s *Service) UpsertRecord(ctx context.Context, col *db.Collection, in Upser
 	}
 
 	var embedModel string
-	if col.HasVectors() && activeGen > 0 {
+	if col.HasManagedVectors() && activeGen > 0 {
 		if err := tx.QueryRow(ctx, `SELECT embed_model FROM embedding_generations WHERE id = $1`, activeGen).Scan(&embedModel); err != nil {
 			return nil, err
 		}
@@ -352,7 +353,7 @@ func (s *Service) BatchUpsertRecords(ctx context.Context, col *db.Collection, it
 		}
 
 		var embedModel string
-		if col.HasVectors() && activeGen > 0 {
+		if col.HasManagedVectors() && activeGen > 0 {
 			if err := tx.QueryRow(ctx, `SELECT embed_model FROM embedding_generations WHERE id = $1`, activeGen).Scan(&embedModel); err != nil {
 				return nil, err
 			}
@@ -412,6 +413,9 @@ func (s *Service) upsertRecordTx(
 	in UpsertInput,
 	slots slotValues,
 ) (*UpsertOutput, events.RecordIndexedEvent, bool, error) {
+	if err := col.Vector.ValidateValues(in.Vector); err != nil {
+		return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
 	// Check existing record fence (FOR UPDATE prevents concurrent duplicate writers)
 	var existingID int64
 	var existingEpoch, existingVer, existingWriteSeq int64
@@ -441,6 +445,19 @@ func (s *Service) upsertRecordTx(
 			GenerationID:   activeGen,
 		}, events.RecordIndexedEvent{}, false, nil
 	case VerdictUnchanged:
+		// Content and metadata hashes do not establish vector identity.
+		// Compare coordinates under the same row lock as the version fence.
+		if col.Vector != nil {
+			var equal bool
+			if err := tx.QueryRow(ctx, fmt.Sprintf(
+				`SELECT embedding = $2 FROM %s WHERE record_id=$1`, col.RecordVectorsTable()),
+				existingID, pgvector.NewVector(in.Vector)).Scan(&equal); err != nil {
+				return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("check record vector: %w", err)
+			}
+			if !equal {
+				return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("%w: same version %d with differing vector", ErrConflict, in.Version)
+			}
+		}
 		return &UpsertOutput{
 			ExternalID:     in.ExternalID,
 			Status:         "unchanged",
@@ -455,7 +472,7 @@ func (s *Service) upsertRecordTx(
 	}
 
 	hasPassages := col.HasPassages()
-	hasVectors := col.HasVectors() && activeGen > 0
+	hasVectors := col.HasManagedVectors() && activeGen > 0
 	if !hasVectors {
 		in.SkipEmbedding = true
 	}
@@ -531,22 +548,16 @@ func (s *Service) upsertRecordTx(
 		if err := s.replaceLinksTx(ctx, tx, col.ID, in.ExternalID, in.Links); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, err
 		}
-		if err := s.replaceFieldTermsTx(ctx, tx, col, existingID, in); err != nil {
+		if err := s.replaceRecordIndexesTx(ctx, tx, col, existingID, in); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, err
 		}
 		semStatus := "reused"
-		if existingSetID == nil {
+		if col.Vector != nil {
+			semStatus = "ready"
+		} else if existingSetID == nil {
 			semStatus = "skipped"
 		}
-		return &UpsertOutput{
-			ExternalID:     in.ExternalID,
-			Status:         "accepted",
-			Version:        in.Version,
-			WriteSeq:       writeSeq,
-			LexicalVisible: true,
-			SemanticStatus: semStatus,
-			GenerationID:   activeGen,
-		}, events.RecordIndexedEvent{}, false, nil
+		return acceptedRecord(col, in, writeSeq, activeGen, semStatus, col.Vector != nil)
 	}
 
 	// Capture existing chunk embeddings by chunk_input_hash BEFORE replacing passage_sets
@@ -795,7 +806,7 @@ func (s *Service) upsertRecordTx(
 			return nil, events.RecordIndexedEvent{}, false, err
 		}
 	}
-	if err := s.replaceFieldTermsTx(ctx, tx, col, recordID, in); err != nil {
+	if err := s.replaceRecordIndexesTx(ctx, tx, col, recordID, in); err != nil {
 		return nil, events.RecordIndexedEvent{}, false, err
 	}
 	// Pillar 4: Deterministic inferred link extraction ([[col:ext_id]], [[ext_id]], delphi://col/ext_id)
@@ -910,6 +921,13 @@ func (s *Service) upsertRecordTx(
 		}
 	}
 
+	if col.Vector != nil {
+		semStatus = "ready"
+	}
+	return acceptedRecord(col, in, writeSeq, activeGen, semStatus, true)
+}
+
+func acceptedRecord(col *db.Collection, in UpsertInput, writeSeq, activeGen int64, semStatus string, publish bool) (*UpsertOutput, events.RecordIndexedEvent, bool, error) {
 	ev := events.RecordIndexedEvent{
 		Collection:    col.Name,
 		ExternalID:    in.ExternalID,
@@ -926,7 +944,19 @@ func (s *Service) upsertRecordTx(
 		LexicalVisible: true,
 		SemanticStatus: semStatus,
 		GenerationID:   activeGen,
-	}, ev, true, nil
+	}, ev, publish, nil
+}
+
+func (s *Service) replaceRecordIndexesTx(ctx context.Context, tx pgx.Tx, col *db.Collection, recordID int64, in UpsertInput) error {
+	if col.Vector != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`
+			INSERT INTO %s AS v (record_id,embedding) VALUES ($1,$2)
+			ON CONFLICT(record_id) DO UPDATE SET embedding=EXCLUDED.embedding
+			WHERE v.embedding <> EXCLUDED.embedding`, col.RecordVectorsTable()), recordID, pgvector.NewVector(in.Vector)); err != nil {
+			return fmt.Errorf("store record vector: %w", err)
+		}
+	}
+	return s.replaceFieldTermsTx(ctx, tx, col, recordID, in)
 }
 
 func (s *Service) replaceLinksTx(ctx context.Context, tx pgx.Tx, srcColID int, srcExtID string, links []LinkInput) error {
@@ -1183,7 +1213,12 @@ func deleteVectors(ctx context.Context, tx pgx.Tx, col *db.Collection, column st
 }
 
 func (s *Service) tombstoneRecordTx(ctx context.Context, tx pgx.Tx, col *db.Collection, recID int64, externalID string, epochSeq, newVer, writeSeq int64) error {
-	if col.HasVectors() && col.ActiveGeneration > 0 {
+	if col.Vector != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE record_id=$1`, col.RecordVectorsTable()), recID); err != nil {
+			return err
+		}
+	}
+	if col.HasManagedVectors() && col.ActiveGeneration > 0 {
 		if err := deleteVectors(ctx, tx, col, "record_id", recID); err != nil {
 			return err
 		}
@@ -1252,7 +1287,11 @@ func (s *Service) GetRecordScoped(ctx context.Context, col *db.Collection, exter
 	if col.HasPassages() {
 		_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE record_id = $1`, col.PassagesTable()), recID).Scan(&d.ChunkCount)
 	}
-	if col.HasVectors() && col.ActiveGeneration > 0 {
+	if col.Vector != nil {
+		if err := s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE record_id = $1`, col.RecordVectorsTable()), recID).Scan(&d.EmbeddedCount); err != nil {
+			return nil, err
+		}
+	} else if col.HasManagedVectors() && col.ActiveGeneration > 0 {
 		_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE record_id = $1`, col.BitsTable()), recID).Scan(&d.EmbeddedCount)
 	}
 	return &d, nil

@@ -126,6 +126,7 @@ type FuzzyExecutionDTO struct {
 
 // RecordPayload is the body for record upsert (used by both path-keyed and body-keyed routes).
 type RecordPayload struct {
+	Vector           []float32         `json:"vector,omitempty" minItems:"1" maxItems:"16000" doc:"One finite vector per record, required only in provided vector collections."`
 	ExternalID       string            `json:"external_id" minLength:"1" maxLength:"512" doc:"Caller record ID (supports paths like notes/a/b.md on body-keyed routes)."`
 	ParentExternalID *string           `json:"parent_external_id,omitempty" doc:"Optional parent record ID for tree-aware context assembly."`
 	SourceEpoch      string            `json:"source_epoch" minLength:"1"`
@@ -257,6 +258,7 @@ type JudgeRequest struct {
 
 // SearchRequest is the OpenAPI 3.0.3-safe single-collection search contract.
 type SearchRequest struct {
+	VectorQuery     []float32           `json:"vector_query,omitempty" minItems:"1" maxItems:"16000" doc:"Signed weights in the collection vector space. Sends no embedding request. Combine with text for hybrid retrieval."`
 	Profile         string              `json:"profile,omitempty" required:"false"`
 	Query           *string             `json:"query,omitempty"`
 	Queries         []string            `json:"queries,omitempty" maxItems:"4"`
@@ -323,6 +325,7 @@ type HitExplain struct {
 }
 
 type SearchHit struct {
+	VectorScore      *float64           `json:"vector_score,omitempty" doc:"Unfused inner product or cosine for a matching provided record vector."`
 	Collection       string             `json:"collection,omitempty"`
 	RecordExternalID string             `json:"record_external_id"`
 	ChunkID          *string            `json:"chunk_id,omitempty"`
@@ -390,23 +393,23 @@ type TimingMs struct {
 }
 
 type ExecutionInfo struct {
-	SearchID         string        `json:"search_id"`
-	Outcome          string        `json:"outcome" enum:"ok,no_hits,abstain,degraded,unjudged"`
-	Mode             string        `json:"mode"`
-	Degraded         bool          `json:"degraded"`
-	DegradedReason   *string       `json:"degraded_reason,omitempty"`
-	VectorPath       string        `json:"vector_path" enum:"none,exact_fp16,split_bits_exact,split_bits_hnsw"`
-	CalibrationState string        `json:"calibration_state" enum:"none,calibrated"`
-	CalibrationRev   *string       `json:"calibration_revision,omitempty"`
-	JudgedCount      int           `json:"judged_count"`
-	Underfilled      bool          `json:"underfilled"`
-	ResolvedProfile  string        `json:"resolved_profile"`
-	ProfileVersion   int           `json:"profile_version"`
-	GenerationID     string        `json:"generation_id"`
-	LTRModelVersion  *int          `json:"ltr_model_version,omitempty"`
-	WriteSeq         string        `json:"write_seq,omitempty"`
-	WaitedMs         int           `json:"waited_ms,omitempty"`
-	Fresh            *bool         `json:"fresh,omitempty"`
+	SearchID         string             `json:"search_id"`
+	Outcome          string             `json:"outcome" enum:"ok,no_hits,abstain,degraded,unjudged"`
+	Mode             string             `json:"mode"`
+	Degraded         bool               `json:"degraded"`
+	DegradedReason   *string            `json:"degraded_reason,omitempty"`
+	VectorPath       string             `json:"vector_path" enum:"none,exact_fp16,split_bits_exact,split_bits_hnsw,record_exact"`
+	CalibrationState string             `json:"calibration_state" enum:"none,calibrated"`
+	CalibrationRev   *string            `json:"calibration_revision,omitempty"`
+	JudgedCount      int                `json:"judged_count"`
+	Underfilled      bool               `json:"underfilled"`
+	ResolvedProfile  string             `json:"resolved_profile"`
+	ProfileVersion   int                `json:"profile_version"`
+	GenerationID     string             `json:"generation_id"`
+	LTRModelVersion  *int               `json:"ltr_model_version,omitempty"`
+	WriteSeq         string             `json:"write_seq,omitempty"`
+	WaitedMs         int                `json:"waited_ms,omitempty"`
+	Fresh            *bool              `json:"fresh,omitempty"`
 	Freshness        FreshnessInfo      `json:"freshness"`
 	Routing          *RoutingInfo       `json:"routing,omitempty"`
 	Fuzzy            *FuzzyExecutionDTO `json:"fuzzy,omitempty"`

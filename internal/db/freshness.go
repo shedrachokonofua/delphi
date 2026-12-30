@@ -64,7 +64,7 @@ func (s *Store) InvalidateFreshness(colID int) {
 // counted in the background and reported as last known.
 func (s *Store) GetFreshness(ctx context.Context, col *Collection) (Freshness, error) {
 	f := Freshness{IndexedWriteSeq: col.WriteSeq, GenerationCoverage: 1}
-	hasVectors := col.HasVectors() && col.ActiveGeneration != 0
+	hasVectors := col.HasManagedVectors() && col.ActiveGeneration != 0
 	var seq int64
 	if err := s.Pool.QueryRow(ctx, `
 		SELECT (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM delphi_write_seq),

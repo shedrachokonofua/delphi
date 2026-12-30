@@ -134,8 +134,8 @@ type FuzzyFieldConfig struct {
 
 // FieldDef declares one typed filterable/facetable/sortable/fuzzy-searchable field and its optional promoted slot.
 type FieldDef struct {
-	Type       string            `json:"type"`                  // keyword | keyword[] | bool | int64 | timestamptz | trgm_text | trgm_text[]
-	Slot       string            `json:"slot,omitempty"`        // group_key | occurred_at | actor_label | tags | slot_k1..k4 | slot_b1..b2 | slot_i1..i2
+	Type       string            `json:"type"`           // keyword | keyword[] | bool | int64 | timestamptz | trgm_text | trgm_text[]
+	Slot       string            `json:"slot,omitempty"` // group_key | occurred_at | actor_label | tags | slot_k1..k4 | slot_b1..b2 | slot_i1..i2
 	Facetable  bool              `json:"facetable,omitempty"`
 	Sortable   bool              `json:"sortable,omitempty"`
 	Filterable bool              `json:"filterable,omitempty"`
@@ -152,18 +152,18 @@ func (d FieldDef) IsFuzzyEnabled() bool {
 
 // QueryProfile defines an immutable versioned named retrieval profile for a collection (e.g. "default", "rag", "inbox").
 type QueryProfile struct {
-	Mode              string  `json:"mode,omitempty"`               // hybrid | lexical | semantic
-	Target            string  `json:"target,omitempty"`             // passages | records
-	QueryInstruct     string  `json:"query_instruct,omitempty"`     // Qwen3 embedding query prefix
-	RRFK              int     `json:"rrf_k,omitempty"`              // default 60
-	BinaryDepth       int     `json:"binary_depth,omitempty"`       // default 480 (M0 proven: 99.6% R@10)
-	ExactCrossover    int     `json:"exact_crossover,omitempty"`    // default 5000
-	JudgeProvider     string  `json:"judge_provider,omitempty"`     // none | local_rerank | gemini_decision | typesafe_jev
-	JudgeCriteria     string  `json:"judge_criteria,omitempty"`
-	JudgeMaxCand      int     `json:"judge_max_candidates,omitempty"`
-	JudgeMaxTokens    int     `json:"judge_max_tokens,omitempty"`
-	JudgeDeadlineMs   int     `json:"judge_deadline_ms,omitempty"`
-	JudgeOnFailure    string  `json:"judge_on_failure,omitempty"`   // return_rrf | error
+	Mode                string  `json:"mode,omitempty"`            // hybrid | lexical | semantic
+	Target              string  `json:"target,omitempty"`          // passages | records
+	QueryInstruct       string  `json:"query_instruct,omitempty"`  // Qwen3 embedding query prefix
+	RRFK                int     `json:"rrf_k,omitempty"`           // default 60
+	BinaryDepth         int     `json:"binary_depth,omitempty"`    // default 480 (M0 proven: 99.6% R@10)
+	ExactCrossover      int     `json:"exact_crossover,omitempty"` // default 5000
+	JudgeProvider       string  `json:"judge_provider,omitempty"`  // none | local_rerank | gemini_decision | typesafe_jev
+	JudgeCriteria       string  `json:"judge_criteria,omitempty"`
+	JudgeMaxCand        int     `json:"judge_max_candidates,omitempty"`
+	JudgeMaxTokens      int     `json:"judge_max_tokens,omitempty"`
+	JudgeDeadlineMs     int     `json:"judge_deadline_ms,omitempty"`
+	JudgeOnFailure      string  `json:"judge_on_failure,omitempty"`      // return_rrf | error
 	RecencyHalfLife     string  `json:"recency_half_life,omitempty"`     // e.g. "90d"
 	RecencyWeight       float64 `json:"recency_weight,omitempty"`        // pre-rerank recency boost weight
 	RouterProvider      string  `json:"router_provider,omitempty"`       // none | decision | gemini_decision | typesafe_jev
@@ -184,6 +184,7 @@ type EnrichmentConfig struct {
 
 // Collection represents one logical isolated corpus in Delphi.
 type Collection struct {
+	Vector               *RecordVectorConfig     `json:"vector,omitempty"`
 	ID                   int                     `json:"id"`
 	Name                 string                  `json:"name"`
 	TrustDomain          string                  `json:"trust_domain"`
@@ -222,17 +223,17 @@ func (c *Collection) HasPassages() bool {
 	return c.EffectiveStorageClass() != StorageClassMetadata
 }
 
-// HasVectors reports whether the collection provisions embedding generations, passage_bits, and passage_vectors.
-func (c *Collection) HasVectors() bool {
-	return c.EffectiveStorageClass() == StorageClassFull
+// HasManagedVectors reports whether the collection provisions embedding generations, passage_bits, and passage_vectors.
+func (c *Collection) HasManagedVectors() bool {
+	return c.EffectiveStorageClass() == StorageClassFull && (c == nil || c.Vector == nil)
 }
 
 // Grant defines a principal's permission on a collection, optionally restricted by a row-level scope_filter.
 type Grant struct {
 	Issuer         string          `json:"issuer"`
-	PrincipalType  string          `json:"principal_type"`  // subject | role
+	PrincipalType  string          `json:"principal_type"` // subject | role
 	PrincipalValue string          `json:"principal_value"`
-	Permission     string          `json:"permission"`      // read | write | admin
+	Permission     string          `json:"permission"` // read | write | admin
 	ScopeFilter    json.RawMessage `json:"scope_filter,omitempty"`
 }
 
@@ -240,9 +241,9 @@ type Grant struct {
 type NamespaceGrant struct {
 	Prefix           string          `json:"prefix"`
 	Issuer           string          `json:"issuer"`
-	PrincipalType    string          `json:"principal_type"`  // subject | role
+	PrincipalType    string          `json:"principal_type"` // subject | role
 	PrincipalValue   string          `json:"principal_value"`
-	Permission       string          `json:"permission"`      // read | write | admin
+	Permission       string          `json:"permission"` // read | write | admin
 	MaxEgressAllowed bool            `json:"max_egress_allowed"`
 	ScopeFilter      json.RawMessage `json:"scope_filter,omitempty"`
 }
@@ -257,6 +258,7 @@ type MatchedGrant struct {
 
 // UpsertCollectionParams configures or updates a collection.
 type UpsertCollectionParams struct {
+	Vector               *RecordVectorConfig
 	Name                 string
 	TrustDomain          string
 	Description          string
@@ -274,16 +276,22 @@ type UpsertCollectionParams struct {
 	FieldTermsFastupdate *bool  // nil defaults to false on create (fastupdate=off) and preserves on update
 }
 
-func (c *Collection) RecordsTable() string      { return fmt.Sprintf("records_c%d", c.ID) }
-func (c *Collection) FieldTermsTable() string   { return fmt.Sprintf("record_field_terms_c%d", c.ID) }
-func (c *Collection) PassageSetsTable() string  { return fmt.Sprintf("passage_sets_c%d", c.ID) }
-func (c *Collection) PassagesTable() string     { return fmt.Sprintf("passages_c%d", c.ID) }
-func (c *Collection) BitsTable() string         { return fmt.Sprintf("passage_bits_g%d", c.ActiveGeneration) }
-func (c *Collection) VectorsTable() string      { return fmt.Sprintf("passage_vectors_g%d", c.ActiveGeneration) }
-func (c *Collection) PassagesBM25Idx() string   { return fmt.Sprintf("passages_c%d_bm25_idx", c.ID) }
-func (c *Collection) PassagesFilterBM25Idx() string { return fmt.Sprintf("passages_c%d_bm25f_idx", c.ID) }
-func (c *Collection) RecordsBM25Idx() string    { return fmt.Sprintf("records_c%d_bm25_idx", c.ID) }
-func (c *Collection) RecordsTitleBM25Idx() string { return fmt.Sprintf("records_c%d_title_bm25_idx", c.ID) }
+func (c *Collection) RecordsTable() string     { return fmt.Sprintf("records_c%d", c.ID) }
+func (c *Collection) FieldTermsTable() string  { return fmt.Sprintf("record_field_terms_c%d", c.ID) }
+func (c *Collection) PassageSetsTable() string { return fmt.Sprintf("passage_sets_c%d", c.ID) }
+func (c *Collection) PassagesTable() string    { return fmt.Sprintf("passages_c%d", c.ID) }
+func (c *Collection) BitsTable() string        { return fmt.Sprintf("passage_bits_g%d", c.ActiveGeneration) }
+func (c *Collection) VectorsTable() string {
+	return fmt.Sprintf("passage_vectors_g%d", c.ActiveGeneration)
+}
+func (c *Collection) PassagesBM25Idx() string { return fmt.Sprintf("passages_c%d_bm25_idx", c.ID) }
+func (c *Collection) PassagesFilterBM25Idx() string {
+	return fmt.Sprintf("passages_c%d_bm25f_idx", c.ID)
+}
+func (c *Collection) RecordsBM25Idx() string { return fmt.Sprintf("records_c%d_bm25_idx", c.ID) }
+func (c *Collection) RecordsTitleBM25Idx() string {
+	return fmt.Sprintf("records_c%d_title_bm25_idx", c.ID)
+}
 
 // PassageText returns the expression that ranks passages for the given table alias, and the BM25 index built
 // on that same expression. PostgreSQL only uses the index when a query repeats its expression exactly.
@@ -357,6 +365,9 @@ func (c *Collection) ResolveProfile(name string) (string, QueryProfile, error) {
 // UpsertCollection creates a collection (provisioning all leaf partitions + leaf-to-leaf FKs + indexes)
 // or updates its mutable configuration & increments profile_version.
 func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) (*Collection, error) {
+	if err := p.Vector.validate(); err != nil {
+		return nil, err
+	}
 	if !validColRe.MatchString(p.Name) {
 		return nil, fmt.Errorf("invalid collection name %q", p.Name)
 	}
@@ -383,6 +394,9 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 	rawTextConfig := strings.TrimSpace(strings.ToLower(p.TextConfig))
 	p.TextConfig = resolvedTextCfg
 	p.StorageClass = resolvedStorageClass
+	if p.Vector != nil && p.StorageClass != StorageClassFull {
+		return nil, fmt.Errorf("%w: provided vectors require storage_class=full", ErrBadRequest)
+	}
 	if p.FieldSchema == nil {
 		p.FieldSchema = map[string]FieldDef{}
 	}
@@ -454,13 +468,17 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 	var existingEgress, existingFastupdate bool
 	var existingStorageClass, existingTextConfig string
 	var existingEnrichRaw, existingSynRaw []byte
-	err = tx.QueryRow(ctx, `SELECT id, egress_allowed, storage_class, text_config, field_terms_fastupdate, enrichment, synonyms FROM collections WHERE name = $1`, p.Name).
-		Scan(&existingID, &existingEgress, &existingStorageClass, &existingTextConfig, &existingFastupdate, &existingEnrichRaw, &existingSynRaw)
+	var existingVector *RecordVectorConfig
+	err = tx.QueryRow(ctx, `SELECT id, egress_allowed, storage_class, text_config, field_terms_fastupdate, enrichment, synonyms, vector_config FROM collections WHERE name = $1`, p.Name).
+		Scan(&existingID, &existingEgress, &existingStorageClass, &existingTextConfig, &existingFastupdate, &existingEnrichRaw, &existingSynRaw, &existingVector)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
 
 	if err == nil {
+		if p.Vector != nil && (existingVector == nil || *existingVector != *p.Vector) {
+			return nil, fmt.Errorf("%w: vector configuration cannot change after creation", ErrBadRequest)
+		}
 		if existingStorageClass == "" {
 			existingStorageClass = StorageClassFull
 		}
@@ -546,16 +564,17 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 
 	var colID int
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO collections (name, trust_domain, description, egress_allowed, valid_time_default, source_epoch, field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate, filter_index_ready_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now())
+		INSERT INTO collections (name, trust_domain, description, egress_allowed, valid_time_default, source_epoch, field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate, filter_index_ready_at,vector_config)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now(),$14)
 		RETURNING id`,
-		p.Name, p.TrustDomain, p.Description, egress, p.ValidTimeDefault, p.SourceEpoch, schemaJSON, profilesJSON, enrichmentJSON, synonymsJSON, p.StorageClass, p.TextConfig, fastupdate,
+		p.Name, p.TrustDomain, p.Description, egress, p.ValidTimeDefault, p.SourceEpoch, schemaJSON, profilesJSON, enrichmentJSON, synonymsJSON, p.StorageClass, p.TextConfig, fastupdate, p.Vector,
 	).Scan(&colID); err != nil {
 		return nil, fmt.Errorf("insert collection: %w", err)
 	}
 
-	hasPassages := p.StorageClass != StorageClassMetadata
-	hasVectors := p.StorageClass == StorageClassFull
+	shape := Collection{StorageClass: p.StorageClass, Vector: p.Vector}
+	hasPassages := shape.HasPassages()
+	hasVectors := shape.HasManagedVectors()
 
 	var genID int64
 	if hasVectors {
@@ -605,6 +624,9 @@ func (s *Store) UpsertCollection(ctx context.Context, p UpsertCollectionParams) 
 		fmt.Sprintf(`CREATE INDEX records_c%d_title_bm25_idx ON public.records_c%d USING bm25 (title) WITH (text_config='%s')`, colID, colID, indexTextConfig(p.TextConfig)),
 	}
 
+	if p.Vector != nil {
+		ddl = append(ddl, p.Vector.ddl(colID))
+	}
 	grantTbls := []string{
 		fmt.Sprintf("records_c%d", colID),
 		fmt.Sprintf("record_field_terms_c%d", colID),
@@ -665,14 +687,14 @@ func (s *Store) getCollectionBy(ctx context.Context, whereSQL string, arg any) (
 	err := s.Pool.QueryRow(ctx, `
 		SELECT id, name, trust_domain, description, egress_allowed, valid_time_default,
 		       source_epoch, epoch_seq, write_seq, last_reconciled_at,
-		       field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate,
+		       field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate, vector_config,
 		       profile_version, active_generation, created_at, updated_at, filter_index_ready_at IS NOT NULL,
 		       EXISTS (SELECT 1 FROM embedding_generations g WHERE g.id = active_generation AND g.filter_index_ready_at IS NOT NULL)
 		FROM collections WHERE `+whereSQL, arg,
 	).Scan(
 		&c.ID, &c.Name, &c.TrustDomain, &c.Description, &c.EgressAllowed, &c.ValidTimeDefault,
 		&c.SourceEpoch, &c.EpochSeq, &c.WriteSeq, &c.LastReconciledAt,
-		&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.StorageClass, &c.TextConfig, &c.FieldTermsFastupdate,
+		&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.StorageClass, &c.TextConfig, &c.FieldTermsFastupdate, &c.Vector,
 		&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt, &c.FilterIndexReady, &c.VectorFilterReady,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -704,7 +726,7 @@ func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
 	rows, err := s.Pool.Query(ctx, `
 		SELECT id, name, trust_domain, description, egress_allowed, valid_time_default,
 		       source_epoch, epoch_seq, write_seq, last_reconciled_at,
-		       field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate,
+		       field_schema, profiles, enrichment, synonyms, storage_class, text_config, field_terms_fastupdate, vector_config,
 		       profile_version, active_generation, created_at, updated_at, filter_index_ready_at IS NOT NULL,
 		       EXISTS (SELECT 1 FROM embedding_generations g WHERE g.id = active_generation AND g.filter_index_ready_at IS NOT NULL)
 		FROM collections ORDER BY name`)
@@ -721,7 +743,7 @@ func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
 		if err := rows.Scan(
 			&c.ID, &c.Name, &c.TrustDomain, &c.Description, &c.EgressAllowed, &c.ValidTimeDefault,
 			&c.SourceEpoch, &c.EpochSeq, &c.WriteSeq, &c.LastReconciledAt,
-			&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.StorageClass, &c.TextConfig, &c.FieldTermsFastupdate,
+			&schemaRaw, &profilesRaw, &enrichRaw, &synRaw, &c.StorageClass, &c.TextConfig, &c.FieldTermsFastupdate, &c.Vector,
 			&c.ProfileVersion, &activeGen, &c.CreatedAt, &c.UpdatedAt, &c.FilterIndexReady, &c.VectorFilterReady,
 		); err != nil {
 			return nil, err
@@ -794,7 +816,7 @@ func (s *Store) DeleteCollection(ctx context.Context, colName string) error {
 		}
 	}
 
-	dropCol := fmt.Sprintf(`DROP TABLE IF EXISTS public.passages_c%d, public.passage_sets_c%d, public.record_field_terms_c%d, public.records_c%d`, colID, colID, colID, colID)
+	dropCol := fmt.Sprintf(`DROP TABLE IF EXISTS public.record_vectors_c%[1]d, public.passages_c%[1]d, public.passage_sets_c%[1]d, public.record_field_terms_c%[1]d, public.records_c%[1]d`, colID)
 	if _, err := tx.Exec(ctx, dropCol); err != nil {
 		return fmt.Errorf("drop collection partitions: %w", err)
 	}

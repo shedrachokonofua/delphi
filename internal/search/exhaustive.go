@@ -100,7 +100,7 @@ func (e *Engine) ScoreExhaustive(
 	}
 
 	// 2. Exhaustive Semantic Vector Leg (binary candidate scan + FP16 exact cosine, up to maxRecords)
-	if prof.Mode != "lexical" && e.Scheduler != nil && col.HasVectors() && col.ActiveGeneration > 0 {
+	if prof.Mode != "lexical" && e.Scheduler != nil && col.HasManagedVectors() && col.ActiveGeneration > 0 {
 		litellmModel := e.Store.GetGenerationLiteLLMModel(ctx, col.ActiveGeneration)
 		qv, embErr := e.Scheduler.EmbedInteractive(ctx, litellmModel, prof.QueryInstruct, query)
 		if embErr == nil && len(qv) > 0 {

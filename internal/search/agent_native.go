@@ -290,7 +290,7 @@ func (e *Engine) applyMMRDiversity(
 
 	// Batch-fetch FP16 vectors for passages in the origin collection
 	vecs := map[int64][]float32{}
-	if diversity > 0 && col.HasVectors() && col.ActiveGeneration > 0 {
+	if diversity > 0 && col.HasManagedVectors() && col.ActiveGeneration > 0 {
 		pasIDs := make([]int64, 0, len(pool))
 		for _, c := range pool {
 			if c.passageID > 0 && (c.collectionID == 0 || c.collectionID == col.ID) {

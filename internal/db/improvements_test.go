@@ -62,9 +62,9 @@ func TestResolveStorageClassAndCapabilities(t *testing.T) {
 			t.Fatalf("ResolveStorageClass(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
 		}
 		col := &Collection{StorageClass: got}
-		if col.HasPassages() != tc.wantPassages || col.HasVectors() != tc.wantVectors {
-			t.Errorf("class %q: HasPassages=%v (want %v), HasVectors=%v (want %v)",
-				got, col.HasPassages(), tc.wantPassages, col.HasVectors(), tc.wantVectors)
+		if col.HasPassages() != tc.wantPassages || col.HasManagedVectors() != tc.wantVectors {
+			t.Errorf("class %q: HasPassages=%v (want %v), HasManagedVectors=%v (want %v)",
+				got, col.HasPassages(), tc.wantPassages, col.HasManagedVectors(), tc.wantVectors)
 		}
 	}
 }

@@ -78,6 +78,7 @@ type JudgeSpec struct {
 }
 
 type Request struct {
+	VectorQuery           []float32
 	Profile               string
 	Query                 *string
 	Queries               []string
@@ -94,7 +95,7 @@ type Request struct {
 	Where                 *filter.Node
 	Filters               []FieldFilter // Mandatory field-scoped fuzzy/exact/prefix/substring filters (ANDed independently of ranking)
 	MandatoryFilter       *filter.Node  // Authz row-level scope filter; unconditionally ANDed with user filter
-	ScopeHash             string       // Deterministic SHA-256 hex digest of MandatoryFilter for cache isolation
+	ScopeHash             string        // Deterministic SHA-256 hex digest of MandatoryFilter for cache isolation
 	Refinements           map[string][]string
 	AsOf                  *time.Time
 	Sort                  []SortSpec
@@ -145,6 +146,7 @@ type HitExplain struct {
 }
 
 type Hit struct {
+	VectorScore      *float64
 	Collection       string
 	RecordExternalID string
 	ChunkID          *string
@@ -265,6 +267,7 @@ func NewEngine(store *db.Store, sched *worker.Scheduler, judges ...judge.Judge) 
 }
 
 type candItem struct {
+	recordScore    *float64
 	key            string // passage_id or record_id string key
 	collectionID   int
 	collectionName string
@@ -382,7 +385,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	if target == "" {
 		target = prof.Target
 	}
-	mode, target, err = resolveEffectiveModeTarget(col, mode, target, req.SimilarTo != nil)
+	mode, target, err = req.resolveRetrieval(col, mode, target)
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +434,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			mode = "semantic"
 		}
 	}
-	if len(queries) == 0 && !hasQueryMedia && req.SimilarTo == nil {
+	if len(queries) == 0 && !hasQueryMedia && req.SimilarTo == nil && req.VectorQuery == nil {
 		// Filter/sort-only browse mode (Algolia / Mnemo inbox browse)
 		mode = "lexical"
 	}
@@ -554,7 +557,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	}
 
 	// Pure mandatory-fuzzy-filter mode with no full-text/media/similar query
-	if len(queries) == 0 && !hasQueryMedia && req.SimilarTo == nil && len(allowedRecIDs) > 0 {
+	if len(queries) == 0 && !hasQueryMedia && req.SimilarTo == nil && req.VectorQuery == nil && len(allowedRecIDs) > 0 {
 		return e.searchFuzzyOnlyRecords(ctx, col, req, rootFilter, allowedRecIDs, fuzzyMatches, limit, view, execInfo, tTotal)
 	}
 
@@ -574,7 +577,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	}
 	var activeRouter judge.Router
 	routerName := ""
-	if wantRoute && len(queries) > 0 && req.SimilarTo == nil && len(req.Sort) == 0 {
+	if wantRoute && len(queries) > 0 && req.SimilarTo == nil && req.VectorQuery == nil && len(req.Sort) == 0 {
 		routerName = prof.RouterProvider
 		if routerName == "" || routerName == "none" {
 			routerName = "decision"
@@ -593,7 +596,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 
 	// Determine which legs can run speculatively in parallel right now.
 	specLex := len(lexQueries) > 0 && (mode == "hybrid" || mode == "lexical" || (activeRouter != nil && req.Mode == ""))
-	specVec := col.HasVectors() && col.ActiveGeneration > 0 && req.SimilarTo == nil && (len(queries) > 0 || hasQueryMedia) && e.Scheduler != nil && (mode == "hybrid" || mode == "semantic" || (activeRouter != nil && req.Mode == ""))
+	specVec := col.HasManagedVectors() && col.ActiveGeneration > 0 && req.SimilarTo == nil && (len(queries) > 0 || hasQueryMedia) && e.Scheduler != nil && (mode == "hybrid" || mode == "semantic" || (activeRouter != nil && req.Mode == ""))
 
 	// Launch Goroutine 0: Pre-retrieval Decision Router (with pure profile-versioned LRU cache).
 	var (
@@ -756,7 +759,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				case routeDec.Strategy == "lexical" && routeDec.StrategyConfidence >= 0.65:
 					mode = "lexical"
 				case routeDec.Strategy == "semantic" && routeDec.StrategyConfidence >= 0.70:
-					if !col.HasVectors() || col.ActiveGeneration == 0 {
+					if !col.HasManagedVectors() || col.ActiveGeneration == 0 {
 						mode = "lexical"
 					} else if fr, ferr := freshness(); ferr == nil && fr.GenerationCoverage >= 0.90 {
 						mode = "semantic"
@@ -764,7 +767,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 						mode = "hybrid"
 					}
 				default:
-					if !col.HasVectors() || col.ActiveGeneration == 0 {
+					if !col.HasManagedVectors() || col.ActiveGeneration == 0 {
 						mode = "lexical"
 					} else {
 						mode = "hybrid"
@@ -852,7 +855,18 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 	}
 
 	if wantVec {
-		if req.SimilarTo != nil {
+		if col.Vector != nil {
+			start := time.Now()
+			stepCtx, endStep := startStep(ctx, "search.vector")
+			ids, err := e.runRecordVectorLeg(stepCtx, col, req, rootFilter, allowedRecIDs, candLimit, cands)
+			endStep(err, attribute.Int("delphi.candidates", len(ids)))
+			if err != nil {
+				return nil, fmt.Errorf("record vector leg: %w", err)
+			}
+			execInfo.VectorPath = "record_exact"
+			execInfo.TimingVectorMs = int(time.Since(start).Milliseconds())
+			vecList = append(vecList, ids)
+		} else if req.SimilarTo != nil {
 			tEmb := time.Now()
 			stepCtx, endStep := startStep(ctx, "search.embed")
 			sv, err := e.loadSimilarVector(stepCtx, col, req.SimilarTo.RecordExternalID, req.MandatoryFilter)
@@ -1366,6 +1380,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			RecordExternalID: c.externalID,
 			Version:          c.version,
 			Score:            c.finalScore,
+			VectorScore:      c.recordScore,
 			JudgeProb:        c.judgeProb,
 			Modality:         mod,
 			Citation:         buildVersionedCitation(colName, c.externalID, c.version, c.chunkID),
@@ -1406,9 +1421,11 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			}
 			if c.hasVec {
 				r := c.vecRank
-				cos := c.fp16Cosine
 				ex.VectorRank = &r
-				ex.FP16Cosine = &cos
+				if c.recordScore == nil {
+					cos := c.fp16Cosine
+					ex.FP16Cosine = &cos
+				}
 			}
 			rrf := c.rrfScore
 			ex.RRFScore = &rrf
@@ -1438,7 +1455,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				break
 			}
 		}
-		if needQueryScope && (len(queries) > 0 || hasQueryMedia || req.SimilarTo != nil) {
+		if needQueryScope && (len(queries) > 0 || hasQueryMedia || req.SimilarTo != nil || req.VectorQuery != nil) {
 			seenRec := make(map[int64]bool, len(ordered))
 			matchedRecIDs = make([]int64, 0, len(ordered))
 			for _, c := range ordered {
@@ -1927,7 +1944,7 @@ func (e *Engine) prepareQueryMedia(ctx context.Context, items []QueryMediaInput)
 }
 
 func (e *Engine) loadSimilarVector(ctx context.Context, col *db.Collection, externalID string, mandatoryFilter *filter.Node) ([]float32, error) {
-	if !col.HasVectors() || col.ActiveGeneration == 0 {
+	if !col.HasManagedVectors() || col.ActiveGeneration == 0 {
 		return nil, fmt.Errorf("%w: similar_to requires storage_class=full (collection %s is %s)", ErrBadRequest, col.Name, col.EffectiveStorageClass())
 	}
 	compiled, err := filter.CompilePredicateOnly(col, mandatoryFilter, "r", "r", 3)

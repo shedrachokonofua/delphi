@@ -91,6 +91,7 @@ CREATE TABLE collections (
   synonyms JSONB NOT NULL DEFAULT '{}'::jsonb,
   storage_class TEXT NOT NULL DEFAULT 'full',
   text_config TEXT NOT NULL DEFAULT 'english',
+  vector_config JSONB,
   field_terms_fastupdate BOOLEAN NOT NULL DEFAULT false,
   profile_version INT NOT NULL DEFAULT 1,
   active_generation BIGINT,
