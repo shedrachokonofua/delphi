@@ -127,7 +127,7 @@ func newPGDHarness(t *testing.T) *pgdHarness {
 	t.Cleanup(h.src.Close)
 	h.mustExec(`DROP EXTENSION IF EXISTS pg_delphi CASCADE`)
 	h.mustExec(`DROP SCHEMA IF EXISTS pilot CASCADE`)
-	h.mustExec(`DROP TABLE IF EXISTS public.notes, public.vault_file CASCADE`)
+	h.mustExec(`DROP TABLE IF EXISTS public.notes, public.vault_file, public.crashy CASCADE`)
 	h.mustExec(`CREATE EXTENSION IF NOT EXISTS pg_jetstream`)
 	h.mustExec(`CREATE EXTENSION pg_delphi`)
 	_ = h.src.QueryRow(ctx, `SELECT to_regclass('jetstream.stub_outbox') IS NOT NULL`).Scan(&h.stub)
@@ -814,7 +814,7 @@ func TestPGDelphiEndToEnd(t *testing.T) {
 		}
 
 		// Backfill crash: kill the session mid-backfill; the next CALL resumes from the checkpoint.
-		h.mustExec(`CREATE TABLE IF NOT EXISTS public.crashy (id int PRIMARY KEY, t text NOT NULL)`)
+		h.mustExec(`CREATE TABLE public.crashy (id int PRIMARY KEY, t text NOT NULL)`)
 		h.mustExec(`INSERT INTO public.crashy SELECT g, 'crashy row ' || g FROM generate_series(1, 4000) g`)
 		h.mustExec(`SELECT delphi.sync('public.crashy', 'e2e.crashy', text => 't', inline_backfill_max => 0)`)
 		// Deterministic crash point: a writer holds row 1500, so the backfill blocks (FOR SHARE) inside
