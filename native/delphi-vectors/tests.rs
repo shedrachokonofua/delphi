@@ -43,6 +43,57 @@ fn validate_storage_and_empty_matrices() {
 }
 
 #[test]
+fn portable_reductions_preserve_every_lane_and_tail_bit() {
+    fn check<const D: usize>() {
+        for offset in [0, 1, 47, 128, 255] {
+            let x: [u8; D] = std::array::from_fn(|i| (offset + 37 * i) as u8);
+            let w: [f32; D] = std::array::from_fn(|i| ((i * 53) % 89) as f32 / 29. - 2.);
+            let divisor = 7.123 + offset as f32;
+            let row = x.map(|v| v as i8 as f32 / divisor);
+            let mut signed = [0.0_f32; 16];
+            let mut scaled = [0.0_f32; 16];
+            for j in 0..D {
+                signed[j % 16] += x[j] as i8 as f32 * w[j];
+                scaled[j % 16] += row[j] * w[j];
+            }
+            assert_eq!(
+                signed_dot(&x, &w).to_bits(),
+                signed.iter().sum::<f32>().to_bits()
+            );
+            assert_eq!(
+                dot(&row, &w).to_bits(),
+                scaled.iter().sum::<f32>().to_bits()
+            );
+            let plane = Affine {
+                weights: w,
+                bias: -0.1875,
+            };
+            let matrix = Int8Matrix::<D, _, _>::new(x, [divisor]).unwrap();
+            let mut score = [0.0];
+            matrix.project(0..1, std::array::from_ref(&plane), &mut score);
+            assert_eq!(
+                score[0].to_bits(),
+                (scaled.iter().sum::<f32>() + plane.bias).to_bits()
+            );
+            matrix.linear_candidates(0..1, &plane, &mut score);
+            assert_eq!(
+                score[0].to_bits(),
+                (signed.iter().sum::<f32>() / divisor + plane.bias).to_bits()
+            );
+        }
+    }
+    check::<1>();
+    check::<15>();
+    check::<16>();
+    check::<17>();
+    check::<31>();
+    check::<32>();
+    check::<33>();
+    check::<256>();
+    check::<383>();
+}
+
+#[test]
 fn matrix_scan_matches_scalar_oracle() {
     // Use dyadic inputs for bitwise equality even on platforms using BLAS.
     fn check<const D: usize>(n: usize) {

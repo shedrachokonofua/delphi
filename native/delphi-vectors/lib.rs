@@ -86,13 +86,7 @@ impl<const D: usize, V: AsRef<[u8]> + Sync, N: AsRef<[f32]> + Sync> Int8Matrix<D
             }
         }
         if planes.len() == 1 {
-            let q = &planes[0];
-            out.par_chunks_mut(1024).enumerate().for_each(|(k, block)| {
-                let start = range.start + k * 1024;
-                for (i, score) in block.iter_mut().enumerate() {
-                    *score = dot(&self.row(start + i), &q.weights) + q.bias;
-                }
-            });
+            self.single::<false>(range, &planes[0], out);
         } else {
             self.multi(range.start, planes, out);
         }
@@ -106,12 +100,22 @@ impl<const D: usize, V: AsRef<[u8]> + Sync, N: AsRef<[f32]> + Sync> Int8Matrix<D
         if D.is_multiple_of(16) && is_x86_feature_detected!("avx2") {
             return self.avx::<1, true>(range, std::array::from_ref(q), out);
         }
+        self.single::<true>(range, q, out);
+    }
+
+    fn single<const LINEAR: bool>(&self, range: Range<usize>, q: &Affine<D>, out: &mut [f32]) {
         let bytes = &self.data.as_ref().as_chunks::<D>().0[range.clone()];
         let norms = &self.divisors.as_ref()[range];
-        out.par_chunks_mut(2048).enumerate().for_each(|(k, chunk)| {
-            let start = k * 2048;
+        let size = if LINEAR { 2048 } else { 1024 };
+        out.par_chunks_mut(size).enumerate().for_each(|(k, chunk)| {
+            let start = k * size;
             for ((v, row), norm) in chunk.iter_mut().zip(&bytes[start..]).zip(&norms[start..]) {
-                *v = signed_dot(row, &q.weights) / norm + q.bias
+                let dot = if LINEAR {
+                    signed_dot(row, &q.weights) / norm
+                } else {
+                    dot_lanes(row, &q.weights, |x| x as i8 as f32 / norm)
+                };
+                *v = dot + q.bias;
             }
         });
     }
@@ -180,19 +184,30 @@ impl<const D: usize, V: AsRef<[u8]> + Sync, N: AsRef<[f32]> + Sync> Int8Matrix<D
 /// Signed integer coordinates dotted with arbitrary floating-point weights.
 #[inline]
 pub fn signed_dot<const D: usize>(bytes: &[u8; D], w: &[f32; D]) -> f32 {
-    let mut sum = [0.; 16];
-    for i in 0..D {
-        sum[i % 16] += bytes[i] as i8 as f32 * w[i]
-    }
-    sum.iter().sum()
+    dot_lanes(bytes, w, |x| x as i8 as f32)
 }
 
 /// Dot product with a fixed lane reduction, including a partial final lane.
 #[inline]
 pub fn dot<const D: usize>(x: &[f32; D], y: &[f32; D]) -> f32 {
+    dot_lanes(x, y, std::convert::identity)
+}
+
+// Expose the independent accumulators to the compiler in each full
+// block. Fold a short tail into its original lanes before reducing, so
+// all widths preserve the same order of floating-point operations.
+#[inline]
+fn dot_lanes<T: Copy, const D: usize>(x: &[T; D], y: &[f32; D], decode: impl Fn(T) -> f32) -> f32 {
     let mut accum = [0.; 16];
-    for i in 0..D {
-        accum[i % 16] += x[i] * y[i]
+    let (rows, tail) = x.as_chunks::<16>();
+    let (weights, rest) = y.as_chunks::<16>();
+    for (a, b) in rows.iter().zip(weights) {
+        for i in 0..16 {
+            accum[i] += decode(a[i]) * b[i];
+        }
+    }
+    for i in 0..tail.len() {
+        accum[i] += decode(tail[i]) * rest[i];
     }
     accum.iter().sum()
 }
