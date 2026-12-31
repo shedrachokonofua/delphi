@@ -191,7 +191,7 @@ func (s *Service) batchAuthorizeNodes(ctx context.Context, authCols map[int]Auth
 		rows, err := s.Store.Pool.Query(ctx, fmt.Sprintf(`
 			SELECT r.external_id, r.title, r.version
 			FROM %s r
-			WHERE r.external_id = ANY($1) AND NOT r.deleted%s`,
+			WHERE r.external_id = ANY($1) AND NOT r.deleted AND %s`,
 			ac.Collection.RecordsTable(), compiled.SQL,
 		), args...)
 		if err != nil {

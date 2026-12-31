@@ -195,7 +195,7 @@ func (s *Service) DetectStale(ctx context.Context, col *db.Collection, mandatory
 
 	var totalEligible int64
 	if err := s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
-		SELECT count(*) FROM %s r WHERE NOT r.deleted%s`, col.RecordsTable(), compiled.SQL),
+		SELECT count(*) FROM %s r WHERE NOT r.deleted AND %s`, col.RecordsTable(), compiled.SQL),
 		compiled.Args...,
 	).Scan(&totalEligible); err != nil {
 		return nil, err
@@ -206,7 +206,7 @@ func (s *Service) DetectStale(ctx context.Context, col *db.Collection, mandatory
 	rows, err := s.Store.Pool.Query(ctx, fmt.Sprintf(`
 		SELECT r.external_id, r.version, r.derived
 		FROM %s r
-		WHERE NOT r.deleted%s
+		WHERE NOT r.deleted AND %s
 		ORDER BY r.id ASC
 		LIMIT $%d`, col.RecordsTable(), compiled.SQL, len(args)),
 		args...,
@@ -418,7 +418,7 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 		return failRun(err)
 	}
 	var eligible int64
-	_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s r WHERE NOT r.deleted%s`, col.RecordsTable(), cntCompiled.SQL), cntCompiled.Args...).Scan(&eligible)
+	_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s r WHERE NOT r.deleted AND %s`, col.RecordsTable(), cntCompiled.SQL), cntCompiled.Args...).Scan(&eligible)
 	_, _ = s.Store.Pool.Exec(ctx, `UPDATE public.tagger_backfill_runs SET records_eligible = $2 WHERE id = $1`, runID, eligible)
 
 	for {
@@ -443,7 +443,7 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 		rows, err := tx.Query(ctx, fmt.Sprintf(`
 			SELECT r.id, r.external_id, r.epoch_seq, r.version, r.write_seq, r.derived
 			FROM %s r
-			WHERE r.id > $1 AND NOT r.deleted%s
+			WHERE r.id > $1 AND NOT r.deleted AND %s
 			ORDER BY r.id ASC
 			LIMIT $2`, col.RecordsTable(), compiled.SQL), args...)
 		if err != nil {

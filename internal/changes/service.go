@@ -185,7 +185,7 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 			arows, aerr := s.Store.Pool.Query(ctx, fmt.Sprintf(`
 				SELECT r.external_id
 				FROM %s r
-				WHERE r.external_id = ANY($1) AND NOT r.deleted%s`,
+				WHERE r.external_id = ANY($1) AND NOT r.deleted AND %s`,
 				col.RecordsTable(), compiled.SQL,
 			), qArgs...)
 			if aerr != nil {
