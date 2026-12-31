@@ -4164,6 +4164,10 @@
             "nullable": true,
             "type": "array"
           },
+          "exact_coverage": {
+            "description": "Compute exact eligible/unembedded coverage counts (defaults false to avoid full collection scans on large corpora).",
+            "type": "boolean"
+          },
           "exclude_seeds": {
             "type": "boolean"
           },
@@ -5819,6 +5823,9 @@
         "additionalProperties": false,
         "properties": {
           "capped": {
+            "type": "boolean"
+          },
+          "counts_known": {
             "type": "boolean"
           },
           "degraded_legs": {

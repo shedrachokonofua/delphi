@@ -147,15 +147,15 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 			}
 			ancCTE = fmt.Sprintf(`,
 			anc AS (
-				SELECT r.external_id, r.title, r.body, r.parent_external_id, 1 AS depth, ARRAY[rec.external_id, r.external_id] AS visited
+				SELECT r.external_id, r.title, left(r.body, 401) AS body, r.parent_external_id, 1 AS depth, ARRAY[rec.external_id, r.external_id] AS visited
 				FROM rec
 				JOIN %s r ON rec.version_ok AND rec.parent_external_id IS NOT NULL AND rec.parent_external_id <> ''
 				 AND ($2::text = '' OR EXISTS (SELECT 1 FROM center c WHERE c.center_idx IS NOT NULL))
-				 AND r.external_id = rec.parent_external_id AND NOT r.deleted AND (%s)
+				 AND r.collection_id = %d AND r.external_id = rec.parent_external_id AND r.external_id <> rec.external_id AND NOT r.deleted AND (%s)
 				UNION ALL
-				SELECT p.external_id, p.title, p.body, p.parent_external_id, a.depth + 1, a.visited || p.external_id
+				SELECT p.external_id, p.title, left(p.body, 401) AS body, p.parent_external_id, a.depth + 1, a.visited || p.external_id
 				FROM anc a
-				JOIN %s p ON p.external_id = a.parent_external_id AND NOT p.deleted AND (%s)
+				JOIN %s p ON p.collection_id = %d AND p.external_id = a.parent_external_id AND NOT p.deleted AND (%s)
 				WHERE a.parent_external_id IS NOT NULL AND a.depth < %d AND NOT (p.external_id = ANY(a.visited))
 			),
 			anc_out AS (
@@ -167,7 +167,7 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 					) ORDER BY depth ASC
 				), '[]'::jsonb) AS items
 				FROM anc
-			)`, col.RecordsTable(), compiledScope.SQL, col.RecordsTable(), ancScopeP.SQL, maxDepth)
+			)`, col.RecordsTable(), col.ID, compiledScope.SQL, col.RecordsTable(), col.ID, ancScopeP.SQL, maxDepth)
 		}
 		q = fmt.Sprintf(`
 			WITH RECURSIVE
@@ -176,7 +176,7 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 					r.external_id, r.current_set_id, r.version, r.content_hash, r.title, r.parent_external_id,
 					(($3::bigint IS NULL OR r.version = $3::bigint) AND ($4::text IS NULL OR r.content_hash = $4::text)) AS version_ok
 				FROM %s r
-				WHERE r.external_id = $1 AND NOT r.deleted AND (%s)
+				WHERE r.collection_id = %d AND r.external_id = $1 AND NOT r.deleted AND (%s)
 				LIMIT 1
 			),
 			center AS (
@@ -224,7 +224,7 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 			CROSS JOIN center c
 			CROSS JOIN win_out w
 			CROSS JOIN anc_out a`,
-			col.RecordsTable(), compiledScope.SQL, col.PassagesTable(), col.PassagesTable(), neighbors, neighbors, ancCTE,
+			col.RecordsTable(), col.ID, compiledScope.SQL, col.PassagesTable(), col.PassagesTable(), neighbors, neighbors, ancCTE,
 		)
 	} else {
 		ancCTE := `, anc_out AS (SELECT '[]'::jsonb AS items)`
@@ -235,14 +235,14 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 			}
 			ancCTE = fmt.Sprintf(`,
 			anc AS (
-				SELECT r.external_id, r.title, r.body, r.parent_external_id, 1 AS depth, ARRAY[rec.external_id, r.external_id] AS visited
+				SELECT r.external_id, r.title, left(r.body, 401) AS body, r.parent_external_id, 1 AS depth, ARRAY[rec.external_id, r.external_id] AS visited
 				FROM rec
 				JOIN %s r ON rec.version_ok AND $2::text = '' AND rec.parent_external_id IS NOT NULL AND rec.parent_external_id <> ''
-				 AND r.external_id = rec.parent_external_id AND NOT r.deleted AND (%s)
+				 AND r.collection_id = %d AND r.external_id = rec.parent_external_id AND r.external_id <> rec.external_id AND NOT r.deleted AND (%s)
 				UNION ALL
-				SELECT p.external_id, p.title, p.body, p.parent_external_id, a.depth + 1, a.visited || p.external_id
+				SELECT p.external_id, p.title, left(p.body, 401) AS body, p.parent_external_id, a.depth + 1, a.visited || p.external_id
 				FROM anc a
-				JOIN %s p ON p.external_id = a.parent_external_id AND NOT p.deleted AND (%s)
+				JOIN %s p ON p.collection_id = %d AND p.external_id = a.parent_external_id AND NOT p.deleted AND (%s)
 				WHERE a.parent_external_id IS NOT NULL AND a.depth < %d AND NOT (p.external_id = ANY(a.visited))
 			),
 			anc_out AS (
@@ -254,22 +254,24 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 					) ORDER BY depth ASC
 				), '[]'::jsonb) AS items
 				FROM anc
-			)`, col.RecordsTable(), compiledScope.SQL, col.RecordsTable(), ancScopeP.SQL, maxDepth)
+			)`, col.RecordsTable(), col.ID, compiledScope.SQL, col.RecordsTable(), col.ID, ancScopeP.SQL, maxDepth)
 		}
+		// Always reference $2::text so metadata collections without include_parent prepare cleanly (avoiding SQLSTATE 42P18).
 		q = fmt.Sprintf(`
 			WITH RECURSIVE
 			rec AS (
 				SELECT
 					r.external_id, r.version, r.content_hash, r.title, r.parent_external_id,
-					(($3::bigint IS NULL OR r.version = $3::bigint) AND ($4::text IS NULL OR r.content_hash = $4::text)) AS version_ok
+					(($3::bigint IS NULL OR r.version = $3::bigint) AND ($4::text IS NULL OR r.content_hash = $4::text)) AS version_ok,
+					($2::text <> '') AS chunk_requested
 				FROM %s r
-				WHERE r.external_id = $1 AND NOT r.deleted AND (%s)
+				WHERE r.collection_id = %d AND r.external_id = $1 AND NOT r.deleted AND (%s)
 				LIMIT 1
 			)%s
 			SELECT rec.version, rec.content_hash, rec.title, rec.version_ok, false AS has_center, '[]'::jsonb, a.items
 			FROM rec
 			CROSS JOIN anc_out a`,
-			col.RecordsTable(), compiledScope.SQL, ancCTE,
+			col.RecordsTable(), col.ID, compiledScope.SQL, ancCTE,
 		)
 	}
 
@@ -341,13 +343,7 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 			return nil, fmt.Errorf("decode context ancestors: %w", err)
 		}
 		for _, ra := range raws {
-			excerpt := ""
-			if ra.Body != nil {
-				excerpt = *ra.Body
-				if len(excerpt) > 400 {
-					excerpt = excerpt[:400] + "..."
-				}
-			}
+			excerpt := truncateExcerpt(ra.Body)
 			tok := max(1, len(excerpt)/4)
 			if usedTokens+tok > maxTokens {
 				truncated = true
@@ -372,6 +368,17 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 	baseRes.TotalTokens = usedTokens
 	baseRes.Truncated = truncated
 	return baseRes, nil
+}
+
+func truncateExcerpt(body *string) string {
+	if body == nil || *body == "" {
+		return ""
+	}
+	runes := []rune(*body)
+	if len(runes) > 400 {
+		return string(runes[:400]) + "..."
+	}
+	return *body
 }
 
 func selectContextChunks(all []ChunkItem, maxTokens, usedTokens int) ([]ChunkItem, int, bool) {

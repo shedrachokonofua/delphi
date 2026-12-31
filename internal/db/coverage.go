@@ -17,6 +17,7 @@ type SemanticCoverage struct {
 	Capped       bool     `json:"capped"`
 	Limit        int      `json:"limit,omitempty"`
 	Exhaustive   bool     `json:"exhaustive"`
+	CountsKnown  *bool    `json:"counts_known,omitempty"`
 	DegradedLegs []string `json:"degraded_legs,omitempty"`
 }
 
@@ -28,7 +29,8 @@ func (c *SemanticCoverage) Finalize() {
 	if c.Unembedded < 0 {
 		c.Unembedded = 0
 	}
-	c.Exhaustive = !c.Capped && c.Unembedded == 0 && c.Excluded == 0 && len(c.DegradedLegs) == 0
+	known := c.CountsKnown == nil || *c.CountsKnown
+	c.Exhaustive = known && !c.Capped && c.Unembedded == 0 && c.Excluded == 0 && len(c.DegradedLegs) == 0
 }
 
 // AddDegradedLeg appends a unique degradation reason tag.

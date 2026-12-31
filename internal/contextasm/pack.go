@@ -277,13 +277,13 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 			GROUP BY c.parent_external_id
 		),
 		anc AS (
-			SELECT r.external_id, r.title, r.body, r.parent_external_id, 1 AS depth, s.max_d, ARRAY[r.external_id] AS visited
+			SELECT r.external_id, r.title, left(r.body, 401) AS body, r.parent_external_id, 1 AS depth, s.max_d, ARRAY[r.external_id] AS visited
 			FROM seeds s
-			JOIN %s r ON r.external_id = s.ext_id AND NOT r.deleted AND (%s)
+			JOIN %s r ON r.collection_id = %d AND r.external_id = s.ext_id AND NOT r.deleted AND (%s)
 			UNION ALL
-			SELECT p.external_id, p.title, p.body, p.parent_external_id, a.depth + 1, a.max_d, a.visited || p.external_id
+			SELECT p.external_id, p.title, left(p.body, 401) AS body, p.parent_external_id, a.depth + 1, a.max_d, a.visited || p.external_id
 			FROM anc a
-			JOIN %s p ON p.external_id = a.parent_external_id AND NOT p.deleted AND (%s)
+			JOIN %s p ON p.collection_id = %d AND p.external_id = a.parent_external_id AND NOT p.deleted AND (%s)
 			WHERE a.parent_external_id IS NOT NULL AND a.depth < a.max_d AND NOT (p.external_id = ANY(a.visited))
 		),
 		anc_dedup AS (
@@ -301,7 +301,7 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 				)
 			), '[]'::jsonb) AS items
 			FROM anc_dedup
-		)`, col.RecordsTable(), compiledScope.SQL, col.RecordsTable(), ancScopeP.SQL)
+		)`, col.RecordsTable(), col.ID, compiledScope.SQL, col.RecordsTable(), col.ID, ancScopeP.SQL)
 	}
 
 	packSQL := fmt.Sprintf(`
@@ -316,7 +316,7 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 				r.id AS rec_id, r.current_set_id AS set_id, r.version, r.content_hash, r.title, r.parent_external_id,
 				((q.exp_ver IS NULL OR r.version = q.exp_ver) AND (q.exp_hash IS NULL OR r.content_hash = q.exp_hash)) AS version_ok
 			FROM reqs q
-			JOIN %s r ON r.external_id = q.ext_id AND NOT r.deleted AND (%s)
+			JOIN %s r ON r.collection_id = %d AND r.external_id = q.ext_id AND NOT r.deleted AND (%s)
 		),
 		recs_out AS (
 			SELECT COALESCE(jsonb_agg(
@@ -341,7 +341,7 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 		FROM recs_out r
 		CROSS JOIN chunks_out c
 		CROSS JOIN anc_out a`,
-		col.RecordsTable(), compiledScope.SQL, centersCTE, winCTE, ancCTE,
+		col.RecordsTable(), col.ID, compiledScope.SQL, centersCTE, winCTE, ancCTE,
 	)
 
 	args := append([]any{reqIdxs, reqExtIDs, reqChunkIDs, reqExpVers, reqExpHashes, reqNeighs, reqIncP, reqMaxD}, compiledScope.Args...)
@@ -445,13 +445,7 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 			return nil, fmt.Errorf("decode pack ancestors: %w", err)
 		}
 		for _, ra := range raws {
-			excerpt := ""
-			if ra.Body != nil {
-				excerpt = *ra.Body
-				if len(excerpt) > 400 {
-					excerpt = excerpt[:400] + "..."
-				}
-			}
+			excerpt := truncateExcerpt(ra.Body)
 			ancByExt[ra.ExtID] = ancestorRow{
 				extID:     ra.ExtID,
 				title:     ra.Title,
@@ -547,12 +541,16 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 
 		selected := make([]ChunkItem, 0, len(rawChunks))
 		centerSatisfied := it.chunkID == ""
+		dedupedHere := 0
+		docAnySatisfied := false
+		centerBudgetExceeded := false
 		for _, oi := range order {
 			ch := rawChunks[oi].item
 			ck := chunkKey{setID: setIDVal, chunkID: ch.ChunkID}
 			if dedupe {
 				if _, dup := seenChunks[ck]; dup {
-					dedupedChunks++
+					dedupedHere++
+					docAnySatisfied = true
 					if ch.IsCenter {
 						centerSatisfied = true
 					}
@@ -562,11 +560,18 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 			if (usedTotal > 0 || len(selected) > 0) && usedTotal+ch.TokenCount > maxTokens {
 				pi.Truncated = true
 				globalTruncated = true
+				// If an explicitly cited center chunk (sorted first) cannot fit, stop immediately
+				// so smaller neighbors never consume budget or pollute seenChunks for later items.
+				if it.chunkID != "" && ch.IsCenter {
+					centerBudgetExceeded = true
+					break
+				}
 				continue
 			}
 			if dedupe {
 				seenChunks[ck] = struct{}{}
 			}
+			docAnySatisfied = true
 			if ch.IsCenter {
 				centerSatisfied = true
 			}
@@ -574,11 +579,7 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 			pi.UsedTokens += ch.TokenCount
 			selected = append(selected, ch)
 		}
-		sort.Slice(selected, func(i, j int) bool {
-			return selected[i].ChunkIndex < selected[j].ChunkIndex
-		})
-		pi.Chunks = selected
-		if !centerSatisfied {
+		if centerBudgetExceeded || (!centerSatisfied && it.chunkID != "") || (it.chunkID == "" && len(rawChunks) > 0 && !docAnySatisfied) {
 			pi.Status = StatusBudgetExceeded
 			pi.Chunks = []ChunkItem{}
 			pi.Truncated = true
@@ -586,8 +587,13 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 			packed = append(packed, pi)
 			continue
 		}
+		dedupedChunks += dedupedHere
+		sort.Slice(selected, func(i, j int) bool {
+			return selected[i].ChunkIndex < selected[j].ChunkIndex
+		})
+		pi.Chunks = selected
 
-		// 2. Walk cached ancestor chain (cycle-safe, nearest-first -> reversed to root-first) after reserving cited passage.
+		// 2. Walk cached ancestor chain nearest-first under budget, then reverse accepted ancestors to root-first.
 		if it.includeParent && it.rec.parentExt != nil && *it.rec.parentExt != "" {
 			visited := map[string]bool{it.rec.extID: true}
 			curID := *it.rec.parentExt
@@ -604,9 +610,7 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 				}
 				curID = *ar.parentExt
 			}
-			for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
-				chain[i], chain[j] = chain[j], chain[i]
-			}
+			accepted := make([]AncestorItem, 0, len(chain))
 			for _, ar := range chain {
 				if dedupe {
 					if _, dup := seenAncestors[ar.extID]; dup {
@@ -624,13 +628,17 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 				}
 				usedTotal += ar.tok
 				pi.UsedTokens += ar.tok
-				pi.Ancestors = append(pi.Ancestors, AncestorItem{
+				accepted = append(accepted, AncestorItem{
 					ExternalID: ar.extID,
 					Title:      ar.title,
 					Excerpt:    ar.excerpt,
 					TokenCount: ar.tok,
 				})
 			}
+			for i, j := 0, len(accepted)-1; i < j; i, j = i+1, j-1 {
+				accepted[i], accepted[j] = accepted[j], accepted[i]
+			}
+			pi.Ancestors = accepted
 		}
 		packed = append(packed, pi)
 	}

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/shedrachokonofua/delphi/internal/api"
@@ -822,5 +823,188 @@ func TestDelphiAllEightImprovementsPG18(t *testing.T) {
 	_ = store.Pool.QueryRow(ctx, `SELECT derived->'silhouette'->>'label', derived->'silhouette'->>'rubric_rev' FROM public.records WHERE collection_id = $1 AND external_id = 'pub-a'`, colNotes.ID).Scan(&gotLabel, &gotRev)
 	if gotRev != "v3" || gotLabel != "sleek" {
 		t.Fatalf("P1-2 VIOLATION: stale v2 tag job overwrote v3 label: label=%q rev=%q", gotLabel, gotRev)
+	}
+
+	// 12. Opus optimization-round review regressions verified live against PG18:
+	// (P1-1) metadata collection /context works for all 4 (hasPassages x includeParent) combos (no 42P18!).
+	resp, body = doJSON(t, ts, http.MethodPut, "/v1/collections/meta_only", adminTok, map[string]any{
+		"description":   "Metadata-only test",
+		"storage_class": "metadata",
+		"source_epoch":  "e1",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create metadata collection: %d %v", resp.StatusCode, body)
+	}
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/meta_only/records/upsert", adminTok, map[string]any{
+		"external_id": "m1", "source_epoch": "e1", "version": "1", "content_hash": "hm1", "meta_hash": "mm1",
+		"title": "Meta One", "text": "Body", "parent_external_id": "m1", // also tests P2-6 self-parent!
+	})
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upsert meta_only m1: %d %v", resp.StatusCode, body)
+	}
+	for _, tc := range []struct {
+		name string
+		req  map[string]any
+		want string
+	}{
+		{"meta_doc_noparent", map[string]any{"record_external_id": "m1", "include_parent": false}, "resolved"},
+		{"meta_doc_parent", map[string]any{"record_external_id": "m1", "include_parent": true}, "resolved"},
+		{"meta_chunk_noparent", map[string]any{"record_external_id": "m1", "chunk_id": "c0", "include_parent": false}, "missing_passage"},
+		{"meta_chunk_parent", map[string]any{"record_external_id": "m1", "chunk_id": "c0", "include_parent": true}, "missing_passage"},
+	} {
+		resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/meta_only/context", adminTok, tc.req)
+		if resp.StatusCode != http.StatusOK || body["status"] != tc.want {
+			t.Fatalf("P1-1 %s: expected 200/%s, got %d %v", tc.name, tc.want, resp.StatusCode, body)
+		}
+		if tc.name == "meta_doc_parent" {
+			if ancs, _ := body["ancestors"].([]any); len(ancs) != 0 {
+				t.Fatalf("P2-6 self-parented record returned itself as ancestor: %v", ancs)
+			}
+		}
+	}
+
+	// (P1-2 & P2-8) Pack budget_exceeded must NOT burn budget or pollute seenChunks for later items.
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/records/upsert", adminTok, map[string]any{
+		"external_id": "pack-seed", "source_epoch": "e1", "version": "1", "content_hash": "hps", "meta_hash": "mps",
+		"title": "Pack seed", "text": "t",
+		"fields": map[string]string{"tenant": "public", "city": "tokyo", "price": "10"},
+		"chunks": []map[string]any{{"chunk_id": "s0", "text": "seed chunk consuming initial budget"}},
+	})
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upsert pack-seed: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/records/upsert", adminTok, map[string]any{
+		"external_id": "pack-bud", "source_epoch": "e1", "version": "1", "content_hash": "hpb", "meta_hash": "mpb",
+		"title": "Pack budget test", "text": "t",
+		"fields": map[string]string{"tenant": "public", "city": "tokyo", "price": "10"},
+		"chunks": []map[string]any{
+			{"chunk_id": "p-small-0", "text": "tiny"},
+			{"chunk_id": "p-huge-1", "text": strings.Repeat("word ", 600)},
+		},
+	})
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upsert pack-bud: %d", resp.StatusCode)
+	}
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/context/pack", aliceTok, map[string]any{
+		"expand_neighbors": 1,
+		"max_tokens":       128,
+		"items": []map[string]any{
+			{"record_external_id": "pack-seed", "chunk_id": "s0", "expand_neighbors": 0},
+			{"record_external_id": "pack-bud", "chunk_id": "p-huge-1", "expand_neighbors": 1},
+			{"record_external_id": "pack-bud", "chunk_id": "p-small-0", "expand_neighbors": 0},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pack budget_exceeded test: %d %v", resp.StatusCode, body)
+	}
+	pItems, _ := body["items"].([]any)
+	item1, _ := pItems[1].(map[string]any)
+	item2, _ := pItems[2].(map[string]any)
+	if item1["status"] != "budget_exceeded" || item1["used_tokens"] != float64(0) {
+		t.Fatalf("P1-2 expected item1 budget_exceeded with used_tokens=0, got %v", item1)
+	}
+	item2Chunks, _ := item2["chunks"].([]any)
+	if item2["status"] != "resolved" || len(item2Chunks) != 1 {
+		t.Fatalf("P1-2 expected item2 resolved with p-small-0 preserved, got %v", item2)
+	}
+	// (P2-8) Doc-level Pack when all chunks exceed remaining budget reports budget_exceeded (not resolved with 0 chunks).
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/context/pack", aliceTok, map[string]any{
+		"expand_neighbors": 0,
+		"max_tokens":       128,
+		"items": []map[string]any{
+			{"record_external_id": "pack-bud", "chunk_id": "p-huge-1"},
+			{"record_external_id": "pack-seed"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("P2-8 doc-level pack: %d %v", resp.StatusCode, body)
+	}
+	pItems8, _ := body["items"].([]any)
+	if m, _ := pItems8[1].(map[string]any); m["status"] != "budget_exceeded" {
+		t.Fatalf("P2-8 expected doc-level over-budget item to return budget_exceeded, got %v", m)
+	}
+
+	// (P2-9) Path finds a low-weight direct edge from a hub with >500 higher-weight edges.
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/records/upsert", adminTok, map[string]any{
+		"external_id": "hub-src", "source_epoch": "e1", "version": "1", "content_hash": "hhs", "meta_hash": "mhs",
+		"title": "Hub", "text": "Hub node", "fields": map[string]string{"tenant": "public", "city": "tokyo", "price": "1"},
+	})
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upsert hub-src: %d", resp.StatusCode)
+	}
+	if _, lerr := store.Pool.Exec(ctx, `
+		INSERT INTO record_links (src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation, weight, provenance)
+		SELECT $1, 'hub-src', $1, 'dummy-' || g, 'spam', 1.0, 'test'
+		FROM generate_series(1, 520) AS g
+		ON CONFLICT DO NOTHING`, colNotes.ID); lerr != nil {
+		t.Fatal(lerr)
+	}
+	if _, lerr := store.Pool.Exec(ctx, `
+		INSERT INTO record_links (src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation, weight, provenance)
+		VALUES ($1, 'hub-src', $1, 'pub-b', 'low_direct', 0.001, 'test')
+		ON CONFLICT DO NOTHING`, colNotes.ID); lerr != nil {
+		t.Fatal(lerr)
+	}
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/graph/path", aliceTok, map[string]any{
+		"source": map[string]any{"collection": "notes", "external_id": "hub-src"},
+		"target": map[string]any{"collection": "notes", "external_id": "pub-b"},
+	})
+	if resp.StatusCode != http.StatusOK || body["found"] != true || body["hops"] != float64(1) {
+		t.Fatalf("P2-9 expected direct low-weight edge found in 1 hop, got %d %v", resp.StatusCode, body)
+	}
+
+	// (P2-10) Multi-byte UTF-8 ancestor body truncates cleanly without splitting runes.
+	utfBody := strings.Repeat("日", 450)
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/records/upsert", adminTok, map[string]any{
+		"external_id": "utf-parent", "source_epoch": "e1", "version": "1", "content_hash": "hup", "meta_hash": "mup",
+		"title": "UTF8 parent", "text": utfBody, "fields": map[string]string{"tenant": "public", "city": "tokyo", "price": "1"},
+	})
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upsert utf-parent: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/records/upsert", adminTok, map[string]any{
+		"external_id": "utf-child", "source_epoch": "e1", "version": "1", "content_hash": "huc", "meta_hash": "muc",
+		"title": "UTF8 child", "text": "child", "parent_external_id": "utf-parent",
+		"fields": map[string]string{"tenant": "public", "city": "tokyo", "price": "1"},
+	})
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upsert utf-child: %d", resp.StatusCode)
+	}
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/context", aliceTok, map[string]any{
+		"record_external_id": "utf-child", "include_parent": true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("utf-child context: %d %v", resp.StatusCode, body)
+	}
+	if ancs, _ := body["ancestors"].([]any); len(ancs) == 1 {
+		exc, _ := ancs[0].(map[string]any)["excerpt"].(string)
+		if !utf8.ValidString(exc) || !strings.HasSuffix(exc, "...") {
+			t.Fatalf("P2-10 invalid UTF-8 or missing ellipsis in excerpt: valid=%v len=%d", utf8.ValidString(exc), len(exc))
+		}
+	} else {
+		t.Fatalf("P2-10 expected 1 ancestor, got %v", body["ancestors"])
+	}
+
+	// (Recommend opt-in exact coverage) default omits full-table scan and sets counts_known=false, exhaustive=false.
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/recommend", aliceTok, map[string]any{
+		"positive_external_ids": []string{"pub-a"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("recommend default coverage: %d %v", resp.StatusCode, body)
+	}
+	rcov, _ := body["coverage"].(map[string]any)
+	if rcov["counts_known"] != false || rcov["exhaustive"] != false {
+		t.Fatalf("expected recommend default coverage counts_known=false exhaustive=false, got %v", rcov)
+	}
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/recommend", aliceTok, map[string]any{
+		"positive_external_ids": []string{"pub-a"},
+		"exact_coverage":        true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("recommend exact coverage: %d %v", resp.StatusCode, body)
+	}
+	rcovExact, _ := body["coverage"].(map[string]any)
+	if rcovExact["counts_known"] != true {
+		t.Fatalf("expected recommend exact_coverage=true to set counts_known=true, got %v", rcovExact)
 	}
 }

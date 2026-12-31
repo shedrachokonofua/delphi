@@ -444,7 +444,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		ExpectedContentHash string `json:"expected_content_hash,omitempty" jsonschema:"Optional record content_hash fence; mismatch returns status=stale_version."`
 		SearchID            string `json:"search_id,omitempty" jsonschema:"Optional search_id from prior search call (records agent context_open relevance signal)."`
 		ExpandNeighbors     *int   `json:"expand_neighbors,omitempty" jsonschema:"Adjacent chunks ±k to include (0-5, default 1)."`
-		IncludeParent       bool   `json:"include_parent,omitempty" jsonschema:"Walk parent_external_id hierarchy (default true)."`
+		IncludeParent       bool   `json:"include_parent,omitempty" jsonschema:"Walk parent_external_id hierarchy (default false)."`
 		MaxTokens           int    `json:"max_tokens,omitempty" jsonschema:"Max token budget (default 2000)."`
 	}
 	mcp.AddTool(srv, &mcp.Tool{
@@ -805,6 +805,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		TasteRubric         string   `json:"taste_rubric,omitempty" jsonschema:"Optional natural-language taste rubric scored by an authorized judge."`
 		JudgeProvider       string   `json:"judge_provider,omitempty" jsonschema:"Optional judge provider."`
 		ExcludeSeeds        bool     `json:"exclude_seeds,omitempty" jsonschema:"Exclude positive seed records from results."`
+		ExactCoverage       bool     `json:"exact_coverage,omitempty" jsonschema:"Compute exact eligible/unembedded coverage counts (default false to avoid full collection scans)."`
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "recommend",
@@ -836,6 +837,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 			Novelty:             in.Novelty,
 			JudgeProvider:       in.JudgeProvider,
 			ExcludeSeeds:        in.ExcludeSeeds,
+			ExactCoverage:       in.ExactCoverage,
 		}
 		if p, ok := auth.PrincipalFromContext(ctx); ok {
 			rreq.Issuer, rreq.Subject = p.Issuer, p.Subject

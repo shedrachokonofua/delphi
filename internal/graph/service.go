@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/filter"
 )
@@ -198,8 +199,8 @@ func (s *Service) batchAuthorizeNodes(ctx context.Context, authCols map[int]Auth
 		rows, err := s.Store.Pool.Query(ctx, fmt.Sprintf(`
 			SELECT r.external_id, r.title, r.version
 			FROM %s r
-			WHERE r.external_id = ANY($1) AND NOT r.deleted AND %s`,
-			ac.Collection.RecordsTable(), compiled.SQL,
+			WHERE r.collection_id = %d AND r.external_id = ANY($1) AND NOT r.deleted AND %s`,
+			ac.Collection.RecordsTable(), colID, compiled.SQL,
 		), args...)
 		if err != nil {
 			return nil, err
@@ -256,8 +257,8 @@ func (s *Service) fetchAuthorizedEdges(
 		extArr[i] = k.extID
 	}
 
-	args := []any{colArr, extArr}
-	nextArg := 3
+	args := []any{colArr, extArr, colIDs}
+	nextArg := 4
 
 	// Drive node authz strictly from the distinct endpoints in incident so PostgreSQL probes each
 	// collection's (collection_id, external_id) unique index in O(degree(frontier)) — never materializing
@@ -289,29 +290,28 @@ func (s *Service) fetchAuthorizedEdges(
 		args = append(args, provenances)
 		nextArg++
 	}
-	extraWhere := ""
-	if len(extraConds) > 0 {
-		extraWhere = " WHERE " + strings.Join(extraConds, " AND ")
-	}
-
-	// Use explicit JOIN + UNION instead of (col, ext) IN (SELECT unnest) OR (...) so PostgreSQL
-	// drives index scans on record_links PK / record_links_dst_idx in O(degree(frontier)).
+	// Use explicit JOIN + UNION and restrict opposite endpoints to authorized colIDs ($3) so PostgreSQL
+	// drives index scans on record_links PK / record_links_dst_idx without scanning unauthorized collections.
 	var incidentBranches []string
 	if dir == DirectionOut || dir == DirectionBoth {
+		outConds := append([]string{"l.dst_collection_id = ANY($3::int[])"}, extraConds...)
 		incidentBranches = append(incidentBranches, fmt.Sprintf(`
 			SELECT l.src_collection_id, l.src_external_id,
 			       l.dst_collection_id, l.dst_external_id,
 			       l.relation, l.weight, l.provenance, COALESCE(l.evidence, '{}'::jsonb) AS evidence
 			FROM f
-			JOIN public.record_links l ON l.src_collection_id = f.cid AND l.src_external_id = f.eid%s`, extraWhere))
+			JOIN public.record_links l ON l.src_collection_id = f.cid AND l.src_external_id = f.eid
+			WHERE %s`, strings.Join(outConds, " AND ")))
 	}
 	if dir == DirectionIn || dir == DirectionBoth {
+		inConds := append([]string{"l.src_collection_id = ANY($3::int[])"}, extraConds...)
 		incidentBranches = append(incidentBranches, fmt.Sprintf(`
 			SELECT l.src_collection_id, l.src_external_id,
 			       l.dst_collection_id, l.dst_external_id,
 			       l.relation, l.weight, l.provenance, COALESCE(l.evidence, '{}'::jsonb) AS evidence
 			FROM f
-			JOIN public.record_links l ON l.dst_collection_id = f.cid AND l.dst_external_id = f.eid%s`, extraWhere))
+			JOIN public.record_links l ON l.dst_collection_id = f.cid AND l.dst_external_id = f.eid
+			WHERE %s`, strings.Join(inConds, " AND ")))
 	}
 	args = append(args, wantLimit+1)
 
@@ -393,6 +393,97 @@ func (s *Service) fetchAuthorizedEdges(
 	return authEdges, capped, nil
 }
 
+// probeDirectEdge checks strictly for authorized direct edges between frontier and target
+// without being masked by the top-K weight cap during BFS expansion.
+// Precondition: every key in frontier and target has already passed batchAuthorizeNodes.
+func (s *Service) probeDirectEdge(
+	ctx context.Context,
+	authCols map[int]AuthorizedCollection,
+	frontier []nodeKey,
+	target nodeKey,
+	dir string,
+	relations, provenances []string,
+) (*authorizedEdge, error) {
+	if len(frontier) == 0 {
+		return nil, nil
+	}
+	colArr := make([]int, len(frontier))
+	extArr := make([]string, len(frontier))
+	for i, k := range frontier {
+		colArr[i] = k.colID
+		extArr[i] = k.extID
+	}
+	args := []any{colArr, extArr, target.colID, target.extID}
+	nextArg := 5
+	var extraConds []string
+	if len(relations) > 0 {
+		extraConds = append(extraConds, fmt.Sprintf("l.relation = ANY($%d)", nextArg))
+		args = append(args, relations)
+		nextArg++
+	}
+	if len(provenances) > 0 {
+		extraConds = append(extraConds, fmt.Sprintf("l.provenance = ANY($%d)", nextArg))
+		args = append(args, provenances)
+		nextArg++
+	}
+	extra := ""
+	if len(extraConds) > 0 {
+		extra = " AND " + strings.Join(extraConds, " AND ")
+	}
+	var branches []string
+	if dir == DirectionOut || dir == DirectionBoth {
+		branches = append(branches, fmt.Sprintf(`
+			SELECT l.src_collection_id, l.src_external_id,
+			       l.dst_collection_id, l.dst_external_id,
+			       l.relation, l.weight, l.provenance, COALESCE(l.evidence, '{}'::jsonb) AS evidence
+			FROM f
+			JOIN public.record_links l
+			  ON l.src_collection_id = f.cid AND l.src_external_id = f.eid
+			 AND l.dst_collection_id = $3 AND l.dst_external_id = $4%s`, extra))
+	}
+	if dir == DirectionIn || dir == DirectionBoth {
+		branches = append(branches, fmt.Sprintf(`
+			SELECT l.src_collection_id, l.src_external_id,
+			       l.dst_collection_id, l.dst_external_id,
+			       l.relation, l.weight, l.provenance, COALESCE(l.evidence, '{}'::jsonb) AS evidence
+			FROM f
+			JOIN public.record_links l
+			  ON l.dst_collection_id = f.cid AND l.dst_external_id = f.eid
+			 AND l.src_collection_id = $3 AND l.src_external_id = $4%s`, extra))
+	}
+	q := fmt.Sprintf(`
+		WITH f AS (
+			SELECT * FROM unnest($1::int[], $2::text[]) AS t(cid, eid)
+		),
+		direct AS (
+			%s
+		)
+		SELECT src_collection_id, src_external_id, dst_collection_id, dst_external_id,
+		       relation, weight, provenance, evidence
+		FROM direct
+		ORDER BY weight DESC, src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation
+		LIMIT 1`, strings.Join(branches, "\n\t\tUNION\n"))
+	var e rawEdge
+	var evBytes []byte
+	err := s.Store.Pool.QueryRow(ctx, q, args...).Scan(
+		&e.srcColID, &e.srcExt, &e.dstColID, &e.dstExt,
+		&e.rel, &e.weight, &e.prov, &evBytes,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(evBytes) > 0 && string(evBytes) != "{}" {
+		var ev map[string]string
+		if jerr := json.Unmarshal(evBytes, &ev); jerr == nil && len(ev) > 0 {
+			e.evidence = ev
+		}
+	}
+	return &authorizedEdge{edge: e}, nil
+}
+
 func toEdgeDTO(authCols map[int]AuthorizedCollection, e rawEdge, dir string) EdgeDTO {
 	return EdgeDTO{
 		SourceCollection: authCols[e.srcColID].Collection.Name,
@@ -458,7 +549,7 @@ func (s *Service) Neighbors(ctx context.Context, authCols map[int]AuthorizedColl
 		var other nodeKey
 		var otherND NodeDTO
 		var edgeDir string
-		if srcK == seedKey {
+		if srcK == seedKey && !(dstK == seedKey && dir == DirectionIn) {
 			other, otherND, edgeDir = dstK, ae.dstND, DirectionOut
 		} else {
 			other, otherND, edgeDir = srcK, ae.srcND, DirectionIn
@@ -531,6 +622,25 @@ func (s *Service) Path(ctx context.Context, authCols map[int]AuthorizedCollectio
 
 	found := false
 	for hop := 1; hop <= maxHops && len(frontier) > 0 && !found; hop++ {
+		// Probe direct frontier <-> target edges first so a low-weight direct edge from a high-degree hub
+		// is never dropped by the top-500 weight cap during BFS expansion.
+		if direct, derr := s.probeDirectEdge(ctx, authCols, frontier, dstKey, dir, req.Relations, req.Provenances); derr != nil {
+			return nil, derr
+		} else if direct != nil {
+			e := direct.edge
+			srcK := nodeKey{colID: e.srcColID, extID: e.srcExt}
+			dstK := nodeKey{colID: e.dstColID, extID: e.dstExt}
+			from := srcK
+			if dstK != dstKey {
+				from = dstK
+			}
+			visited[dstKey] = seedAuth[dstKey]
+			parent[dstKey] = parentLink{prev: from, edge: e}
+			cov.Eligible++
+			cov.Processed++
+			found = true
+			break
+		}
 		authEdges, capped, err := s.fetchAuthorizedEdges(ctx, authCols, frontier, dir, req.Relations, req.Provenances, DefaultPathMaxExpand)
 		if err != nil {
 			return nil, err

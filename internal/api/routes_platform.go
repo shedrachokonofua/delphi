@@ -305,6 +305,7 @@ type RecommendRequest struct {
 	TasteRubric         *string     `json:"taste_rubric,omitempty"`
 	JudgeProvider       string      `json:"judge_provider,omitempty" required:"false"`
 	ExcludeSeeds        bool        `json:"exclude_seeds,omitempty" required:"false"`
+	ExactCoverage       bool        `json:"exact_coverage,omitempty" required:"false" doc:"Compute exact eligible/unembedded coverage counts (defaults false to avoid full collection scans on large corpora)."`
 	Modalities          []string    `json:"modalities,omitempty" maxItems:"5"`
 }
 
@@ -1167,6 +1168,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			TasteRubric:         in.Body.TasteRubric,
 			JudgeProvider:       in.Body.JudgeProvider,
 			ExcludeSeeds:        in.Body.ExcludeSeeds,
+			ExactCoverage:       in.Body.ExactCoverage,
 			Modalities:          in.Body.Modalities,
 		})
 		if errors.Is(err, recommend.ErrBadRequest) {

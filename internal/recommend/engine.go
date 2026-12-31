@@ -41,6 +41,7 @@ type Request struct {
 	TasteRubric         *string // optional plain-English taste rubric scored by Judge!
 	JudgeProvider       string  // pinned/authorized provider (e.g. local_rerank | gemini_decision | typesafe_jev)
 	ExcludeSeeds        bool
+	ExactCoverage       bool // opt-in exact eligible/unembedded counts (skips full collection scans by default)
 }
 
 type Item struct {
@@ -377,49 +378,67 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		Processed: int64(len(cands)),
 		Capped:    nearCapped || len(cands) >= poolSize,
 	}
-	// Match coverage counts to the EXACT effective retrieval filter (MandatoryFilter AND Where AND Modalities).
-	effFilter := filter.Intersect(req.MandatoryFilter, rootFilter)
-	if eligCompiled, cerr := filter.CompilePredicateOnly(col, effFilter, "r", "r", 1); cerr != nil {
-		cov.AddDegradedLeg("coverage_count_failed")
+	if !req.ExactCoverage {
+		known := false
+		cov.CountsKnown = &known
+		cov.AddDegradedLeg("coverage_not_computed")
 	} else {
-		eligModSQL := ""
-		eligArgs := append([]any(nil), eligCompiled.Args...)
-		if len(req.Modalities) > 0 {
-			hasText := false
-			for _, m := range req.Modalities {
-				if m == "text" {
-					hasText = true
-					break
-				}
-			}
-			if hasText {
-				eligModSQL = fmt.Sprintf(" AND (cardinality(r.media_modalities) = 0 OR r.media_modalities && $%d)", len(eligArgs)+1)
-			} else {
-				eligModSQL = fmt.Sprintf(" AND r.media_modalities && $%d", len(eligArgs)+1)
-			}
-			eligArgs = append(eligArgs, req.Modalities)
-		}
-		if err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s r WHERE NOT r.deleted AND %s%s`, col.RecordsTable(), eligCompiled.SQL, eligModSQL), eligArgs...).Scan(&cov.Eligible); err != nil {
-			cov.AddDegradedLeg("coverage_count_failed")
-		} else if embCompiled, ecerr := filter.CompilePredicateOnly(col, effFilter, "r", "r", 2); ecerr != nil {
+		// Single-statement MVCC snapshot matching nearest.Find's effective filter (incl. valid_time_default='current').
+		eligCompiled, cerr := filter.CompileScoped(col, req.MandatoryFilter, rootFilter, nil, "", nil, "r", "r", 2)
+		if cerr != nil {
+			known := false
+			cov.CountsKnown = &known
 			cov.AddDegradedLeg("coverage_count_failed")
 		} else {
-			var embCount int64
+			eligModSQL := ""
 			embModSQL := ""
-			embArgs := append([]any{col.ActiveGeneration}, embCompiled.Args...)
+			args := append([]any{col.ActiveGeneration}, eligCompiled.Args...)
 			if len(req.Modalities) > 0 {
-				embModSQL = fmt.Sprintf(" AND b.modality = ANY($%d)", len(embArgs)+1)
-				embArgs = append(embArgs, req.Modalities)
+				hasText := false
+				for _, m := range req.Modalities {
+					if m == "text" {
+						hasText = true
+						break
+					}
+				}
+				pIdx := len(args) + 1
+				if hasText {
+					eligModSQL = fmt.Sprintf(" AND (cardinality(r.media_modalities) = 0 OR r.media_modalities && $%d)", pIdx)
+				} else {
+					eligModSQL = fmt.Sprintf(" AND r.media_modalities && $%d", pIdx)
+				}
+				embModSQL = fmt.Sprintf(" AND b.modality = ANY($%d)", pIdx)
+				args = append(args, req.Modalities)
 			}
-			if err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
-				SELECT count(DISTINCT b.record_id) FROM %s b JOIN %s r ON r.id = b.record_id
-				WHERE b.generation_id = $1 AND NOT r.deleted AND %s%s`, col.BitsTable(), col.RecordsTable(), embCompiled.SQL, embModSQL), embArgs...).Scan(&embCount); err != nil {
+			var embCount int64
+			q := fmt.Sprintf(`
+				WITH elig AS MATERIALIZED (
+					SELECT r.id
+					FROM %s r
+					WHERE r.collection_id = %d AND NOT r.deleted AND (%s)%s
+				),
+				emb AS (
+					SELECT DISTINCT b.record_id
+					FROM %s b
+					WHERE b.generation_id = $1%s
+				)
+				SELECT
+					(SELECT count(*) FROM elig),
+					(SELECT count(*) FROM elig e JOIN emb m ON m.record_id = e.id)`,
+				col.RecordsTable(), col.ID, eligCompiled.SQL, eligModSQL,
+				col.BitsTable(), embModSQL,
+			)
+			if err := e.Store.Pool.QueryRow(ctx, q, args...).Scan(&cov.Eligible, &embCount); err != nil {
+				known := false
+				cov.CountsKnown = &known
 				cov.AddDegradedLeg("coverage_count_failed")
 			} else {
+				known := true
+				cov.CountsKnown = &known
 				cov.Unembedded = max(0, cov.Eligible-embCount)
+				cov.Excluded = max(0, cov.Eligible-cov.Processed-cov.Unembedded)
 			}
 		}
-		cov.Excluded = max(0, cov.Eligible-cov.Processed-cov.Unembedded)
 	}
 	cov.Finalize()
 
