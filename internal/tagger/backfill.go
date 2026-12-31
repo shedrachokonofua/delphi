@@ -230,9 +230,9 @@ func (s *Service) DetectStale(ctx context.Context, col *db.Collection, mandatory
 	rows, err := s.Store.Pool.Query(ctx, fmt.Sprintf(`
 		SELECT r.external_id, r.epoch_seq, r.version, r.derived
 		FROM %s r
-		WHERE NOT r.deleted AND %s
-		ORDER BY r.id ASC
-		LIMIT $%d`, col.RecordsTable(), compiled.SQL, len(args)),
+		WHERE r.collection_id = %d AND NOT r.deleted AND %s
+		ORDER BY r.collection_id ASC, r.id ASC
+		LIMIT $%d`, col.RecordsTable(), col.ID, compiled.SQL, len(args)),
 		args...,
 	)
 	if err != nil {
@@ -560,9 +560,9 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 		rows, err := tx.Query(ctx, fmt.Sprintf(`
 			SELECT r.id, r.external_id, r.epoch_seq, r.version, r.write_seq, r.derived
 			FROM %s r
-			WHERE r.id > $1 AND NOT r.deleted AND %s
-			ORDER BY r.id ASC
-			LIMIT $2`, col.RecordsTable(), compiled.SQL), args...)
+			WHERE r.collection_id = %d AND r.id > $1 AND NOT r.deleted AND %s
+			ORDER BY r.collection_id ASC, r.id ASC
+			LIMIT $2`, col.RecordsTable(), col.ID, compiled.SQL), args...)
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			return failRun(err)

@@ -259,8 +259,9 @@ func (s *Service) fetchAuthorizedEdges(
 	args := []any{colArr, extArr}
 	nextArg := 3
 
-	// Build a single CTE of all authorized live nodes across readable collections.
-	// PostgreSQL pushes the join predicate onto each partition's (collection_id, external_id) unique index!
+	// Drive node authz strictly from the distinct endpoints in incident so PostgreSQL probes each
+	// collection's (collection_id, external_id) unique index in O(degree(frontier)) — never materializing
+	// or scanning all rows of records_cN when auth_nodes is referenced for both src and dst!
 	unionParts := make([]string, 0, len(colIDs))
 	for _, id := range colIDs {
 		ac := authCols[id]
@@ -272,39 +273,61 @@ func (s *Service) fetchAuthorizedEdges(
 		nextArg += len(compiled.Args)
 		unionParts = append(unionParts, fmt.Sprintf(`
 			SELECT %d AS col_id, r.external_id, r.title, r.version
-			FROM %s r
-			WHERE NOT r.deleted AND %s`, id, ac.Collection.RecordsTable(), compiled.SQL))
+			FROM needed_nodes n
+			JOIN %s r ON n.col_id = %d AND r.collection_id = %d AND r.external_id = n.ext_id AND NOT r.deleted AND %s`,
+			id, ac.Collection.RecordsTable(), id, id, compiled.SQL))
 	}
 
-	var dirParts []string
-	if dir == DirectionOut || dir == DirectionBoth {
-		dirParts = append(dirParts, "(l.src_collection_id, l.src_external_id) IN (SELECT * FROM unnest($1::int[], $2::text[]))")
-	}
-	if dir == DirectionIn || dir == DirectionBoth {
-		dirParts = append(dirParts, "(l.dst_collection_id, l.dst_external_id) IN (SELECT * FROM unnest($1::int[], $2::text[]))")
-	}
-	conds := []string{"(" + strings.Join(dirParts, " OR ") + ")"}
+	var extraConds []string
 	if len(relations) > 0 {
-		conds = append(conds, fmt.Sprintf("l.relation = ANY($%d)", nextArg))
+		extraConds = append(extraConds, fmt.Sprintf("l.relation = ANY($%d)", nextArg))
 		args = append(args, relations)
 		nextArg++
 	}
 	if len(provenances) > 0 {
-		conds = append(conds, fmt.Sprintf("l.provenance = ANY($%d)", nextArg))
+		extraConds = append(extraConds, fmt.Sprintf("l.provenance = ANY($%d)", nextArg))
 		args = append(args, provenances)
 		nextArg++
+	}
+	extraWhere := ""
+	if len(extraConds) > 0 {
+		extraWhere = " WHERE " + strings.Join(extraConds, " AND ")
+	}
+
+	// Use explicit JOIN + UNION instead of (col, ext) IN (SELECT unnest) OR (...) so PostgreSQL
+	// drives index scans on record_links PK / record_links_dst_idx in O(degree(frontier)).
+	var incidentBranches []string
+	if dir == DirectionOut || dir == DirectionBoth {
+		incidentBranches = append(incidentBranches, fmt.Sprintf(`
+			SELECT l.src_collection_id, l.src_external_id,
+			       l.dst_collection_id, l.dst_external_id,
+			       l.relation, l.weight, l.provenance, COALESCE(l.evidence, '{}'::jsonb) AS evidence
+			FROM f
+			JOIN public.record_links l ON l.src_collection_id = f.cid AND l.src_external_id = f.eid%s`, extraWhere))
+	}
+	if dir == DirectionIn || dir == DirectionBoth {
+		incidentBranches = append(incidentBranches, fmt.Sprintf(`
+			SELECT l.src_collection_id, l.src_external_id,
+			       l.dst_collection_id, l.dst_external_id,
+			       l.relation, l.weight, l.provenance, COALESCE(l.evidence, '{}'::jsonb) AS evidence
+			FROM f
+			JOIN public.record_links l ON l.dst_collection_id = f.cid AND l.dst_external_id = f.eid%s`, extraWhere))
 	}
 	args = append(args, wantLimit+1)
 
 	q := fmt.Sprintf(`
-		WITH incident AS MATERIALIZED (
-			SELECT l.src_collection_id, l.src_external_id,
-			       l.dst_collection_id, l.dst_external_id,
-			       l.relation, l.weight, l.provenance, COALESCE(l.evidence, '{}'::jsonb) AS evidence
-			FROM public.record_links l
-			WHERE %s
+		WITH f AS (
+			SELECT * FROM unnest($1::int[], $2::text[]) AS t(cid, eid)
 		),
-		auth_nodes AS (
+		incident AS MATERIALIZED (
+			%s
+		),
+		needed_nodes AS (
+			SELECT src_collection_id AS col_id, src_external_id AS ext_id FROM incident
+			UNION
+			SELECT dst_collection_id AS col_id, dst_external_id AS ext_id FROM incident
+		),
+		auth_nodes AS MATERIALIZED (
 			%s
 		)
 		SELECT i.src_collection_id, i.src_external_id, s.title, s.version,
@@ -315,7 +338,7 @@ func (s *Service) fetchAuthorizedEdges(
 		JOIN auth_nodes d ON d.col_id = i.dst_collection_id AND d.external_id = i.dst_external_id
 		ORDER BY i.weight DESC, i.src_collection_id, i.src_external_id, i.dst_collection_id, i.dst_external_id, i.relation
 		LIMIT $%d`,
-		strings.Join(conds, " AND "),
+		strings.Join(incidentBranches, "\n\t\t\tUNION\n"),
 		strings.Join(unionParts, "\n\t\t\tUNION ALL\n"),
 		nextArg,
 	)
