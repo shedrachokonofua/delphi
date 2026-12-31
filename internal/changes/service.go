@@ -29,6 +29,7 @@ var validEventKinds = map[string]bool{
 
 // EventDTO is an OpenAPI 3.0.3-safe change event (64-bit seq/version/write_seq encoded as decimal strings).
 type EventDTO struct {
+	Cursor         string    `json:"cursor"`
 	Seq            string    `json:"seq"`
 	EventKind      string    `json:"event_kind" enum:"upsert,delete,semantic_ready,derived_updated,rubric_invalidated"`
 	ExternalID     string    `json:"external_id,omitempty"`
@@ -152,7 +153,7 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 		args = []any{col.ID, afterSeq, fetchLimit}
 		if len(kinds) > 0 {
 			q = `
-				SELECT txid::text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
+				SELECT txid::text AS txid_text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
 				FROM public.change_events
 				WHERE collection_id = $1 AND seq > $2 AND txid < pg_snapshot_xmin(pg_current_snapshot()) AND event_kind = ANY($4)
 				ORDER BY txid ASC, seq ASC
@@ -160,7 +161,7 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 			args = append(args, kinds)
 		} else {
 			q = `
-				SELECT txid::text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
+				SELECT txid::text AS txid_text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
 				FROM public.change_events
 				WHERE collection_id = $1 AND seq > $2 AND txid < pg_snapshot_xmin(pg_current_snapshot())
 				ORDER BY txid ASC, seq ASC
@@ -170,7 +171,7 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 		args = []any{col.ID, afterTxid, afterSeq, fetchLimit}
 		if len(kinds) > 0 {
 			q = `
-				SELECT txid::text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
+				SELECT txid::text AS txid_text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
 				FROM public.change_events
 				WHERE collection_id = $1 AND (txid, seq) > ($2::xid8, $3::bigint)
 				  AND txid < pg_snapshot_xmin(pg_current_snapshot()) AND event_kind = ANY($5)
@@ -179,7 +180,7 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 			args = append(args, kinds)
 		} else {
 			q = `
-				SELECT txid::text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
+				SELECT txid::text AS txid_text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
 				FROM public.change_events
 				WHERE collection_id = $1 AND (txid, seq) > ($2::xid8, $3::bigint)
 				  AND txid < pg_snapshot_xmin(pg_current_snapshot())
@@ -226,30 +227,38 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 		nextCursor = last.txid + ":" + strconv.FormatInt(last.ev.Seq, 10)
 	}
 
-	var allowedExt map[string]bool
+	type revKey struct {
+		extID string
+		ver   int64
+	}
+	var allowedRev map[revKey]bool
 	if req.MandatoryFilter != nil && len(raw) > 0 {
-		extSet := make(map[string]struct{}, len(raw))
+		revSet := make(map[revKey]struct{}, len(raw))
 		extIDs := make([]string, 0, len(raw))
+		vers := make([]int64, 0, len(raw))
 		for _, r := range raw {
 			if r.ev.EventKind == db.ChangeEventDelete || r.ev.ExternalID == "" {
 				continue
 			}
-			if _, ok := extSet[r.ev.ExternalID]; !ok {
-				extSet[r.ev.ExternalID] = struct{}{}
-				extIDs = append(extIDs, r.ev.ExternalID)
+			rk := revKey{extID: r.ev.ExternalID, ver: r.ev.RecordVersion}
+			if _, ok := revSet[rk]; !ok {
+				revSet[rk] = struct{}{}
+				extIDs = append(extIDs, rk.extID)
+				vers = append(vers, rk.ver)
 			}
 		}
-		allowedExt = make(map[string]bool, len(extIDs))
+		allowedRev = make(map[revKey]bool, len(extIDs))
 		if len(extIDs) > 0 {
-			compiled, cerr := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 2)
+			compiled, cerr := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 3)
 			if cerr != nil {
 				return nil, cerr
 			}
-			qArgs := append([]any{extIDs}, compiled.Args...)
+			qArgs := append([]any{extIDs, vers}, compiled.Args...)
 			arows, aerr := s.Store.Pool.Query(ctx, fmt.Sprintf(`
-				SELECT r.external_id
+				SELECT r.external_id, r.version
 				FROM %s r
-				WHERE r.external_id = ANY($1) AND NOT r.deleted AND %s`,
+				WHERE (r.external_id, r.version) IN (SELECT * FROM unnest($1::text[], $2::bigint[]))
+				  AND NOT r.deleted AND %s`,
 				col.RecordsTable(), compiled.SQL,
 			), qArgs...)
 			if aerr != nil {
@@ -257,11 +266,12 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 			}
 			for arows.Next() {
 				var eid string
-				if err := arows.Scan(&eid); err != nil {
+				var ver int64
+				if err := arows.Scan(&eid, &ver); err != nil {
 					arows.Close()
 					return nil, err
 				}
-				allowedExt[eid] = true
+				allowedRev[revKey{extID: eid, ver: ver}] = true
 			}
 			arows.Close()
 			if err := arows.Err(); err != nil {
@@ -273,9 +283,11 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 	eventsOut := make([]EventDTO, 0, len(raw))
 	for _, r := range raw {
 		ev := r.ev
+		evCursor := r.txid + ":" + strconv.FormatInt(ev.Seq, 10)
 		if req.MandatoryFilter != nil {
 			if ev.EventKind == db.ChangeEventDelete {
 				eventsOut = append(eventsOut, EventDTO{
+					Cursor:     evCursor,
 					Seq:        strconv.FormatInt(ev.Seq, 10),
 					EventKind:  ev.EventKind,
 					Redacted:   true,
@@ -283,11 +295,14 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 				})
 				continue
 			}
-			if !allowedExt[ev.ExternalID] {
+			// Require BOTH current scope match AND exact record_version match so a tenant taking over
+			// an external_id never observes a previous tenant's historical upserts or derived updates.
+			if !allowedRev[revKey{extID: ev.ExternalID, ver: ev.RecordVersion}] {
 				continue
 			}
 		}
 		eventsOut = append(eventsOut, EventDTO{
+			Cursor:         evCursor,
 			Seq:            strconv.FormatInt(ev.Seq, 10),
 			EventKind:      ev.EventKind,
 			ExternalID:     ev.ExternalID,

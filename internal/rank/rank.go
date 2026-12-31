@@ -209,6 +209,8 @@ func (e *Engine) Rank(ctx context.Context, req Request) (*Result, error) {
 	if deadlineMs > MaxDeadlineMs {
 		deadlineMs = MaxDeadlineMs
 	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(deadlineMs)*time.Millisecond)
+	defer cancel()
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = 32000
@@ -282,14 +284,19 @@ func (e *Engine) Rank(ctx context.Context, req Request) (*Result, error) {
 			continue
 		}
 		// Prepare bounded image attachment if supplied (SSRF-safe for URI; pixel-bomb guarded for base64).
+		// Count attempted fetches against MaxImagesPerReq and honor the request-wide deadline.
 		if c.ImageBase64 != "" || c.ImageURI != "" {
-			if imagesUsed >= MaxImagesPerReq {
+			if ctx.Err() != nil {
+				cov.AddDegradedLeg("image_fetch_timeout")
+			} else if imagesUsed >= MaxImagesPerReq {
 				cov.AddDegradedLeg("image_budget_exceeded")
-			} else if imgURI, err := e.loadCandidateImage(ctx, c, egressPolicy); err == nil && imgURI != "" {
-				w.imageDataURI = imgURI
+			} else {
 				imagesUsed++
-			} else if err != nil {
-				cov.AddDegradedLeg("image_load_failed")
+				if imgURI, err := e.loadCandidateImage(ctx, c, egressPolicy); err == nil && imgURI != "" {
+					w.imageDataURI = imgURI
+				} else if err != nil {
+					cov.AddDegradedLeg("image_load_failed")
+				}
 			}
 		}
 		eligibleIdxs = append(eligibleIdxs, i)

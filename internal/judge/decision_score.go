@@ -71,6 +71,14 @@ func decisionTransport() http.RoundTripper {
 // scores, and splits the rest into parallel requests. Either every request succeeds or Score fails: a ranking that
 // mixes scored and unscored candidates would bury the unscored ones.
 func (j *LiteLLMDecisionJudge) Score(ctx context.Context, req ScoreRequest) (*ScoreResponse, error) {
+	if req.QueryImageDataURI != "" {
+		return nil, fmt.Errorf("%s: multimodal image query scoring is not supported on text-only /v1/decisions endpoint", j.ProviderName)
+	}
+	for _, c := range req.Candidates {
+		if c.ImageDataURI != "" {
+			return nil, fmt.Errorf("%s: multimodal image scoring is not supported on text-only /v1/decisions endpoint", j.ProviderName)
+		}
+	}
 	start := time.Now()
 	budgeted := j.withinBudget(req)
 	scores := make(map[string]ScoreItem, len(budgeted))

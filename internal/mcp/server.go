@@ -220,6 +220,13 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 
 		// Federated multi-collection mode when Collections has >=2 entries
 		if len(in.Collections) > 1 {
+			if len(in.QueryMedia) > 0 || len(in.Modalities) > 0 || len(in.Facets) > 0 ||
+				in.GroupBy != nil || len(in.Sort) > 0 || len(in.Filters) > 0 ||
+				in.GraphHops > 0 || in.ExpandNeighbors > 0 || in.MMRDiversity > 0 ||
+				in.MaxPerSource > 0 || in.TypoTolerance || in.Prefix || in.Stance ||
+				in.IncludeMedia || (in.Mode != "" && in.Mode != "hybrid") {
+				return nil, nil, fmt.Errorf("federated search (multiple collections) does not yet support query_media, modalities, facets, group_by, sort, filters, mode, graph_hops, expand_neighbors, mmr_diversity, max_per_source, typo_tolerance, prefix, stance, or include_media")
+			}
 			var targets []search.FederatedTarget
 			for _, cname := range in.Collections {
 				col, err := store.GetCollection(ctx, cname)

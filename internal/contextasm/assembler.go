@@ -211,6 +211,20 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 		if err != nil {
 			return nil, err
 		}
+		// Guard against concurrent passage-set replacement between center lookup and window query.
+		hasCenter := false
+		for _, ch := range chunks {
+			if ch.IsCenter {
+				hasCenter = true
+				break
+			}
+		}
+		if !hasCenter {
+			miss := chunkID
+			baseRes.Status = StatusMissingPassage
+			baseRes.MissingChunkID = &miss
+			return baseRes, nil
+		}
 	}
 
 	// 3. Cycle-safe parent chain traversal via single WITH RECURSIVE query (nearest parent first, reversed to root->parent)

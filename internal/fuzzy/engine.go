@@ -78,6 +78,8 @@ type ResolvedFilter struct {
 	MatchByExternalID    map[string]RecordFieldMatch
 	ResolvedCanonicalIDs []string
 	CandidateCount       int
+	Limit                int
+	Truncated            bool
 	TopSimilarity        float64
 	FallbackUsed         string
 	TimingMs             int
@@ -415,6 +417,7 @@ func (e *Engine) ResolveFilter(
 	canonMatches := map[string]RecordFieldMatch{}
 	candCount := 0
 	topSim := 0.0
+	truncated := false
 
 	aliasSQL := fmt.Sprintf(`
 		SELECT a.canonical_id, a.raw_alias, (%s) AS sim, (%s) AS mtype
@@ -425,17 +428,23 @@ func (e *Engine) ResolveFilter(
 		  AND (%s) >= %s
 		ORDER BY sim DESC, a.canonical_id ASC
 		LIMIT %d`,
-		aliasScore, aliasType, pColID, pFieldA, aliasWhere, aliasScore, aliasThreshP, maxCand,
+		aliasScore, aliasType, pColID, pFieldA, aliasWhere, aliasScore, aliasThreshP, maxCand+1,
 	)
 	aRows, err := tx.Query(ctx, aliasSQL, aliasArgs...)
 	if err != nil {
 		e.Metrics.ObserveFuzzy(metricOp, mode, fallback, "error", 0, 0, time.Since(t0))
 		return nil, fmt.Errorf("query field_entity_aliases: %w", err)
 	}
+	aliasSeen := 0
 	for aRows.Next() {
 		var cid, rawVal, mtype string
 		var sim float64
 		if err := aRows.Scan(&cid, &rawVal, &sim, &mtype); err == nil {
+			aliasSeen++
+			if aliasSeen > maxCand {
+				truncated = true
+				break
+			}
 			candCount++
 			if sim > topSim {
 				topSim = sim
@@ -481,18 +490,24 @@ func (e *Engine) ResolveFilter(
 		LIMIT %d`,
 		termScore, termType,
 		col.FieldTermsTable(), col.RecordsTable(),
-		pFieldT, compiled.SQL, termWhere, termScore, termThreshP, maxCand,
+		pFieldT, compiled.SQL, termWhere, termScore, termThreshP, maxCand+1,
 	)
 	tRows, err := tx.Query(ctx, termSQL, tArgs...)
 	if err != nil {
 		e.Metrics.ObserveFuzzy(metricOp, mode, fallback, "error", 0, 0, time.Since(t0))
 		return nil, fmt.Errorf("query record_field_terms: %w", err)
 	}
+	termSeen := 0
 	for tRows.Next() {
 		var recID int64
 		var extID, rawVal, cid, mtype string
 		var sim float64
 		if err := tRows.Scan(&recID, &extID, &rawVal, &cid, &sim, &mtype); err == nil {
+			termSeen++
+			if termSeen > maxCand {
+				truncated = true
+				break
+			}
 			candCount++
 			if sim > topSim {
 				topSim = sim
@@ -539,14 +554,20 @@ func (e *Engine) ResolveFilter(
 				  AND NOT r.deleted
 				  AND (%s)
 				LIMIT %d`,
-				col.FieldTermsTable(), col.RecordsTable(), compiledExp.SQL, maxCand*4,
+				col.FieldTermsTable(), col.RecordsTable(), compiledExp.SQL, maxCand*4+1,
 			)
 			expArgs := append([]any{spec.Field, canonIDs}, compiledExp.Args...)
 			if eRows, qerr := tx.Query(ctx, expSQL, expArgs...); qerr == nil {
+				expSeen := 0
 				for eRows.Next() {
 					var recID int64
 					var extID, cid string
 					if eRows.Scan(&recID, &extID, &cid) == nil {
+						expSeen++
+						if expSeen > maxCand*4 {
+							truncated = true
+							break
+						}
 						extByRec[recID] = extID
 						cm := canonMatches[cid]
 						if _, exists := matchByRec[recID]; !exists {
@@ -580,15 +601,21 @@ func (e *Engine) ResolveFilter(
 					  AND (%s) = ANY($1::text[])
 					  AND (%s)
 					LIMIT %d`,
-					cfExpr, col.RecordsTable(), cfExpr, compiledCF.SQL, maxCand*4,
+					cfExpr, col.RecordsTable(), cfExpr, compiledCF.SQL, maxCand*4+1,
 				)
 				allArgs := append([]any{canonIDs}, cfArgs...)
 				allArgs = append(allArgs, compiledCF.Args...)
 				if cRows, qerr := tx.Query(ctx, cfSQL, allArgs...); qerr == nil {
+					cfSeen := 0
 					for cRows.Next() {
 						var recID int64
 						var extID, cid string
 						if cRows.Scan(&recID, &extID, &cid) == nil {
+							cfSeen++
+							if cfSeen > maxCand*4 {
+								truncated = true
+								break
+							}
 							extByRec[recID] = extID
 							cm := canonMatches[cid]
 							if _, exists := matchByRec[recID]; !exists {
@@ -689,6 +716,8 @@ func (e *Engine) ResolveFilter(
 		MatchByExternalID:    matchByExt,
 		ResolvedCanonicalIDs: canonIDs,
 		CandidateCount:       candCount,
+		Limit:                maxCand,
+		Truncated:            truncated,
 		TopSimilarity:        topSim,
 		FallbackUsed:         fallback,
 		TimingMs:             int(dur.Milliseconds()),

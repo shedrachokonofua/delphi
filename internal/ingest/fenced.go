@@ -84,6 +84,15 @@ func (s *Service) insertTombstoneIfAbsent(ctx context.Context, col *db.Collectio
 	if tag.RowsAffected() == 0 {
 		return nil, false, nil
 	}
+	if _, err := db.AppendChangeEventTx(ctx, tx, db.ChangeEvent{
+		CollectionID:   col.ID,
+		ExternalID:     externalID,
+		EventKind:      db.ChangeEventDelete,
+		RecordVersion:  version,
+		RecordWriteSeq: writeSeq,
+	}); err != nil {
+		return nil, false, fmt.Errorf("append tombstone change event: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, false, err
 	}

@@ -695,11 +695,23 @@ func (s *Service) Subgraph(ctx context.Context, authCols map[int]AuthorizedColle
 			if edgeSeen[ek] {
 				continue
 			}
+			if len(edges) >= maxEdges {
+				cov.Capped = true
+				continue
+			}
+			// Check node budget before admitting endpoints so dropped edges cannot leave disconnected nodes.
+			needNodes := 0
 			if _, has := nodeMap[srcK]; !has {
-				if len(nodes) >= maxNodes {
-					cov.Capped = true
-					continue
-				}
+				needNodes++
+			}
+			if _, has := nodeMap[dstK]; !has && dstK != srcK {
+				needNodes++
+			}
+			if len(nodes)+needNodes > maxNodes {
+				cov.Capped = true
+				continue
+			}
+			if _, has := nodeMap[srcK]; !has {
 				nodeMap[srcK] = ae.srcND
 				nodes = append(nodes, ae.srcND)
 				nextFrontier = append(nextFrontier, srcK)
@@ -707,24 +719,19 @@ func (s *Service) Subgraph(ctx context.Context, authCols map[int]AuthorizedColle
 				cov.Processed++
 			}
 			if _, has := nodeMap[dstK]; !has {
-				if len(nodes) >= maxNodes {
-					cov.Capped = true
-					continue
-				}
 				nodeMap[dstK] = ae.dstND
 				nodes = append(nodes, ae.dstND)
 				nextFrontier = append(nextFrontier, dstK)
 				cov.Eligible++
 				cov.Processed++
 			}
-			if len(edges) >= maxEdges {
-				cov.Capped = true
-				continue
-			}
 			edgeSeen[ek] = true
 			edges = append(edges, toEdgeDTO(authCols, e, ""))
 		}
 		frontier = nextFrontier
+		if d+1 < depth && len(frontier) > 0 && len(edges) >= maxEdges {
+			cov.Capped = true
+		}
 	}
 	cov.Finalize()
 

@@ -1013,7 +1013,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	}
 
 	validRows, err := pubTx.Query(ctx, fmt.Sprintf(`
-		SELECT j.id, r.current_set_id
+		SELECT j.id, r.current_set_id, g.status
 		FROM jobs j
 		JOIN %s r ON r.id = j.record_id
 		JOIN embedding_generations g ON g.id = j.generation_id
@@ -1028,15 +1028,18 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 		return true, err
 	}
 	validSetByJob := make(map[int64]int64, len(liveJobs))
+	genStatusByJob := make(map[int64]string, len(liveJobs))
 	for validRows.Next() {
 		var jid int64
 		var cset *int64
-		if err := validRows.Scan(&jid, &cset); err != nil {
+		var gstatus string
+		if err := validRows.Scan(&jid, &cset, &gstatus); err != nil {
 			validRows.Close()
 			return true, err
 		}
 		if cset != nil {
 			validSetByJob[jid] = *cset
+			genStatusByJob[jid] = gstatus
 		}
 	}
 	if err := validRows.Err(); err != nil {
@@ -1096,9 +1099,11 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 			batch.Queue(insertVecSQL, genID, pp.id, pp.inputHash, hv)
 			publishedPassage[pp.id] = struct{}{}
 		}
-		if _, seen := publishedRecSeen[rm.id]; !seen {
-			publishedRecSeen[rm.id] = struct{}{}
-			publishedRecs = append(publishedRecs, rm)
+		if genStatusByJob[lj.job.id] == "active" {
+			if _, seen := publishedRecSeen[rm.id]; !seen {
+				publishedRecSeen[rm.id] = struct{}{}
+				publishedRecs = append(publishedRecs, rm)
+			}
 		}
 	}
 
@@ -1351,12 +1356,12 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 	recTable := fmt.Sprintf("records_c%d", job.collectionID)
 	var title, body *string
 	var deleted bool
-	var recVer int64
+	var recEpoch, recVer int64
 	var existingSource string
 	if err := w.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
-		SELECT title, body, deleted, version, COALESCE(derived->$2->>'source', 'auto')
+		SELECT title, body, deleted, epoch_seq, version, COALESCE(derived->$2->>'source', 'auto')
 		FROM %s WHERE id = $1`, recTable), *job.recordID, tg.Name).
-		Scan(&title, &body, &deleted, &recVer, &existingSource); err != nil {
+		Scan(&title, &body, &deleted, &recEpoch, &recVer, &existingSource); err != nil {
 		return err
 	}
 	if deleted {
@@ -1388,6 +1393,7 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 			"confidence":     res.Confidence,
 			"model_rev":      res.ModelRev,
 			"rubric_rev":     tg.RubricRev,
+			"source_epoch":   recEpoch,
 			"source_version": recVer,
 			"source":         "auto",
 		},
@@ -1398,29 +1404,29 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 	}
 	defer pubTx.Rollback(ctx)
 
-	var valid bool
-	_ = pubTx.QueryRow(ctx, fmt.Sprintf(`
-		SELECT EXISTS (
-			SELECT 1 FROM jobs j JOIN %s r ON r.id = j.record_id
-			WHERE j.id = $1 AND j.lease_token = $2 AND r.epoch_seq = j.epoch_seq AND r.version = j.record_version AND NOT r.deleted
-		)`, recTable), job.id, job.leaseToken).Scan(&valid)
-	if !valid {
-		_, _ = pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
-		_ = pubTx.Commit(ctx)
-		return nil
-	}
+	// Hold row locks on BOTH the leased job and the target record through publication so
+	// concurrent updates or lease revocations can never slip in between check and UPDATE.
 	var colName, extID string
-	var writeSeq int64
-	updateErr := pubTx.QueryRow(ctx, fmt.Sprintf(`
-		UPDATE %s r
-		SET derived = derived || $2::jsonb, updated_at = now()
-		FROM collections c
-		WHERE r.id = $1 AND c.id = r.collection_id
-		  AND COALESCE(r.derived->$3->>'source', 'auto') <> 'manual'
-		RETURNING c.name, r.external_id, r.write_seq`, recTable), *job.recordID, derivedEntry, tg.Name).
-		Scan(&colName, &extID, &writeSeq)
-	if errors.Is(updateErr, pgx.ErrNoRows) {
-		// Race guard: manual override landed while model call was in flight -> preserve it!
+	var writeSeq, activeGen int64
+	var curSource string
+	lockErr := pubTx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT c.name, r.external_id, r.write_seq, COALESCE(c.active_generation, 0), COALESCE(r.derived->$3->>'source', 'auto')
+		FROM jobs j
+		JOIN %s r ON r.id = j.record_id
+		JOIN collections c ON c.id = r.collection_id
+		WHERE j.id = $1 AND j.lease_token = $2
+		  AND r.epoch_seq = j.epoch_seq AND r.version = j.record_version AND NOT r.deleted
+		FOR UPDATE OF j, r`, recTable), job.id, job.leaseToken, tg.Name).
+		Scan(&colName, &extID, &writeSeq, &activeGen, &curSource)
+	if errors.Is(lockErr, pgx.ErrNoRows) {
+		// Stale version or revoked lease: drop only if we still own this exact lease token.
+		_, _ = pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		return pubTx.Commit(ctx)
+	}
+	if lockErr != nil {
+		return lockErr
+	}
+	if curSource == "manual" {
 		if _, err := pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken); err != nil {
 			return err
 		}
@@ -1429,8 +1435,12 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 		}
 		return pubTx.Commit(ctx)
 	}
-	if updateErr != nil {
-		return updateErr
+	if _, err := pubTx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET derived = derived || $2::jsonb, updated_at = now() WHERE id = $1`, recTable), *job.recordID, derivedEntry); err != nil {
+		return err
+	}
+	var semanticReady bool
+	if activeGen > 0 {
+		_ = pubTx.QueryRow(ctx, fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM passage_bits_g%d WHERE record_id = $1)`, activeGen), *job.recordID).Scan(&semanticReady)
 	}
 	if _, err := db.AppendChangeEventTx(ctx, pubTx, db.ChangeEvent{
 		CollectionID:   job.collectionID,
@@ -1460,7 +1470,7 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 			Version:       recVer,
 			WriteSeq:      writeSeq,
 			Deleted:       false,
-			SemanticReady: true,
+			SemanticReady: semanticReady,
 			DerivedKey:    tg.Name,
 			RubricRev:     tg.RubricRev,
 		})

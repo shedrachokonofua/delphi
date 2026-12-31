@@ -556,10 +556,15 @@ func (e *Executor) evalFuzzyMacro(ctx context.Context, m SearchMacro) ([]ScoredR
 		}
 		return out[i].ExternalID < out[j].ExternalID
 	})
-	cov.Eligible = int64(res.CandidateCount)
+	cov.Eligible = int64(len(out))
 	cov.Processed = int64(len(out))
+	cov.Limit = res.Limit
+	cov.Capped = res.Truncated
 	if res.FallbackUsed != "" {
 		cov.AddDegradedLeg("fuzzy_fallback:" + res.FallbackUsed)
+	}
+	if res.Truncated {
+		cov.AddDegradedLeg("fuzzy_candidate_limit")
 	}
 	cov.Finalize()
 	return out, cov, nil

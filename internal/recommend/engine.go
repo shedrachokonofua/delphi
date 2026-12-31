@@ -214,7 +214,7 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 	if err != nil {
 		return nil, err
 	}
-	nearCapped := len(near) >= 480
+	nearCapped := len(near) >= 480 || len(near) > poolSize*2
 	// Keep each record's closest passage.
 	near = near[:min(poolSize*2, len(near))]
 	cosines := make(map[int64]float64, len(near)) // by record
@@ -377,14 +377,27 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		Processed: int64(len(cands)),
 		Capped:    nearCapped || len(cands) >= poolSize,
 	}
-	if eligCompiled, cerr := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 1); cerr == nil {
-		_ = e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s r WHERE NOT r.deleted AND (%s)`, col.RecordsTable(), eligCompiled.SQL), eligCompiled.Args...).Scan(&cov.Eligible)
-		if embCompiled, ecerr := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 2); ecerr == nil {
+	// Match coverage counts to the EXACT effective retrieval filter (MandatoryFilter AND Where AND Modalities).
+	effFilter := filter.Intersect(req.MandatoryFilter, rootFilter)
+	if eligCompiled, cerr := filter.CompilePredicateOnly(col, effFilter, "r", "r", 1); cerr == nil {
+		eligModSQL := ""
+		eligArgs := append([]any(nil), eligCompiled.Args...)
+		if len(req.Modalities) > 0 {
+			eligModSQL = fmt.Sprintf(" AND r.media_modalities && $%d", len(eligArgs)+1)
+			eligArgs = append(eligArgs, req.Modalities)
+		}
+		_ = e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s r WHERE NOT r.deleted AND %s%s`, col.RecordsTable(), eligCompiled.SQL, eligModSQL), eligArgs...).Scan(&cov.Eligible)
+		if embCompiled, ecerr := filter.CompilePredicateOnly(col, effFilter, "r", "r", 2); ecerr == nil {
 			var embCount int64
+			embModSQL := ""
 			embArgs := append([]any{col.ActiveGeneration}, embCompiled.Args...)
+			if len(req.Modalities) > 0 {
+				embModSQL = fmt.Sprintf(" AND b.modality = ANY($%d)", len(embArgs)+1)
+				embArgs = append(embArgs, req.Modalities)
+			}
 			if err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
 				SELECT count(DISTINCT b.record_id) FROM %s b JOIN %s r ON r.id = b.record_id
-				WHERE b.generation_id = $1 AND NOT r.deleted AND (%s)`, col.BitsTable(), col.RecordsTable(), embCompiled.SQL), embArgs...).Scan(&embCount); err == nil {
+				WHERE b.generation_id = $1 AND NOT r.deleted AND %s%s`, col.BitsTable(), col.RecordsTable(), embCompiled.SQL, embModSQL), embArgs...).Scan(&embCount); err == nil {
 				cov.Unembedded = max(0, cov.Eligible-embCount)
 			}
 		}

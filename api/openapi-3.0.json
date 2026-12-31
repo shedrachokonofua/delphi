@@ -1297,6 +1297,9 @@
       "EventDTO": {
         "additionalProperties": false,
         "properties": {
+          "cursor": {
+            "type": "string"
+          },
           "derived_key": {
             "type": "string"
           },
@@ -1334,6 +1337,7 @@
           }
         },
         "required": [
+          "cursor",
           "seq",
           "event_kind",
           "occurred_at"

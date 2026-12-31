@@ -1,6 +1,7 @@
 package tagger
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -89,7 +90,7 @@ func NewService(store *db.Store) *Service {
 
 // IsEntryStale reports whether a record's derived[tg.Name] entry requires reclassification.
 // Manual human overrides (source == "manual") are NEVER considered stale and are never overwritten.
-func IsEntryStale(entry map[string]any, tg db.AutoTaggerConfig, recVersion int64, expectedModelRev string) (bool, string) {
+func IsEntryStale(entry map[string]any, tg db.AutoTaggerConfig, recEpoch, recVersion int64, expectedModelRev string) (bool, string) {
 	if entry == nil {
 		return true, "missing"
 	}
@@ -98,6 +99,11 @@ func IsEntryStale(entry map[string]any, tg db.AutoTaggerConfig, recVersion int64
 	}
 	if curRubric, _ := entry["rubric_rev"].(string); curRubric != tg.RubricRev {
 		return true, "rubric_rev_mismatch"
+	}
+	if recEpoch > 0 {
+		if se, ok := asInt64(entry["source_epoch"]); !ok || se != recEpoch {
+			return true, "source_epoch_stale"
+		}
 	}
 	if sv, ok := asInt64(entry["source_version"]); !ok || sv < recVersion {
 		return true, "source_version_stale"
@@ -108,6 +114,17 @@ func IsEntryStale(entry map[string]any, tg db.AutoTaggerConfig, recVersion int64
 		}
 	}
 	return false, "fresh"
+}
+
+func decodeDerived(raw []byte) map[string]map[string]any {
+	if len(raw) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // preserve full 64-bit bigint source_version / source_epoch precision
+	var out map[string]map[string]any
+	_ = dec.Decode(&out)
+	return out
 }
 
 func asInt64(v any) (int64, bool) {
@@ -205,7 +222,7 @@ func (s *Service) DetectStale(ctx context.Context, col *db.Collection, mandatory
 	args := append([]any(nil), compiled.Args...)
 	args = append(args, limit)
 	rows, err := s.Store.Pool.Query(ctx, fmt.Sprintf(`
-		SELECT r.external_id, r.version, r.derived
+		SELECT r.external_id, r.epoch_seq, r.version, r.derived
 		FROM %s r
 		WHERE NOT r.deleted AND %s
 		ORDER BY r.id ASC
@@ -221,23 +238,20 @@ func (s *Service) DetectStale(ctx context.Context, col *db.Collection, mandatory
 	var scanned int64
 	for rows.Next() {
 		var ext string
-		var ver int64
+		var epoch, ver int64
 		var derivedRaw []byte
-		if err := rows.Scan(&ext, &ver, &derivedRaw); err != nil {
+		if err := rows.Scan(&ext, &epoch, &ver, &derivedRaw); err != nil {
 			return nil, err
 		}
 		scanned++
-		var derived map[string]map[string]any
-		if len(derivedRaw) > 0 {
-			_ = json.Unmarshal(derivedRaw, &derived)
-		}
+		derived := decodeDerived(derivedRaw)
 		for _, tg := range selected {
 			var entry map[string]any
 			if derived != nil {
 				entry = derived[tg.Name]
 			}
 			expMod := expectedModelRevs[tg.Name]
-			stale, reason := IsEntryStale(entry, tg, ver, expMod)
+			stale, reason := IsEntryStale(entry, tg, epoch, ver, expMod)
 			if !stale {
 				continue
 			}
@@ -299,6 +313,10 @@ func (s *Service) StartBackfill(ctx context.Context, col *db.Collection, req Sta
 	}
 	var filterJSON []byte
 	if req.Filter != nil {
+		// Validate filter strictly against collection schema BEFORE creating any run or job row.
+		if _, err := filter.CompilePredicateOnly(col, req.Filter, "r", "r", 1); err != nil {
+			return nil, err
+		}
 		filterJSON, err = filter.MarshalNodeJSON(req.Filter)
 		if err != nil {
 			return nil, fmt.Errorf("%w: marshal filter: %v", ErrBadRequest, err)
@@ -312,7 +330,28 @@ func (s *Service) StartBackfill(ctx context.Context, col *db.Collection, req Sta
 	}
 
 	runID := uuid.New()
-	if _, err := s.Store.Pool.Exec(ctx, `
+	if req.Sync {
+		if _, err := s.Store.Pool.Exec(ctx, `
+			INSERT INTO public.tagger_backfill_runs (
+				id, collection_id, taggers, filter_json, stale_only, expected_model_revs, status
+			) VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'pending')`,
+			runID, col.ID, names, filterJSON, staleOnly, expRevsJSON,
+		); err != nil {
+			return nil, fmt.Errorf("create tagger_backfill_run: %w", err)
+		}
+		if err := s.RunTaggerBackfill(ctx, col.ID, runID, batchSize, 0, uuid.Nil); err != nil {
+			return nil, err
+		}
+		return s.GetRun(ctx, col, runID)
+	}
+
+	// Atomically persist both the pending run and its CAS-leased worker job in one transaction.
+	tx, err := s.Store.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO public.tagger_backfill_runs (
 			id, collection_id, taggers, filter_json, stale_only, expected_model_revs, status
 		) VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'pending')`,
@@ -320,24 +359,21 @@ func (s *Service) StartBackfill(ctx context.Context, col *db.Collection, req Sta
 	); err != nil {
 		return nil, fmt.Errorf("create tagger_backfill_run: %w", err)
 	}
-
-	if req.Sync {
-		_ = s.RunTaggerBackfill(ctx, col.ID, runID, batchSize, 0, uuid.Nil)
-		return s.GetRun(ctx, col, runID)
-	}
-
 	payload, _ := json.Marshal(map[string]any{
 		"run_id":     runID.String(),
 		"batch_size": batchSize,
 	})
 	dedupeKey := fmt.Sprintf("tagger_backfill:%d:%s", col.ID, runID.String())
-	if _, err := s.Store.Pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO public.jobs (priority, job_kind, dedupe_key, collection_id, payload, status)
 		VALUES (2, 'tagger_backfill', $1, $2, $3::jsonb, 'pending')
 		ON CONFLICT (dedupe_key) DO NOTHING`,
 		dedupeKey, col.ID, payload,
 	); err != nil {
 		return nil, fmt.Errorf("enqueue tagger_backfill job: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 	return s.GetRun(ctx, col, runID)
 }
@@ -470,17 +506,22 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 			return failRun(err)
 		}
 		if jobID > 0 {
-			var ownsLease bool
-			if err := tx.QueryRow(ctx, `
-				SELECT EXISTS (SELECT 1 FROM public.jobs WHERE id = $1 AND lease_token = $2 AND status = 'processing')`,
+			// Hold the job row lock for the entire batch transaction so another worker cannot reclaim
+			// and overlap checkpoints before this batch commits.
+			var locked int64
+			err := tx.QueryRow(ctx, `
+				SELECT id FROM public.jobs
+				WHERE id = $1 AND lease_token = $2 AND status = 'processing'
+				FOR UPDATE`,
 				jobID, leaseToken,
-			).Scan(&ownsLease); err != nil {
-				_ = tx.Rollback(ctx)
-				return failRun(err)
-			}
-			if !ownsLease {
+			).Scan(&locked)
+			if errors.Is(err, pgx.ErrNoRows) {
 				_ = tx.Rollback(ctx)
 				return ErrLeaseLost
+			}
+			if err != nil {
+				_ = tx.Rollback(ctx)
+				return failRun(err)
 			}
 		}
 		args := append([]any{lastID, batchSize}, compiled.Args...)
@@ -511,9 +552,7 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 				_ = tx.Rollback(ctx)
 				return failRun(err)
 			}
-			if len(dRaw) > 0 {
-				_ = json.Unmarshal(dRaw, &rr.derived)
-			}
+			rr.derived = decodeDerived(dRaw)
 			batch = append(batch, rr)
 		}
 		rows.Close()
@@ -540,7 +579,7 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 					continue
 				}
 				if staleOnly {
-					stale, _ := IsEntryStale(entry, tg, rr.version, expRevs[tg.Name])
+					stale, _ := IsEntryStale(entry, tg, rr.epochSeq, rr.version, expRevs[tg.Name])
 					if !stale {
 						continue
 					}
@@ -568,7 +607,8 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 						available_at = now()
 					WHERE (public.jobs.epoch_seq, public.jobs.record_version) < (EXCLUDED.epoch_seq, EXCLUDED.record_version)
 					   OR ((public.jobs.epoch_seq, public.jobs.record_version) = (EXCLUDED.epoch_seq, EXCLUDED.record_version)
-					       AND public.jobs.status <> 'processing')`,
+					       AND (public.jobs.status <> 'processing'
+					            OR COALESCE(public.jobs.payload->>'rubric_rev', '') <> COALESCE(EXCLUDED.payload->>'rubric_rev', '')))`,
 					tKey, col.ID, rr.id, rr.epochSeq, rr.version, tPayload,
 				)
 				if jerr != nil {

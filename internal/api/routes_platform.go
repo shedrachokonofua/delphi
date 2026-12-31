@@ -2319,7 +2319,10 @@ func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	cursor := strings.TrimSpace(r.URL.Query().Get("after_seq"))
+	cursor := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if cursor == "" {
+		cursor = strings.TrimSpace(r.URL.Query().Get("after_seq"))
+	}
 	if _, _, _, verr := changes.ParseCursor(cursor); verr != nil {
 		http.Error(w, verr.Error(), http.StatusUnprocessableEntity)
 		return
@@ -2414,10 +2417,14 @@ func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
 		if lerr != nil {
 			return false
 		}
-		cursor = res.NextCursor
 		for _, ev := range res.Events {
 			b, _ := json.Marshal(ev)
-			_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.Seq, ev.EventKind, b)
+			sseID := ev.Cursor
+			if sseID == "" {
+				sseID = ev.Seq
+			}
+			_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", sseID, ev.EventKind, b)
+			cursor = sseID
 			emitted++
 			if maxEvents > 0 && emitted >= maxEvents {
 				flusher.Flush()
@@ -2426,6 +2433,8 @@ func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(res.Events) == 0 {
 			_, _ = fmt.Fprintf(w, ": heartbeat %s\n\n", cursor)
+		} else if !res.HasMore && res.NextCursor != "" {
+			cursor = res.NextCursor
 		}
 		flusher.Flush()
 		return true

@@ -86,12 +86,6 @@ func (s *Store) GetCoverageScoped(ctx context.Context, col *Collection, exact bo
 		MeasuredAt:       time.Now().UTC(),
 	}
 
-	var seq int64
-	if err := s.Pool.QueryRow(ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM delphi_write_seq`).Scan(&seq); err != nil {
-		return st, err
-	}
-	st.IndexedWriteSeq = max(st.IndexedWriteSeq, seq)
-
 	hasManaged := col.HasManagedVectors() && col.ActiveGeneration > 0 && col.HasPassages()
 
 	if scoped {
@@ -100,14 +94,16 @@ func (s *Store) GetCoverageScoped(ctx context.Context, col *Collection, exact bo
 		if err := s.Pool.QueryRow(ctx, fmt.Sprintf(`
 			SELECT
 				(SELECT count(*) FROM public.%s r WHERE NOT r.deleted AND (%s)),
+				(SELECT COALESCE(max(r.write_seq), 0) FROM public.%s r WHERE NOT r.deleted AND (%s)),
 				(SELECT count(*) FROM public.jobs j JOIN public.%s r ON r.id = j.record_id
 				 WHERE j.collection_id = $%d AND j.job_kind = 'embed' AND j.status IN ('pending', 'processing') AND NOT r.deleted AND (%s)),
 				(SELECT count(*) FROM public.jobs j JOIN public.%s r ON r.id = j.record_id
 				 WHERE j.collection_id = $%d AND j.job_kind = 'embed' AND j.status = 'failed' AND NOT r.deleted AND (%s))`,
 			col.RecordsTable(), scopeSQL,
+			col.RecordsTable(), scopeSQL,
 			col.RecordsTable(), colArgIdx, scopeSQL,
 			col.RecordsTable(), colArgIdx, scopeSQL,
-		), jobArgs...).Scan(&st.TotalRecords, &st.PendingEmbedJobs, &st.FailedEmbedJobs); err != nil {
+		), jobArgs...).Scan(&st.TotalRecords, &st.IndexedWriteSeq, &st.PendingEmbedJobs, &st.FailedEmbedJobs); err != nil {
 			return st, err
 		}
 		if !col.HasPassages() {
@@ -171,7 +167,7 @@ func (s *Store) GetCoverageScoped(ctx context.Context, col *Collection, exact bo
 	}
 
 	if exact {
-		if err := s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM public.%s WHERE NOT deleted`, col.RecordsTable())).Scan(&st.TotalRecords); err != nil {
+		if err := s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*), COALESCE(max(write_seq), 0) FROM public.%s WHERE NOT deleted`, col.RecordsTable())).Scan(&st.TotalRecords, &st.IndexedWriteSeq); err != nil {
 			return st, err
 		}
 		if !col.HasPassages() {
