@@ -208,7 +208,7 @@ CREATE TABLE jobs (
 );
 CREATE TABLE feedback_events (
   id                 BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  interaction_id     TEXT NOT NULL UNIQUE,
+  interaction_id     TEXT NOT NULL,
   search_id          TEXT,
   collection_id      INT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
   record_external_id TEXT NOT NULL,
@@ -218,7 +218,8 @@ CREATE TABLE feedback_events (
   position           INT,
   weight             DOUBLE PRECISION NOT NULL DEFAULT 1.0,
   metadata           JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (issuer, subject, interaction_id)
 );
 CREATE TABLE record_links (
   src_collection_id  INT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,

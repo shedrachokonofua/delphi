@@ -1129,6 +1129,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			// Pillar 1: Attach resized thumbnail for visual hits (bounded by MaxImages).
 			// Defense-in-depth: never fetch or forward media thumbnails to an external judge unless egress is permitted.
 			if e.MediaFetcher != nil && imagesAttached < jReq.MaxImages &&
+				judge.SupportsImages(activeJudge) &&
 				(!activeJudge.RequiresEgress() || col.EgressAllowed) &&
 				(c.modality == "image" || c.modality == "pdf_page") &&
 				c.mediaURI != nil && *c.mediaURI != "" &&

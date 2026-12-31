@@ -76,13 +76,30 @@ func NormalizeFeedback(in *FeedbackInput) error {
 	}
 	in.Dimension = dim
 
-	if in.Weight == 0 {
+	if in.Polarity != nil {
+		p := *in.Polarity
+		if p < -1 || p > 1 {
+			return fmt.Errorf("%w: polarity must be -1, 0, or 1", ErrBadRequest)
+		}
+		if in.Weight == 0 {
+			mag := 0.0
+			switch act {
+			case "save", "thumbs_up", "like", "buy", "wear", "dismiss", "thumbs_down", "dislike", "return":
+				mag = 2.0
+			case "consider", "read", "click", "cite", "context_open", "abandon":
+				mag = 1.0
+			case "skip":
+				mag = 0.3
+			}
+			in.Weight = float64(p) * mag
+		} else if (p > 0 && in.Weight < 0) || (p < 0 && in.Weight > 0) {
+			return fmt.Errorf("%w: conflicting polarity %d and weight %g", ErrBadRequest, p, in.Weight)
+		}
+	} else if in.Weight == 0 {
 		switch act {
 		case "save", "thumbs_up", "like", "buy", "wear":
 			in.Weight = 2.0
-		case "consider":
-			in.Weight = 1.0
-		case "read", "click", "cite", "context_open":
+		case "consider", "read", "click", "cite", "context_open":
 			in.Weight = 1.0
 		case "dismiss", "thumbs_down", "dislike", "return":
 			in.Weight = -2.0
@@ -97,9 +114,6 @@ func NormalizeFeedback(in *FeedbackInput) error {
 	pol := 0
 	if in.Polarity != nil {
 		pol = *in.Polarity
-		if pol < -1 || pol > 1 {
-			return fmt.Errorf("%w: polarity must be -1, 0, or 1", ErrBadRequest)
-		}
 	} else {
 		if in.Weight > 0 {
 			pol = 1
@@ -221,7 +235,8 @@ func (s *Service) RecordFeedbackWithID(ctx context.Context, in FeedbackInput) (s
 			return in.InteractionID, false, nil
 		}
 
-		// Retract prior event owned by the same principal & collection; fail if missing/foreign/already retracted.
+		// Retract prior event owned by the same principal & collection; on zero rows affected,
+		// re-check whether a concurrent identical retry already completed before returning 404.
 		updTag, err := tx.Exec(ctx, `
 			UPDATE feedback_events
 			SET retracted_at = now()
@@ -232,6 +247,17 @@ func (s *Service) RecordFeedbackWithID(ctx context.Context, in FeedbackInput) (s
 			return "", false, err
 		}
 		if updTag.RowsAffected() != 1 {
+			var concurrentMatch bool
+			_ = tx.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM feedback_events
+					WHERE interaction_id = $1 AND supersedes_id = $2
+					  AND collection_id = $3 AND issuer = $4 AND subject = $5
+				)`, in.InteractionID, in.SupersedesID, in.CollectionID, in.Issuer, in.Subject,
+			).Scan(&concurrentMatch)
+			if concurrentMatch {
+				return in.InteractionID, false, nil
+			}
 			return "", false, fmt.Errorf("%w: prior feedback %q not found or already retracted", ErrNotFound, in.SupersedesID)
 		}
 
@@ -240,7 +266,7 @@ func (s *Service) RecordFeedbackWithID(ctx context.Context, in FeedbackInput) (s
 				interaction_id, search_id, collection_id, record_external_id, issuer, subject,
 				dimension, action, polarity, position, weight, context_tags, context_key, expires_at, supersedes_id, metadata
 			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-			ON CONFLICT (interaction_id) DO NOTHING`,
+			ON CONFLICT (issuer, subject, interaction_id) DO NOTHING`,
 			in.InteractionID, in.SearchID, in.CollectionID, in.RecordExternalID, in.Issuer, in.Subject,
 			in.Dimension, in.Action, pol, in.Position, in.Weight, in.ContextTags, in.ContextKey, in.ExpiresAt, supersedes, metaJSON)
 		if err != nil {
@@ -260,7 +286,7 @@ func (s *Service) RecordFeedbackWithID(ctx context.Context, in FeedbackInput) (s
 			interaction_id, search_id, collection_id, record_external_id, issuer, subject,
 			dimension, action, polarity, position, weight, context_tags, context_key, expires_at, supersedes_id, metadata
 		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-		ON CONFLICT (interaction_id) DO NOTHING`,
+		ON CONFLICT (issuer, subject, interaction_id) DO NOTHING`,
 		in.InteractionID, in.SearchID, in.CollectionID, in.RecordExternalID, in.Issuer, in.Subject,
 		in.Dimension, in.Action, pol, in.Position, in.Weight, in.ContextTags, in.ContextKey, in.ExpiresAt, supersedes, metaJSON)
 	if err != nil {

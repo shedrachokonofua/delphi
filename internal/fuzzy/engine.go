@@ -460,6 +460,11 @@ func (e *Engine) ResolveFilter(
 			}
 		}
 	}
+	if err := aRows.Err(); err != nil {
+		aRows.Close()
+		e.Metrics.ObserveFuzzy(metricOp, mode, fallback, "error", 0, 0, time.Since(t0))
+		return nil, fmt.Errorf("iterate field_entity_aliases: %w", err)
+	}
 	aRows.Close()
 
 	// Step 2: Query partitioned record_field_terms_cN (index-backed GIN/B-tree) joined with records_cN enforcing MandatoryFilter!
@@ -531,6 +536,11 @@ func (e *Engine) ResolveFilter(
 			}
 		}
 	}
+	if err := tRows.Err(); err != nil {
+		tRows.Close()
+		e.Metrics.ObserveFuzzy(metricOp, mode, fallback, "error", 0, 0, time.Since(t0))
+		return nil, fmt.Errorf("iterate record_field_terms: %w", err)
+	}
 	tRows.Close()
 
 	// Step 3: Canonical entity fan-out! Resolve ALL authorized records referencing any matched canonical_id
@@ -557,7 +567,10 @@ func (e *Engine) ResolveFilter(
 				col.FieldTermsTable(), col.RecordsTable(), compiledExp.SQL, maxCand*4+1,
 			)
 			expArgs := append([]any{spec.Field, canonIDs}, compiledExp.Args...)
-			if eRows, qerr := tx.Query(ctx, expSQL, expArgs...); qerr == nil {
+			if eRows, qerr := tx.Query(ctx, expSQL, expArgs...); qerr != nil {
+				e.Metrics.ObserveFuzzy(metricOp, mode, fallback, "error", 0, 0, time.Since(t0))
+				return nil, fmt.Errorf("expand canonical field_terms: %w", qerr)
+			} else {
 				expSeen := 0
 				for eRows.Next() {
 					var recID int64
@@ -583,6 +596,10 @@ func (e *Engine) ResolveFilter(
 						}
 					}
 				}
+				if err := eRows.Err(); err != nil {
+					eRows.Close()
+					return nil, fmt.Errorf("iterate canonical field_terms: %w", err)
+				}
 				eRows.Close()
 			}
 		}
@@ -605,7 +622,9 @@ func (e *Engine) ResolveFilter(
 				)
 				allArgs := append([]any{canonIDs}, cfArgs...)
 				allArgs = append(allArgs, compiledCF.Args...)
-				if cRows, qerr := tx.Query(ctx, cfSQL, allArgs...); qerr == nil {
+				if cRows, qerr := tx.Query(ctx, cfSQL, allArgs...); qerr != nil {
+					return nil, fmt.Errorf("expand canonical field: %w", qerr)
+				} else {
 					cfSeen := 0
 					for cRows.Next() {
 						var recID int64
@@ -630,6 +649,10 @@ func (e *Engine) ResolveFilter(
 								matchByExt[extID] = m
 							}
 						}
+					}
+					if err := cRows.Err(); err != nil {
+						cRows.Close()
+						return nil, fmt.Errorf("iterate canonical field: %w", err)
 					}
 					cRows.Close()
 				}
@@ -939,6 +962,11 @@ func (e *Engine) MatchField(ctx context.Context, col *db.Collection, req MatchRe
 				entRows = append(entRows, er)
 				candCanon[er.cid] = true
 			}
+		}
+		if err := aRows.Err(); err != nil {
+			aRows.Close()
+			e.Metrics.ObserveFuzzy("match", mode, fallback, "error", 0, 0, time.Since(t0))
+			return nil, fmt.Errorf("iterate field_entity_aliases: %w", err)
 		}
 		aRows.Close()
 

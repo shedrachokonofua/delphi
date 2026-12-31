@@ -957,6 +957,17 @@ func (s *Service) upsertRecordTx(
 	}); err != nil {
 		return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("append change event: %w", err)
 	}
+	if semStatus == "reused" || semStatus == "ready" {
+		if _, err := db.AppendChangeEventTx(ctx, tx, db.ChangeEvent{
+			CollectionID:   col.ID,
+			ExternalID:     in.ExternalID,
+			EventKind:      db.ChangeEventSemanticReady,
+			RecordVersion:  in.Version,
+			RecordWriteSeq: writeSeq,
+		}); err != nil {
+			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("append semantic_ready change event: %w", err)
+		}
+	}
 	return acceptedRecord(col, in, writeSeq, activeGen, semStatus, true)
 }
 
@@ -1277,6 +1288,14 @@ func (s *Service) tombstoneRecordTx(ctx context.Context, tx pgx.Tx, col *db.Coll
 	if _, err := tx.Exec(ctx, `DELETE FROM jobs WHERE collection_id = $1 AND record_id = $2`, col.ID, recID); err != nil {
 		return err
 	}
+	// Capture pre-delete scope attributes (stripped of title/body/derived/media PII) so scoped
+	// change-feed readers receive full tombstones for their own records and zero signal for foreign ones.
+	var preRow []byte
+	if err := tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT to_jsonb(r) - 'title' - 'body' - 'derived' - 'media'
+		FROM %s r WHERE r.id = $1`, col.RecordsTable()), recID).Scan(&preRow); err != nil {
+		return fmt.Errorf("snapshot pre-delete row: %w", err)
+	}
 	_, err := tx.Exec(ctx, fmt.Sprintf(`
 		UPDATE %s
 		SET deleted = true, epoch_seq = $2, version = $3, write_seq = $4,
@@ -1296,6 +1315,7 @@ func (s *Service) tombstoneRecordTx(ctx context.Context, tx pgx.Tx, col *db.Coll
 		EventKind:      db.ChangeEventDelete,
 		RecordVersion:  newVer,
 		RecordWriteSeq: writeSeq,
+		PreRow:         preRow,
 	}); err != nil {
 		return fmt.Errorf("append delete change event: %w", err)
 	}

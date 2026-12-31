@@ -379,15 +379,31 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 	}
 	// Match coverage counts to the EXACT effective retrieval filter (MandatoryFilter AND Where AND Modalities).
 	effFilter := filter.Intersect(req.MandatoryFilter, rootFilter)
-	if eligCompiled, cerr := filter.CompilePredicateOnly(col, effFilter, "r", "r", 1); cerr == nil {
+	if eligCompiled, cerr := filter.CompilePredicateOnly(col, effFilter, "r", "r", 1); cerr != nil {
+		cov.AddDegradedLeg("coverage_count_failed")
+	} else {
 		eligModSQL := ""
 		eligArgs := append([]any(nil), eligCompiled.Args...)
 		if len(req.Modalities) > 0 {
-			eligModSQL = fmt.Sprintf(" AND r.media_modalities && $%d", len(eligArgs)+1)
+			hasText := false
+			for _, m := range req.Modalities {
+				if m == "text" {
+					hasText = true
+					break
+				}
+			}
+			if hasText {
+				eligModSQL = fmt.Sprintf(" AND (cardinality(r.media_modalities) = 0 OR r.media_modalities && $%d)", len(eligArgs)+1)
+			} else {
+				eligModSQL = fmt.Sprintf(" AND r.media_modalities && $%d", len(eligArgs)+1)
+			}
 			eligArgs = append(eligArgs, req.Modalities)
 		}
-		_ = e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s r WHERE NOT r.deleted AND %s%s`, col.RecordsTable(), eligCompiled.SQL, eligModSQL), eligArgs...).Scan(&cov.Eligible)
-		if embCompiled, ecerr := filter.CompilePredicateOnly(col, effFilter, "r", "r", 2); ecerr == nil {
+		if err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s r WHERE NOT r.deleted AND %s%s`, col.RecordsTable(), eligCompiled.SQL, eligModSQL), eligArgs...).Scan(&cov.Eligible); err != nil {
+			cov.AddDegradedLeg("coverage_count_failed")
+		} else if embCompiled, ecerr := filter.CompilePredicateOnly(col, effFilter, "r", "r", 2); ecerr != nil {
+			cov.AddDegradedLeg("coverage_count_failed")
+		} else {
 			var embCount int64
 			embModSQL := ""
 			embArgs := append([]any{col.ActiveGeneration}, embCompiled.Args...)
@@ -397,7 +413,9 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 			}
 			if err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
 				SELECT count(DISTINCT b.record_id) FROM %s b JOIN %s r ON r.id = b.record_id
-				WHERE b.generation_id = $1 AND NOT r.deleted AND %s%s`, col.BitsTable(), col.RecordsTable(), embCompiled.SQL, embModSQL), embArgs...).Scan(&embCount); err == nil {
+				WHERE b.generation_id = $1 AND NOT r.deleted AND %s%s`, col.BitsTable(), col.RecordsTable(), embCompiled.SQL, embModSQL), embArgs...).Scan(&embCount); err != nil {
+				cov.AddDegradedLeg("coverage_count_failed")
+			} else {
 				cov.Unembedded = max(0, cov.Eligible-embCount)
 			}
 		}

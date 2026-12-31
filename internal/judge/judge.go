@@ -66,6 +66,23 @@ type Judge interface {
 	Score(ctx context.Context, req ScoreRequest) (*ScoreResponse, error)
 }
 
+// ImageCapable is optionally implemented by judges that actually process image payloads.
+type ImageCapable interface {
+	SupportsImages() bool
+}
+
+// SupportsImages reports whether j natively inspects attached images.
+// Fails closed to false when a judge does not explicitly declare image support.
+func SupportsImages(j Judge) bool {
+	if j == nil {
+		return false
+	}
+	if ic, ok := j.(ImageCapable); ok {
+		return ic.SupportsImages()
+	}
+	return false
+}
+
 // LocalRerankJudge calls LiteLLM /v1/rerank -> llama-swap qwen3-reranker-4b (zero external egress).
 // Uses M0-verified query-embedded "Instruct: ...\nQuery: ..." steering since llama.cpp ignores a separate `instruction` field.
 type LocalRerankJudge struct {
@@ -87,7 +104,8 @@ func NewLocalRerankJudge(baseURL, apiKey, model string) *LocalRerankJudge {
 	}
 }
 
-func (j *LocalRerankJudge) Name() string         { return "local_rerank" }
+func (j *LocalRerankJudge) Name() string          { return "local_rerank" }
+func (j *LocalRerankJudge) SupportsImages() bool  { return true }
 func (j *LocalRerankJudge) RequiresEgress() bool { return false }
 
 // Prewarm fires a tiny async 1-doc rerank request at search start to hide llama-swap's 120s TTL cold load.

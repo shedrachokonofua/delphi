@@ -55,3 +55,6 @@ var Migration0017SQL string
 
 //go:embed 0018_change_feed_txid.sql
 var Migration0018SQL string
+
+//go:embed 0019_final_fixes.sql
+var Migration0019SQL string

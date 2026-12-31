@@ -12,7 +12,10 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/filter"
 )
 
-var ErrBadRequest = errors.New("bad change feed request")
+var (
+	ErrBadRequest     = errors.New("bad change feed request")
+	ErrResyncRequired = errors.New("change feed epoch mismatch; resync from cursor 0")
+)
 
 const (
 	DefaultLimit = 100
@@ -27,7 +30,7 @@ var validEventKinds = map[string]bool{
 	db.ChangeEventRubricInvalidated: true,
 }
 
-// EventDTO is an OpenAPI 3.0.3-safe change event (64-bit seq/version/write_seq encoded as decimal strings).
+// EventDTO is an OpenAPI 3.0.3-safe change event with restore-safe composite cursor "<epoch>:<txid>:<seq>".
 type EventDTO struct {
 	Cursor         string    `json:"cursor"`
 	Seq            string    `json:"seq"`
@@ -42,7 +45,6 @@ type EventDTO struct {
 }
 
 // FeedResult is the cursor-resumable page returned by ListChanges.
-// NextCursor uses commit-safe "<txid>:<seq>" encoding so concurrent writers can never be skipped.
 type FeedResult struct {
 	Collection string     `json:"collection"`
 	AfterSeq   string     `json:"after_seq"`
@@ -54,31 +56,42 @@ type FeedResult struct {
 // Request configures one cursor-resumable change feed read.
 type Request struct {
 	AfterSeq        int64
-	AfterCursor     string // optional "<txid>:<seq>" composite cursor (takes precedence over AfterSeq)
+	AfterCursor     string // "", "0", or "<epoch>:<txid>:<seq>" (bare non-zero seq rejected to prevent skipping commits)
 	EventKinds      []string
 	Limit           int
 	MandatoryFilter *filter.Node
 }
 
-// ParseCursor parses "", "0", "<seq>", or "<txid>:<seq>".
-func ParseCursor(raw string) (txid string, seq int64, isLegacySeq bool, err error) {
+// ParseCursor parses "", "0", "<txid>:<seq>", or "<epoch>:<txid>:<seq>".
+// Bare non-zero numeric sequences are rejected because allocation order differs from commit order.
+func ParseCursor(raw string) (epoch, txid string, seq int64, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "0" {
-		return "0", 0, false, nil
+		return "", "0", 0, nil
 	}
-	if left, right, ok := strings.Cut(s, ":"); ok {
-		txVal, err1 := strconv.ParseUint(left, 10, 64)
-		seqVal, err2 := strconv.ParseInt(right, 10, 64)
+	parts := strings.Split(s, ":")
+	switch len(parts) {
+	case 2:
+		txVal, err1 := strconv.ParseUint(parts[0], 10, 64)
+		seqVal, err2 := strconv.ParseInt(parts[1], 10, 64)
 		if err1 != nil || err2 != nil || seqVal < 0 {
-			return "", 0, false, fmt.Errorf("%w: invalid cursor %q", ErrBadRequest, raw)
+			return "", "", 0, fmt.Errorf("%w: invalid cursor %q", ErrBadRequest, raw)
 		}
-		return strconv.FormatUint(txVal, 10), seqVal, false, nil
+		return "", strconv.FormatUint(txVal, 10), seqVal, nil
+	case 3:
+		ep := strings.TrimSpace(parts[0])
+		if ep == "" {
+			return "", "", 0, fmt.Errorf("%w: invalid cursor epoch in %q", ErrBadRequest, raw)
+		}
+		txVal, err1 := strconv.ParseUint(parts[1], 10, 64)
+		seqVal, err2 := strconv.ParseInt(parts[2], 10, 64)
+		if err1 != nil || err2 != nil || seqVal < 0 {
+			return "", "", 0, fmt.Errorf("%w: invalid cursor %q", ErrBadRequest, raw)
+		}
+		return ep, strconv.FormatUint(txVal, 10), seqVal, nil
+	default:
+		return "", "", 0, fmt.Errorf("%w: cursor must be '0' or '<epoch>:<txid>:<seq>' (got %q)", ErrBadRequest, raw)
 	}
-	seqVal, serr := strconv.ParseInt(s, 10, 64)
-	if serr != nil || seqVal < 0 {
-		return "", 0, false, fmt.Errorf("%w: invalid cursor %q", ErrBadRequest, raw)
-	}
-	return "0", seqVal, true, nil
 }
 
 // Service serves permission-aware, cursor-resumable collection change feeds.
@@ -113,25 +126,30 @@ func ValidateEventKinds(kinds []string) ([]string, error) {
 	return out, nil
 }
 
-// ListChanges reads committed change events strictly after the caller's cursor for col.
-// Concurrency invariant: queries filter txid < pg_snapshot_xmin(pg_current_snapshot()) and order
-// by (txid ASC, seq ASC). Because pg_snapshot_xmin strictly precedes every uncommitted writer's
-// xid8, no concurrent commit can ever land behind the returned NextCursor.
+// ListChanges reads committed change events strictly after the caller's composite cursor.
+// Guarantees:
+//   - Feed epoch fence rejects stale cursors after a logical restore (ErrResyncRequired -> 409).
+//   - txid < pg_snapshot_xmin(pg_current_snapshot()) ordered by numeric (txid ASC, seq ASC) prevents skipping concurrent commits.
+//   - Scoped live events require exact (external_id, version) + MandatoryFilter match.
+//   - Scoped delete events are evaluated against pre_row via jsonb_populate_record: owners receive full tombstones; foreign tenants receive zero signal.
 func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Request) (*FeedResult, error) {
+	if req.AfterSeq > 0 && req.AfterCursor == "" {
+		return nil, fmt.Errorf("%w: bare non-zero after_seq is unsupported; pass '0' or '<epoch>:<txid>:<seq>'", ErrBadRequest)
+	}
 	if req.AfterSeq < 0 {
 		return nil, fmt.Errorf("%w: after_seq must be >= 0", ErrBadRequest)
 	}
-	afterTxid := "0"
-	afterSeq := req.AfterSeq
-	legacySeq := false
-	if req.AfterCursor != "" {
-		var perr error
-		afterTxid, afterSeq, legacySeq, perr = ParseCursor(req.AfterCursor)
-		if perr != nil {
-			return nil, perr
-		}
-	} else if afterSeq > 0 {
-		legacySeq = true
+	cursorEpoch, afterTxid, afterSeq, err := ParseCursor(req.AfterCursor)
+	if err != nil {
+		return nil, err
+	}
+
+	var feedEpoch string
+	if err := s.Store.Pool.QueryRow(ctx, `SELECT change_feed_epoch FROM public.collections WHERE id = $1`, col.ID).Scan(&feedEpoch); err != nil {
+		return nil, err
+	}
+	if cursorEpoch != "" && cursorEpoch != feedEpoch {
+		return nil, fmt.Errorf("%w: cursor epoch %q does not match collection epoch %q", ErrResyncRequired, cursorEpoch, feedEpoch)
 	}
 
 	kinds, err := ValidateEventKinds(req.EventKinds)
@@ -147,46 +165,25 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 	}
 
 	fetchLimit := limit + 1
+	args := []any{col.ID, afterTxid, afterSeq, fetchLimit}
 	var q string
-	var args []any
-	if legacySeq {
-		args = []any{col.ID, afterSeq, fetchLimit}
-		if len(kinds) > 0 {
-			q = `
-				SELECT txid::text AS txid_text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
-				FROM public.change_events
-				WHERE collection_id = $1 AND seq > $2 AND txid < pg_snapshot_xmin(pg_current_snapshot()) AND event_kind = ANY($4)
-				ORDER BY txid ASC, seq ASC
-				LIMIT $3`
-			args = append(args, kinds)
-		} else {
-			q = `
-				SELECT txid::text AS txid_text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
-				FROM public.change_events
-				WHERE collection_id = $1 AND seq > $2 AND txid < pg_snapshot_xmin(pg_current_snapshot())
-				ORDER BY txid ASC, seq ASC
-				LIMIT $3`
-		}
+	if len(kinds) > 0 {
+		q = `
+			SELECT txid::text AS txid_text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, pre_row, occurred_at
+			FROM public.change_events
+			WHERE collection_id = $1 AND (txid, seq) > ($2::xid8, $3::bigint)
+			  AND txid < pg_snapshot_xmin(pg_current_snapshot()) AND event_kind = ANY($5)
+			ORDER BY txid ASC, seq ASC
+			LIMIT $4`
+		args = append(args, kinds)
 	} else {
-		args = []any{col.ID, afterTxid, afterSeq, fetchLimit}
-		if len(kinds) > 0 {
-			q = `
-				SELECT txid::text AS txid_text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
-				FROM public.change_events
-				WHERE collection_id = $1 AND (txid, seq) > ($2::xid8, $3::bigint)
-				  AND txid < pg_snapshot_xmin(pg_current_snapshot()) AND event_kind = ANY($5)
-				ORDER BY txid ASC, seq ASC
-				LIMIT $4`
-			args = append(args, kinds)
-		} else {
-			q = `
-				SELECT txid::text AS txid_text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, occurred_at
-				FROM public.change_events
-				WHERE collection_id = $1 AND (txid, seq) > ($2::xid8, $3::bigint)
-				  AND txid < pg_snapshot_xmin(pg_current_snapshot())
-				ORDER BY txid ASC, seq ASC
-				LIMIT $4`
-		}
+		q = `
+			SELECT txid::text AS txid_text, seq, external_id, event_kind, record_version, record_write_seq, derived_key, rubric_rev, pre_row, occurred_at
+			FROM public.change_events
+			WHERE collection_id = $1 AND (txid, seq) > ($2::xid8, $3::bigint)
+			  AND txid < pg_snapshot_xmin(pg_current_snapshot())
+			ORDER BY txid ASC, seq ASC
+			LIMIT $4`
 	}
 
 	rows, err := s.Store.Pool.Query(ctx, q, args...)
@@ -203,7 +200,7 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 	for rows.Next() {
 		var r evRow
 		r.ev.CollectionID = col.ID
-		if err := rows.Scan(&r.txid, &r.ev.Seq, &r.ev.ExternalID, &r.ev.EventKind, &r.ev.RecordVersion, &r.ev.RecordWriteSeq, &r.ev.DerivedKey, &r.ev.RubricRev, &r.ev.OccurredAt); err != nil {
+		if err := rows.Scan(&r.txid, &r.ev.Seq, &r.ev.ExternalID, &r.ev.EventKind, &r.ev.RecordVersion, &r.ev.RecordWriteSeq, &r.ev.DerivedKey, &r.ev.RubricRev, &r.ev.PreRow, &r.ev.OccurredAt); err != nil {
 			return nil, err
 		}
 		raw = append(raw, r)
@@ -217,14 +214,14 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 		raw = raw[:limit]
 	}
 
-	afterDisplay := strconv.FormatInt(afterSeq, 10)
+	afterDisplay := "0"
 	if req.AfterCursor != "" {
 		afterDisplay = req.AfterCursor
 	}
 	nextCursor := afterDisplay
 	if len(raw) > 0 {
 		last := raw[len(raw)-1]
-		nextCursor = last.txid + ":" + strconv.FormatInt(last.ev.Seq, 10)
+		nextCursor = feedEpoch + ":" + last.txid + ":" + strconv.FormatInt(last.ev.Seq, 10)
 	}
 
 	type revKey struct {
@@ -232,12 +229,22 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 		ver   int64
 	}
 	var allowedRev map[revKey]bool
+	var allowedDeleteSeq map[int64]bool
 	if req.MandatoryFilter != nil && len(raw) > 0 {
 		revSet := make(map[revKey]struct{}, len(raw))
 		extIDs := make([]string, 0, len(raw))
 		vers := make([]int64, 0, len(raw))
+		var delSeqs []int64
+		var delRows [][]byte
 		for _, r := range raw {
-			if r.ev.EventKind == db.ChangeEventDelete || r.ev.ExternalID == "" {
+			if r.ev.EventKind == db.ChangeEventDelete {
+				if len(r.ev.PreRow) > 0 {
+					delSeqs = append(delSeqs, r.ev.Seq)
+					delRows = append(delRows, r.ev.PreRow)
+				}
+				continue
+			}
+			if r.ev.ExternalID == "" {
 				continue
 			}
 			rk := revKey{extID: r.ev.ExternalID, ver: r.ev.RecordVersion}
@@ -278,26 +285,48 @@ func (s *Service) ListChanges(ctx context.Context, col *db.Collection, req Reque
 				return nil, err
 			}
 		}
+		allowedDeleteSeq = make(map[int64]bool, len(delSeqs))
+		if len(delSeqs) > 0 {
+			compiled, cerr := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 3)
+			if cerr != nil {
+				return nil, cerr
+			}
+			dArgs := append([]any{delSeqs, delRows}, compiled.Args...)
+			drows, derr := s.Store.Pool.Query(ctx, fmt.Sprintf(`
+				SELECT t.seq
+				FROM unnest($1::bigint[], $2::jsonb[]) AS t(seq, pre_row)
+				CROSS JOIN LATERAL jsonb_populate_record(NULL::public.%s, t.pre_row) AS r
+				WHERE %s`,
+				col.RecordsTable(), compiled.SQL,
+			), dArgs...)
+			if derr != nil {
+				return nil, derr
+			}
+			for drows.Next() {
+				var seq int64
+				if err := drows.Scan(&seq); err != nil {
+					drows.Close()
+					return nil, err
+				}
+				allowedDeleteSeq[seq] = true
+			}
+			drows.Close()
+			if err := drows.Err(); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	eventsOut := make([]EventDTO, 0, len(raw))
 	for _, r := range raw {
 		ev := r.ev
-		evCursor := r.txid + ":" + strconv.FormatInt(ev.Seq, 10)
+		evCursor := feedEpoch + ":" + r.txid + ":" + strconv.FormatInt(ev.Seq, 10)
 		if req.MandatoryFilter != nil {
 			if ev.EventKind == db.ChangeEventDelete {
-				eventsOut = append(eventsOut, EventDTO{
-					Cursor:     evCursor,
-					Seq:        strconv.FormatInt(ev.Seq, 10),
-					EventKind:  ev.EventKind,
-					Redacted:   true,
-					OccurredAt: ev.OccurredAt,
-				})
-				continue
-			}
-			// Require BOTH current scope match AND exact record_version match so a tenant taking over
-			// an external_id never observes a previous tenant's historical upserts or derived updates.
-			if !allowedRev[revKey{extID: ev.ExternalID, ver: ev.RecordVersion}] {
+				if !allowedDeleteSeq[ev.Seq] {
+					continue // foreign delete: emit zero timing/volume signal
+				}
+			} else if !allowedRev[revKey{extID: ev.ExternalID, ver: ev.RecordVersion}] {
 				continue
 			}
 		}

@@ -142,6 +142,8 @@ func (e *Engine) ScoreExhaustive(
 					col.BitsTable(), col.RecordsTable(), embCompiled.SQL), embArgs...,
 				).Scan(&embRecords); err == nil {
 					cov.Unembedded = max(0, cov.Eligible-embRecords)
+				} else {
+					cov.AddDegradedLeg("coverage_count_failed")
 				}
 			}
 

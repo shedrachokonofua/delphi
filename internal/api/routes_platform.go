@@ -72,7 +72,7 @@ type PackContextItemDTO struct {
 
 type PackedItemDTO struct {
 	RecordExternalID    string                    `json:"record_external_id"`
-	Status              string                    `json:"status" enum:"resolved,missing_passage,stale_version,not_found"`
+	Status              string                    `json:"status" enum:"resolved,missing_passage,stale_version,not_found,budget_exceeded"`
 	Version             string                    `json:"version"`
 	ContentHash         string                    `json:"content_hash"`
 	ExpectedVersion     *string                   `json:"expected_version,omitempty"`
@@ -1833,9 +1833,10 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		OperationID: "rankCandidates",
 		Method:      http.MethodPost,
 		Path:        "/v1/rank",
-		Summary:     "Rank transient candidates",
-		Description: "Statelessly rank arbitrary unindexed candidates (text, images, structured attributes) against personal preferences and a typed rubric. Never persists candidates, forces NoCache=true on model calls, enforces explicit egress controls (allow_external requires global admin), returns per-item scores/uncertainty/explanations, and abstains gracefully on low confidence or provider failure.",
-		Tags:        []string{"Search"},
+		Summary:      "Rank transient candidates",
+		Description:  "Statelessly rank arbitrary unindexed candidates (text, inline base64 images, structured attributes) against personal preferences and a typed rubric. Never persists candidates, forces NoCache=true on model calls, enforces explicit egress controls (allow_external requires global admin), returns aggregate scores/uncertainty/explanations, and abstains gracefully on low confidence or provider failure.",
+		MaxBodyBytes: 24 << 20, // allow up to 16 inline base64 images comfortably
+		Tags:         []string{"Search"},
 	}, func(ctx context.Context, in *struct {
 		Body rank.Request `json:"body"`
 	}) (*struct{ Body rank.Result }, error) {
@@ -1869,7 +1870,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 
 	// 15. Permission-Aware, Cursor-Resumable Change Feed
 	type changesPullRequest struct {
-		AfterSeq   string   `json:"after_seq,omitempty" pattern:"^[0-9]+(:[0-9]+)?$" required:"false" doc:"Resume strictly after this commit-safe cursor ('<txid>:<seq>') or decimal sequence (default '0')."`
+		AfterSeq   string   `json:"after_seq,omitempty" pattern:"^(0|[0-9]+:[0-9]+|[A-Za-z0-9-]+:[0-9]+:[0-9]+)$" required:"false" doc:"Resume strictly after this restore-safe cursor ('<epoch>:<txid>:<seq>'), legacy '<txid>:<seq>', or '0'."`
 		EventKinds []string `json:"event_kinds,omitempty" maxItems:"5" doc:"Optional filter: upsert, delete, semantic_ready, derived_updated, rubric_invalidated."`
 		Limit      int      `json:"limit,omitempty" minimum:"1" maximum:"500" required:"false"`
 	}
@@ -1899,6 +1900,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			MandatoryFilter: dec.MandatoryFilter,
 		})
 		if err != nil {
+			if errors.Is(err, changes.ErrResyncRequired) {
+				return nil, huma.Error409Conflict(err.Error())
+			}
 			if errors.Is(err, changes.ErrBadRequest) {
 				return nil, huma.Error422UnprocessableEntity(err.Error())
 			}
@@ -2232,7 +2236,7 @@ type TaggerBackfillRunDTO struct {
 	Collection           string     `json:"collection"`
 	Taggers              []string   `json:"taggers" nullable:"false"`
 	StaleOnly            bool       `json:"stale_only"`
-	Status               string     `json:"status" enum:"pending,running,completed,failed,cancelled"`
+	Status               string     `json:"status" enum:"pending,running,retrying,completed,failed,cancelled"`
 	CancelRequested      bool       `json:"cancel_requested"`
 	LastRecordID         string     `json:"last_record_id"`
 	RecordsEligible      string     `json:"records_eligible"`
@@ -2323,9 +2327,21 @@ func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
 	if cursor == "" {
 		cursor = strings.TrimSpace(r.URL.Query().Get("after_seq"))
 	}
-	if _, _, _, verr := changes.ParseCursor(cursor); verr != nil {
+	cursorEpoch, _, _, verr := changes.ParseCursor(cursor)
+	if verr != nil {
 		http.Error(w, verr.Error(), http.StatusUnprocessableEntity)
 		return
+	}
+	if cursorEpoch != "" {
+		var feedEpoch string
+		if eerr := s.Store.Pool.QueryRow(ctx, `SELECT change_feed_epoch FROM public.collections WHERE id = $1`, col.ID).Scan(&feedEpoch); eerr != nil {
+			http.Error(w, eerr.Error(), http.StatusInternalServerError)
+			return
+		}
+		if cursorEpoch != feedEpoch {
+			http.Error(w, changes.ErrResyncRequired.Error(), http.StatusConflict)
+			return
+		}
 	}
 	var kinds []string
 	if raw := strings.TrimSpace(r.URL.Query().Get("kinds")); raw != "" {
@@ -2408,36 +2424,58 @@ func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		col, dec = curCol, curDec
-		res, lerr := svc.ListChanges(streamCtx, col, changes.Request{
-			AfterCursor:     cursor,
-			EventKinds:      kinds,
-			Limit:           100,
-			MandatoryFilter: dec.MandatoryFilter,
-		})
-		if lerr != nil {
-			return false
-		}
-		for _, ev := range res.Events {
-			b, _ := json.Marshal(ev)
-			sseID := ev.Cursor
-			if sseID == "" {
-				sseID = ev.Seq
-			}
-			_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", sseID, ev.EventKind, b)
-			cursor = sseID
-			emitted++
-			if maxEvents > 0 && emitted >= maxEvents {
+		prevCursor := cursor
+		for {
+			res, lerr := svc.ListChanges(streamCtx, col, changes.Request{
+				AfterCursor:     cursor,
+				EventKinds:      kinds,
+				Limit:           100,
+				MandatoryFilter: dec.MandatoryFilter,
+			})
+			if lerr != nil {
+				reason := "internal_error"
+				if errors.Is(lerr, changes.ErrResyncRequired) {
+					reason = "resync_required"
+				}
+				_, _ = fmt.Fprintf(w, "event: stream_closed\ndata: {\"reason\":%q}\n\n", reason)
 				flusher.Flush()
 				return false
 			}
+			// Always advance cursor past filtered pages so scoped callers never stall on foreign traffic.
+			if res.NextCursor != "" {
+				cursor = res.NextCursor
+			}
+			for _, ev := range res.Events {
+				b, _ := json.Marshal(ev)
+				sseID := ev.Cursor
+				if sseID == "" {
+					sseID = ev.Seq
+				}
+				_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", sseID, ev.EventKind, b)
+				cursor = sseID
+				emitted++
+				if maxEvents > 0 && emitted >= maxEvents {
+					flusher.Flush()
+					return false
+				}
+			}
+			if len(res.Events) == 0 && cursor != "" && cursor != prevCursor {
+				// Emit a lightweight cursor event so EventSource Last-Event-ID advances past filtered pages.
+				_, _ = fmt.Fprintf(w, "id: %s\nevent: cursor\ndata: {\"cursor\":%q}\n\n", cursor, cursor)
+			}
+			prevCursor = cursor
+			if !res.HasMore {
+				if len(res.Events) == 0 {
+					_, _ = fmt.Fprintf(w, ": heartbeat %s\n\n", cursor)
+				}
+				flusher.Flush()
+				return true
+			}
+			flusher.Flush()
+			if streamCtx.Err() != nil {
+				return false
+			}
 		}
-		if len(res.Events) == 0 {
-			_, _ = fmt.Fprintf(w, ": heartbeat %s\n\n", cursor)
-		} else if !res.HasMore && res.NextCursor != "" {
-			cursor = res.NextCursor
-		}
-		flusher.Flush()
-		return true
 	}
 
 	if !sendBatch() {

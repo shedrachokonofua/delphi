@@ -94,7 +94,7 @@ func (s *Store) GetCoverageScoped(ctx context.Context, col *Collection, exact bo
 		if err := s.Pool.QueryRow(ctx, fmt.Sprintf(`
 			SELECT
 				(SELECT count(*) FROM public.%s r WHERE NOT r.deleted AND (%s)),
-				(SELECT COALESCE(max(r.write_seq), 0) FROM public.%s r WHERE NOT r.deleted AND (%s)),
+				(SELECT COALESCE(max(r.write_seq), 0) FROM public.%s r WHERE (%s)),
 				(SELECT count(*) FROM public.jobs j JOIN public.%s r ON r.id = j.record_id
 				 WHERE j.collection_id = $%d AND j.job_kind = 'embed' AND j.status IN ('pending', 'processing') AND NOT r.deleted AND (%s)),
 				(SELECT count(*) FROM public.jobs j JOIN public.%s r ON r.id = j.record_id
@@ -167,7 +167,7 @@ func (s *Store) GetCoverageScoped(ctx context.Context, col *Collection, exact bo
 	}
 
 	if exact {
-		if err := s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*), COALESCE(max(write_seq), 0) FROM public.%s WHERE NOT deleted`, col.RecordsTable())).Scan(&st.TotalRecords, &st.IndexedWriteSeq); err != nil {
+		if err := s.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FILTER (WHERE NOT deleted), COALESCE(max(write_seq), 0) FROM public.%s`, col.RecordsTable())).Scan(&st.TotalRecords, &st.IndexedWriteSeq); err != nil {
 			return st, err
 		}
 		if !col.HasPassages() {

@@ -251,10 +251,26 @@ func (e *Engine) Rank(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	if req.Rubric != nil {
+		if len(req.Rubric.Criteria) > MaxCriteria {
+			return nil, fmt.Errorf("%w: criteria count %d exceeds max %d", ErrBadRequest, len(req.Rubric.Criteria), MaxCriteria)
+		}
+		if len(req.Rubric.Dealbreakers) > MaxDealbreakers {
+			return nil, fmt.Errorf("%w: dealbreakers count %d exceeds max %d", ErrBadRequest, len(req.Rubric.Dealbreakers), MaxDealbreakers)
+		}
 		for _, cr := range req.Rubric.Criteria {
 			if cr.Required {
 				return nil, fmt.Errorf("%w: rubric criterion %q has required=true which is not supported by single-score judges; use dealbreakers for mandatory constraints", ErrBadRequest, cr.Name)
 			}
+		}
+		for _, dbk := range req.Rubric.Dealbreakers {
+			if err := validateDealbreaker(dbk); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, c := range req.Candidates {
+		if strings.TrimSpace(c.ImageURI) != "" {
+			return nil, fmt.Errorf("%w: image_uri is not permitted on transient /v1/rank (prevents credentialed cross-tenant fetches); pass inline image_base64 instead", ErrBadRequest)
 		}
 	}
 
@@ -272,8 +288,11 @@ func (e *Engine) Rank(ctx context.Context, req Request) (*Result, error) {
 		}
 		if req.Rubric != nil {
 			for _, dbk := range req.Rubric.Dealbreakers {
-				if evalDealbreaker(c.Attributes, dbk) {
+				hit, unparseable := evalDealbreakerStrict(c.Attributes, dbk)
+				if hit {
 					w.dealbreakersHit = append(w.dealbreakersHit, fmt.Sprintf("%s %s %s", dbk.Field, dbk.Op, dbk.Value))
+				} else if unparseable {
+					w.dealbreakersHit = append(w.dealbreakersHit, fmt.Sprintf("%s %s %s (unparseable)", dbk.Field, dbk.Op, dbk.Value))
 				}
 			}
 		}
@@ -283,10 +302,11 @@ func (e *Engine) Rank(ctx context.Context, req Request) (*Result, error) {
 			works[i] = w
 			continue
 		}
-		// Prepare bounded image attachment if supplied (SSRF-safe for URI; pixel-bomb guarded for base64).
-		// Count attempted fetches against MaxImagesPerReq and honor the request-wide deadline.
-		if c.ImageBase64 != "" || c.ImageURI != "" {
-			if ctx.Err() != nil {
+		// Prepare bounded inline image attachment if supplied (pixel-bomb guarded; URI rejected above).
+		if c.ImageBase64 != "" {
+			if activeJudge != nil && !judge.SupportsImages(activeJudge) {
+				cov.AddDegradedLeg("provider_no_image_support")
+			} else if ctx.Err() != nil {
 				cov.AddDegradedLeg("image_fetch_timeout")
 			} else if imagesUsed >= MaxImagesPerReq {
 				cov.AddDegradedLeg("image_budget_exceeded")
@@ -298,6 +318,14 @@ func (e *Engine) Rank(ctx context.Context, req Request) (*Result, error) {
 					cov.AddDegradedLeg("image_load_failed")
 				}
 			}
+		}
+		// Never score a candidate with zero usable text and zero usable image.
+		if strings.TrimSpace(w.text) == "" && w.imageDataURI == "" {
+			w.abstained = true
+			w.explanation = "candidate has no usable text or image content; abstained"
+			cov.Excluded++
+			works[i] = w
+			continue
 		}
 		eligibleIdxs = append(eligibleIdxs, i)
 		works[i] = w
@@ -609,50 +637,80 @@ func normalizeCriteria(r *Rubric) []Criterion {
 	return out
 }
 
-func evalDealbreaker(attrs map[string]string, d Dealbreaker) bool {
+func validateDealbreaker(d Dealbreaker) error {
+	if strings.TrimSpace(d.Field) == "" {
+		return fmt.Errorf("%w: dealbreaker field is required", ErrBadRequest)
+	}
+	switch d.Op {
+	case "exists", "eq", "neq", "in":
+		return nil
+	case "gt", "gte", "lt", "lte":
+		if _, err := parseDealbreakerFloat(d.Value); err != nil {
+			return fmt.Errorf("%w: dealbreaker %s %s requires numeric value, got %q", ErrBadRequest, d.Field, d.Op, d.Value)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid dealbreaker op %q", ErrBadRequest, d.Op)
+	}
+}
+
+func parseDealbreakerFloat(raw string) (float64, error) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimLeft(s, "$€£¥")
+	s = strings.ReplaceAll(s, ",", "")
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("invalid number %q", raw)
+	}
+	return v, nil
+}
+
+// evalDealbreakerStrict returns (hit, unparseable). Numeric dealbreakers fail closed when a
+// present attribute value cannot be parsed so malformed strings like "$abc" cannot bypass caps.
+func evalDealbreakerStrict(attrs map[string]string, d Dealbreaker) (bool, bool) {
 	val, exists := attrs[d.Field]
 	switch d.Op {
 	case "exists":
 		want := !strings.EqualFold(d.Value, "false")
 		if want {
-			return !exists || strings.TrimSpace(val) == ""
+			return !exists || strings.TrimSpace(val) == "", false
 		}
-		return exists && strings.TrimSpace(val) != ""
+		return exists && strings.TrimSpace(val) != "", false
 	case "eq":
-		return exists && strings.EqualFold(strings.TrimSpace(val), strings.TrimSpace(d.Value))
+		return exists && strings.EqualFold(strings.TrimSpace(val), strings.TrimSpace(d.Value)), false
 	case "neq":
-		return !exists || !strings.EqualFold(strings.TrimSpace(val), strings.TrimSpace(d.Value))
+		return !exists || !strings.EqualFold(strings.TrimSpace(val), strings.TrimSpace(d.Value)), false
 	case "in":
 		if !exists {
-			return false
+			return false, false
 		}
 		for _, part := range strings.Split(d.Value, ",") {
 			if strings.EqualFold(strings.TrimSpace(val), strings.TrimSpace(part)) {
-				return true
+				return true, false
 			}
 		}
-		return false
+		return false, false
 	case "gt", "gte", "lt", "lte":
-		if !exists {
-			return false
+		if !exists || strings.TrimSpace(val) == "" {
+			return false, false
 		}
-		av, errA := strconv.ParseFloat(strings.TrimSpace(val), 64)
-		tv, errT := strconv.ParseFloat(strings.TrimSpace(d.Value), 64)
+		av, errA := parseDealbreakerFloat(val)
+		tv, errT := parseDealbreakerFloat(d.Value)
 		if errA != nil || errT != nil {
-			return false
+			return false, true
 		}
 		switch d.Op {
 		case "gt":
-			return av > tv
+			return av > tv, false
 		case "gte":
-			return av >= tv
+			return av >= tv, false
 		case "lt":
-			return av < tv
+			return av < tv, false
 		case "lte":
-			return av <= tv
+			return av <= tv, false
 		}
 	}
-	return false
+	return false, true
 }
 
 func binaryEntropy(p float64) float64 {

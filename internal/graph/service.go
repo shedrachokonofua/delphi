@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -33,9 +34,6 @@ const (
 	MaxSubgraphNodes      = 200
 	DefaultMaxEdges       = 150
 	MaxSubgraphEdges      = 500
-
-	edgePageSize     = 200
-	maxEdgeScanTotal = 2000
 )
 
 // AuthorizedCollection pairs a readable collection with the caller's mandatory row-level scope filter.
@@ -229,10 +227,10 @@ func (s *Service) batchAuthorizeNodes(ctx context.Context, authCols map[int]Auth
 	return out, nil
 }
 
-// fetchAuthorizedEdges pages through incident edges in deterministic weight-DESC order,
-// authorizing BOTH endpoints before admitting an edge toward wantLimit.
-// Security invariant: unauthorized edges are discarded completely — they never displace
-// visible edges and never leak through Eligible or Excluded counts.
+// fetchAuthorizedEdges pushes BOTH endpoint authorization predicates directly into PostgreSQL
+// BEFORE ORDER BY ... LIMIT wantLimit+1.
+// Guarantees: 1 single SQL roundtrip per hop, zero scan-budget exhaustion from hidden edges,
+// zero existence/count leaks, and optimal index-assisted execution.
 func (s *Service) fetchAuthorizedEdges(
 	ctx context.Context,
 	authCols map[int]AuthorizedCollection,
@@ -240,11 +238,17 @@ func (s *Service) fetchAuthorizedEdges(
 	dir string,
 	relations, provenances []string,
 	wantLimit int,
-) (authEdges []authorizedEdge, capped bool, scanLimited bool, err error) {
-	allowedColIDs := allowedCollectionIDs(authCols)
-	if len(frontier) == 0 || len(allowedColIDs) == 0 || wantLimit <= 0 {
-		return nil, false, false, nil
+) (authEdges []authorizedEdge, capped bool, err error) {
+	if len(frontier) == 0 || len(authCols) == 0 || wantLimit <= 0 {
+		return nil, false, nil
 	}
+
+	colIDs := make([]int, 0, len(authCols))
+	for id := range authCols {
+		colIDs = append(colIDs, id)
+	}
+	sort.Ints(colIDs)
+
 	colArr := make([]int, len(frontier))
 	extArr := make([]string, len(frontier))
 	for i, k := range frontier {
@@ -252,136 +256,118 @@ func (s *Service) fetchAuthorizedEdges(
 		extArr[i] = k.extID
 	}
 
-	var conds []string
-	baseArgs := []any{allowedColIDs, colArr, extArr}
-	nextArg := 4
+	args := []any{colArr, extArr}
+	nextArg := 3
+
+	// Build a single CTE of all authorized live nodes across readable collections.
+	// PostgreSQL pushes the join predicate onto each partition's (collection_id, external_id) unique index!
+	unionParts := make([]string, 0, len(colIDs))
+	for _, id := range colIDs {
+		ac := authCols[id]
+		compiled, cerr := filter.CompilePredicateOnly(ac.Collection, ac.MandatoryFilter, "r", "r", nextArg)
+		if cerr != nil {
+			return nil, false, cerr
+		}
+		args = append(args, compiled.Args...)
+		nextArg += len(compiled.Args)
+		unionParts = append(unionParts, fmt.Sprintf(`
+			SELECT %d AS col_id, r.external_id, r.title, r.version
+			FROM %s r
+			WHERE NOT r.deleted AND %s`, id, ac.Collection.RecordsTable(), compiled.SQL))
+	}
 
 	var dirParts []string
 	if dir == DirectionOut || dir == DirectionBoth {
-		dirParts = append(dirParts, "(l.src_collection_id, l.src_external_id) IN (SELECT * FROM unnest($2::int[], $3::text[]))")
+		dirParts = append(dirParts, "(l.src_collection_id, l.src_external_id) IN (SELECT * FROM unnest($1::int[], $2::text[]))")
 	}
 	if dir == DirectionIn || dir == DirectionBoth {
-		dirParts = append(dirParts, "(l.dst_collection_id, l.dst_external_id) IN (SELECT * FROM unnest($2::int[], $3::text[]))")
+		dirParts = append(dirParts, "(l.dst_collection_id, l.dst_external_id) IN (SELECT * FROM unnest($1::int[], $2::text[]))")
 	}
-	conds = append(conds, "("+strings.Join(dirParts, " OR ")+")")
-	conds = append(conds, "l.src_collection_id = ANY($1) AND l.dst_collection_id = ANY($1)")
+	conds := []string{"(" + strings.Join(dirParts, " OR ") + ")"}
 	if len(relations) > 0 {
 		conds = append(conds, fmt.Sprintf("l.relation = ANY($%d)", nextArg))
-		baseArgs = append(baseArgs, relations)
+		args = append(args, relations)
 		nextArg++
 	}
 	if len(provenances) > 0 {
 		conds = append(conds, fmt.Sprintf("l.provenance = ANY($%d)", nextArg))
-		baseArgs = append(baseArgs, provenances)
+		args = append(args, provenances)
 		nextArg++
 	}
-	whereClause := strings.Join(conds, " AND ")
-	nodeCache := make(map[nodeKey]NodeDTO)
-	deniedCache := make(map[nodeKey]bool)
+	args = append(args, wantLimit+1)
 
-	scanned := 0
-	offset := 0
-	for {
-		pageLim := min(edgePageSize, maxEdgeScanTotal-scanned)
-		if pageLim <= 0 {
-			scanLimited = true
-			capped = true
-			break
-		}
-		args := append(append([]any(nil), baseArgs...), pageLim, offset)
-		q := fmt.Sprintf(`
-			SELECT l.src_collection_id, l.src_external_id, l.dst_collection_id, l.dst_external_id,
-			       l.relation, l.weight, l.provenance, COALESCE(l.evidence, '{}'::jsonb)
+	q := fmt.Sprintf(`
+		WITH incident AS MATERIALIZED (
+			SELECT l.src_collection_id, l.src_external_id,
+			       l.dst_collection_id, l.dst_external_id,
+			       l.relation, l.weight, l.provenance, COALESCE(l.evidence, '{}'::jsonb) AS evidence
 			FROM public.record_links l
 			WHERE %s
-			ORDER BY l.weight DESC, l.src_collection_id, l.src_external_id, l.dst_collection_id, l.dst_external_id, l.relation
-			LIMIT $%d OFFSET $%d`,
-			whereClause, nextArg, nextArg+1,
+		),
+		auth_nodes AS (
+			%s
 		)
-		rows, qerr := s.Store.Pool.Query(ctx, q, args...)
-		if qerr != nil {
-			return nil, false, false, qerr
-		}
-		page := make([]rawEdge, 0, min(pageLim, 64))
-		for rows.Next() {
-			var e rawEdge
-			var evBytes []byte
-			if serr := rows.Scan(&e.srcColID, &e.srcExt, &e.dstColID, &e.dstExt, &e.rel, &e.weight, &e.prov, &evBytes); serr != nil {
-				rows.Close()
-				return nil, false, false, serr
-			}
-			if len(evBytes) > 0 && string(evBytes) != "{}" {
-				var ev map[string]string
-				if jerr := json.Unmarshal(evBytes, &ev); jerr == nil && len(ev) > 0 {
-					e.evidence = ev
-				}
-			}
-			page = append(page, e)
-		}
-		rows.Close()
-		if rerr := rows.Err(); rerr != nil {
-			return nil, false, false, rerr
-		}
-		if len(page) == 0 {
-			break
-		}
-		scanned += len(page)
-		offset += len(page)
+		SELECT i.src_collection_id, i.src_external_id, s.title, s.version,
+		       i.dst_collection_id, i.dst_external_id, d.title, d.version,
+		       i.relation, i.weight, i.provenance, i.evidence
+		FROM incident i
+		JOIN auth_nodes s ON s.col_id = i.src_collection_id AND s.external_id = i.src_external_id
+		JOIN auth_nodes d ON d.col_id = i.dst_collection_id AND d.external_id = i.dst_external_id
+		ORDER BY i.weight DESC, i.src_collection_id, i.src_external_id, i.dst_collection_id, i.dst_external_id, i.relation
+		LIMIT $%d`,
+		strings.Join(conds, " AND "),
+		strings.Join(unionParts, "\n\t\t\tUNION ALL\n"),
+		nextArg,
+	)
 
-		// Batch-authorize only endpoints not yet resolved in this call's cache.
-		var toCheck []nodeKey
-		checkSeen := make(map[nodeKey]bool, len(page)*2)
-		for _, e := range page {
-			for _, k := range []nodeKey{{colID: e.srcColID, extID: e.srcExt}, {colID: e.dstColID, extID: e.dstExt}} {
-				if _, ok := nodeCache[k]; ok || deniedCache[k] || checkSeen[k] {
-					continue
-				}
-				checkSeen[k] = true
-				toCheck = append(toCheck, k)
-			}
-		}
-		if len(toCheck) > 0 {
-			authMap, aerr := s.batchAuthorizeNodes(ctx, authCols, toCheck)
-			if aerr != nil {
-				return nil, false, false, aerr
-			}
-			for _, k := range toCheck {
-				if nd, ok := authMap[k]; ok {
-					nodeCache[k] = nd
-				} else {
-					deniedCache[k] = true
-				}
-			}
-		}
-
-		for _, e := range page {
-			srcK := nodeKey{colID: e.srcColID, extID: e.srcExt}
-			dstK := nodeKey{colID: e.dstColID, extID: e.dstExt}
-			srcND, okS := nodeCache[srcK]
-			dstND, okD := nodeCache[dstK]
-			if !okS || !okD {
-				continue // silently drop unauthorized edge without leaking its existence
-			}
-			if len(authEdges) >= wantLimit {
-				capped = true
-				return authEdges, true, false, nil
-			}
-			authEdges = append(authEdges, authorizedEdge{edge: e, srcND: srcND, dstND: dstND})
-		}
-
-		if len(page) < pageLim {
-			break
-		}
+	rows, qerr := s.Store.Pool.Query(ctx, q, args...)
+	if qerr != nil {
+		return nil, false, qerr
 	}
-	return authEdges, capped, scanLimited, nil
-}
+	defer rows.Close()
 
-func allowedCollectionIDs(authCols map[int]AuthorizedCollection) []int {
-	ids := make([]int, 0, len(authCols))
-	for id := range authCols {
-		ids = append(ids, id)
+	for rows.Next() {
+		var e rawEdge
+		var srcTitle, dstTitle *string
+		var srcVer, dstVer int64
+		var evBytes []byte
+		if serr := rows.Scan(
+			&e.srcColID, &e.srcExt, &srcTitle, &srcVer,
+			&e.dstColID, &e.dstExt, &dstTitle, &dstVer,
+			&e.rel, &e.weight, &e.prov, &evBytes,
+		); serr != nil {
+			return nil, false, serr
+		}
+		if len(evBytes) > 0 && string(evBytes) != "{}" {
+			var ev map[string]string
+			if jerr := json.Unmarshal(evBytes, &ev); jerr == nil && len(ev) > 0 {
+				e.evidence = ev
+			}
+		}
+		authEdges = append(authEdges, authorizedEdge{
+			edge: e,
+			srcND: NodeDTO{
+				Collection: authCols[e.srcColID].Collection.Name,
+				ExternalID: e.srcExt,
+				Title:      srcTitle,
+				Version:    strconv.FormatInt(srcVer, 10),
+			},
+			dstND: NodeDTO{
+				Collection: authCols[e.dstColID].Collection.Name,
+				ExternalID: e.dstExt,
+				Title:      dstTitle,
+				Version:    strconv.FormatInt(dstVer, 10),
+			},
+		})
 	}
-	return ids
+	if rerr := rows.Err(); rerr != nil {
+		return nil, false, rerr
+	}
+	if len(authEdges) > wantLimit {
+		capped = true
+		authEdges = authEdges[:wantLimit]
+	}
+	return authEdges, capped, nil
 }
 
 func toEdgeDTO(authCols map[int]AuthorizedCollection, e rawEdge, dir string) EdgeDTO {
@@ -426,7 +412,7 @@ func (s *Service) Neighbors(ctx context.Context, authCols map[int]AuthorizedColl
 		return nil, ErrNotFound
 	}
 
-	authEdges, capped, scanLimited, err := s.fetchAuthorizedEdges(ctx, authCols, []nodeKey{seedKey}, dir, req.Relations, req.Provenances, limit)
+	authEdges, capped, err := s.fetchAuthorizedEdges(ctx, authCols, []nodeKey{seedKey}, dir, req.Relations, req.Provenances, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -436,9 +422,6 @@ func (s *Service) Neighbors(ctx context.Context, authCols map[int]AuthorizedColl
 		Processed: int64(len(authEdges)),
 		Limit:     limit,
 		Capped:    capped,
-	}
-	if scanLimited {
-		cov.AddDegradedLeg("edge_scan_budget")
 	}
 	cov.Finalize()
 
@@ -473,7 +456,7 @@ func (s *Service) Neighbors(ctx context.Context, authCols map[int]AuthorizedColl
 }
 
 // Path finds the shortest bounded BFS path between Source and Target while enforcing
-// collection grants and mandatory row-level scope filters at EVERY hop before limiting or counting.
+// collection grants and mandatory row-level scope filters inside SQL before limiting or counting.
 func (s *Service) Path(ctx context.Context, authCols map[int]AuthorizedCollection, req PathRequest) (*PathResult, error) {
 	dir, err := normalizeDirection(req.Direction)
 	if err != nil {
@@ -525,15 +508,12 @@ func (s *Service) Path(ctx context.Context, authCols map[int]AuthorizedCollectio
 
 	found := false
 	for hop := 1; hop <= maxHops && len(frontier) > 0 && !found; hop++ {
-		authEdges, capped, scanLimited, err := s.fetchAuthorizedEdges(ctx, authCols, frontier, dir, req.Relations, req.Provenances, DefaultPathMaxExpand)
+		authEdges, capped, err := s.fetchAuthorizedEdges(ctx, authCols, frontier, dir, req.Relations, req.Provenances, DefaultPathMaxExpand)
 		if err != nil {
 			return nil, err
 		}
 		if capped {
 			cov.Capped = true
-		}
-		if scanLimited {
-			cov.AddDegradedLeg("edge_scan_budget")
 		}
 		frontierSet := make(map[nodeKey]bool, len(frontier))
 		for _, f := range frontier {
@@ -598,8 +578,7 @@ func (s *Service) Path(ctx context.Context, authCols map[int]AuthorizedCollectio
 	return &PathResult{Found: true, Hops: len(edges), Nodes: nodes, Edges: edges, Coverage: cov}, nil
 }
 
-// Subgraph extracts a bounded, per-hop-authorized visualization subgraph expanding from Seeds.
-// Unauthorized edges are excluded before limits and coverage counts are computed.
+// Subgraph extracts a bounded, SQL-authorized visualization subgraph expanding from Seeds.
 func (s *Service) Subgraph(ctx context.Context, authCols map[int]AuthorizedCollection, req SubgraphRequest) (*SubgraphResult, error) {
 	if len(req.Seeds) == 0 || len(req.Seeds) > 20 {
 		return nil, fmt.Errorf("%w: seeds must contain 1..20 entries", ErrBadRequest)
@@ -675,15 +654,12 @@ func (s *Service) Subgraph(ctx context.Context, authCols map[int]AuthorizedColle
 	cov := db.SemanticCoverage{Eligible: int64(len(nodes)), Processed: int64(len(nodes)), Limit: maxNodes}
 
 	for d := 0; d < depth && len(frontier) > 0 && len(edges) < maxEdges; d++ {
-		authEdges, capped, scanLimited, err := s.fetchAuthorizedEdges(ctx, authCols, frontier, dir, req.Relations, req.Provenances, maxEdges)
+		authEdges, capped, err := s.fetchAuthorizedEdges(ctx, authCols, frontier, dir, req.Relations, req.Provenances, maxEdges)
 		if err != nil {
 			return nil, err
 		}
 		if capped {
 			cov.Capped = true
-		}
-		if scanLimited {
-			cov.AddDegradedLeg("edge_scan_budget")
 		}
 
 		var nextFrontier []nodeKey
@@ -699,7 +675,6 @@ func (s *Service) Subgraph(ctx context.Context, authCols map[int]AuthorizedColle
 				cov.Capped = true
 				continue
 			}
-			// Check node budget before admitting endpoints so dropped edges cannot leave disconnected nodes.
 			needNodes := 0
 			if _, has := nodeMap[srcK]; !has {
 				needNodes++

@@ -86,6 +86,18 @@ func (f *Fetcher) IsAllowed(rawURI string) bool {
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return false
 	}
+	// Strictly reject dot-segment traversal (raw or percent-encoded) and backslashes so prefix
+	// matching cannot escape an allowlisted path when upstream servers normalize paths.
+	rawPath := parsed.EscapedPath()
+	lowerPath := strings.ToLower(rawPath)
+	if strings.Contains(rawPath, `\`) || strings.Contains(lowerPath, "%5c") || strings.Contains(lowerPath, "%2e") {
+		return false
+	}
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
 	norm := parsed.String()
 	for _, pref := range f.AllowedPrefixes {
 		pref = strings.TrimSpace(pref)

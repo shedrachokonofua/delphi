@@ -2,11 +2,13 @@ package sqlquery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	pgvector "github.com/pgvector/pgvector-go"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/filter"
@@ -615,7 +617,10 @@ func (e *Executor) evalSimilarMacro(ctx context.Context, m SearchMacro) ([]Score
 		return nil, cov, nil
 	}
 	col := m.AuthCol.Collection
-	eligible, embedded, _ := e.countAuthorizedRecordCoverage(ctx, m.AuthCol)
+	eligible, embedded, cerr := e.countAuthorizedRecordCoverage(ctx, m.AuthCol)
+	if cerr != nil {
+		return nil, cov, cerr
+	}
 	cov.Eligible = eligible
 	cov.Unembedded = max(0, eligible-embedded)
 	if !col.HasManagedVectors() || col.ActiveGeneration == 0 {
@@ -640,11 +645,14 @@ func (e *Executor) evalSimilarMacro(ctx context.Context, m SearchMacro) ([]Score
 		ORDER BY p.chunk_index ASC
 		LIMIT 1`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable(), compiled.SQL), seedArgs...,
 	).Scan(&seedHV)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		cov.AddDegradedLeg("seed_missing_or_unembedded")
 		cov.Excluded = eligible
 		cov.Finalize()
 		return nil, cov, nil
+	}
+	if err != nil {
+		return nil, cov, err
 	}
 
 	// Score authorized records by exact FP16 cosine similarity (fetch cap+1 to detect truncation honestly)
@@ -767,6 +775,10 @@ func (e *Executor) evalNeighborsMacro(ctx context.Context, m SearchMacro) ([]Sco
 					nextSet[dst] = true
 				}
 			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			rows.Close()
+			return nil, cov, rerr
 		}
 		rows.Close()
 		nextScores := map[string]float64{}

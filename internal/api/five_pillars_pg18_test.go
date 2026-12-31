@@ -158,7 +158,7 @@ CREATE TABLE record_links (
 );
 CREATE TABLE feedback_events (
   id                 BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  interaction_id     TEXT NOT NULL UNIQUE,
+  interaction_id     TEXT NOT NULL,
   search_id          TEXT,
   collection_id      INT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
   record_external_id TEXT NOT NULL,
@@ -175,7 +175,8 @@ CREATE TABLE feedback_events (
   supersedes_id      TEXT,
   retracted_at       TIMESTAMPTZ,
   metadata           JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (issuer, subject, interaction_id)
 );
 CREATE TABLE search_feature_logs (
   search_id          TEXT NOT NULL,

@@ -101,8 +101,11 @@ func IsEntryStale(entry map[string]any, tg db.AutoTaggerConfig, recEpoch, recVer
 		return true, "rubric_rev_mismatch"
 	}
 	if recEpoch > 0 {
-		if se, ok := asInt64(entry["source_epoch"]); !ok || se != recEpoch {
-			return true, "source_epoch_stale"
+		// Only flag source_epoch mismatch when present so pre-upgrade legacy labels are not mass-reclassified.
+		if _, present := entry["source_epoch"]; present {
+			if se, ok := asInt64(entry["source_epoch"]); !ok || se != recEpoch {
+				return true, "source_epoch_stale"
+			}
 		}
 	}
 	if sv, ok := asInt64(entry["source_version"]); !ok || sv < recVersion {
@@ -199,6 +202,9 @@ func (s *Service) DetectStale(ctx context.Context, col *db.Collection, mandatory
 	if err != nil {
 		return nil, err
 	}
+	if err := validateExpectedModelRevs(selected, expectedModelRevs); err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 200
 	}
@@ -293,8 +299,11 @@ func (s *Service) StartBackfill(ctx context.Context, col *db.Collection, req Sta
 	if err != nil {
 		return nil, err
 	}
-	_, names, err := resolveTaggers(configured, req.Taggers)
+	selected, names, err := resolveTaggers(configured, req.Taggers)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateExpectedModelRevs(selected, req.ExpectedModelRevs); err != nil {
 		return nil, err
 	}
 	staleOnly := true
@@ -481,7 +490,9 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 		return failRun(err)
 	}
 	var eligible int64
-	_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s r WHERE NOT r.deleted AND %s`, col.RecordsTable(), cntCompiled.SQL), cntCompiled.Args...).Scan(&eligible)
+	if err := s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s r WHERE NOT r.deleted AND %s`, col.RecordsTable(), cntCompiled.SQL), cntCompiled.Args...).Scan(&eligible); err != nil {
+		return failRun(fmt.Errorf("count eligible backfill records: %w", err))
+	}
 	_, _ = s.Store.Pool.Exec(ctx, `UPDATE public.tagger_backfill_runs SET records_eligible = $2 WHERE id = $1`, runID, eligible)
 
 	for {
@@ -490,6 +501,27 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 		}
 		if err := renewLease(); err != nil {
 			return err
+		}
+		// Re-read current collection auto_taggers every batch so an older run never overwrites a newer rubric.
+		liveConfigured, cerr := s.Store.GetAutoTaggers(ctx, colID)
+		if cerr != nil {
+			return failRun(cerr)
+		}
+		liveByName := make(map[string]db.AutoTaggerConfig, len(liveConfigured))
+		for _, lt := range liveConfigured {
+			liveByName[lt.Name] = lt
+		}
+		activeSelected := make([]db.AutoTaggerConfig, 0, len(selected))
+		for _, tg := range selected {
+			if cur, ok := liveByName[tg.Name]; ok && cur.RubricRev == tg.RubricRev {
+				activeSelected = append(activeSelected, tg)
+			}
+		}
+		if len(activeSelected) == 0 {
+			_, _ = s.Store.Pool.Exec(ctx, `
+				UPDATE public.tagger_backfill_runs SET status = 'cancelled', error = 'superseded by newer rubric config', completed_at = now()
+				WHERE id = $1 AND status NOT IN ('completed', 'failed')`, runID)
+			return nil
 		}
 		var shouldCancel bool
 		if err := s.Store.Pool.QueryRow(ctx, `SELECT cancel_requested FROM public.tagger_backfill_runs WHERE id = $1`, runID).Scan(&shouldCancel); err != nil {
@@ -569,7 +601,7 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 		for _, rr := range batch {
 			scanned++
 			lastID = rr.id
-			for _, tg := range selected {
+			for _, tg := range activeSelected {
 				var entry map[string]any
 				if rr.derived != nil {
 					entry = rr.derived[tg.Name]
@@ -662,14 +694,14 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 	return err
 }
 
-// CancelBackfill marks a pending or running backfill run for cancellation.
+// CancelBackfill marks any non-terminal backfill run ('pending', 'running', or 'retrying') for cancellation.
 func (s *Service) CancelBackfill(ctx context.Context, col *db.Collection, runID uuid.UUID) (*BackfillRun, error) {
 	tag, err := s.Store.Pool.Exec(ctx, `
 		UPDATE public.tagger_backfill_runs
 		SET cancel_requested = true,
-		    status = CASE WHEN status = 'pending' THEN 'cancelled' ELSE status END,
-		    completed_at = CASE WHEN status = 'pending' THEN now() ELSE completed_at END
-		WHERE id = $1 AND collection_id = $2 AND status IN ('pending', 'running')`,
+		    status = CASE WHEN status IN ('pending', 'retrying') THEN 'cancelled' ELSE status END,
+		    completed_at = CASE WHEN status IN ('pending', 'retrying') THEN now() ELSE completed_at END
+		WHERE id = $1 AND collection_id = $2 AND status IN ('pending', 'running', 'retrying')`,
 		runID, col.ID,
 	)
 	if err != nil {
@@ -680,6 +712,22 @@ func (s *Service) CancelBackfill(ctx context.Context, col *db.Collection, runID 
 		return s.GetRun(ctx, col, runID)
 	}
 	return s.GetRun(ctx, col, runID)
+}
+
+func validateExpectedModelRevs(selected []db.AutoTaggerConfig, revs map[string]string) error {
+	if len(revs) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(selected))
+	for _, tg := range selected {
+		allowed[tg.Name] = true
+	}
+	for k := range revs {
+		if !allowed[k] {
+			return fmt.Errorf("%w: unknown tagger %q in expected_model_revs", ErrBadRequest, k)
+		}
+	}
+	return nil
 }
 
 // SetManualDerived records a human-verified override at records.derived[key] with source="manual",

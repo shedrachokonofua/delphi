@@ -22,6 +22,10 @@ func TestIsEntryStale(t *testing.T) {
 	if stale, reason := IsEntryStale(map[string]any{"rubric_rev": "v2", "source_epoch": float64(1), "source_version": float64(100)}, tg, 2, 1, ""); !stale || reason != "source_epoch_stale" {
 		t.Fatalf("expected source_epoch_stale after epoch rotation, got %v %q", stale, reason)
 	}
+	// Legacy entries written before source_epoch tracking must NOT trigger mass reclassification.
+	if stale, reason := IsEntryStale(map[string]any{"rubric_rev": "v2", "source_version": float64(2), "model_rev": "m2"}, tg, 2, 2, "m2"); stale || reason != "fresh" {
+		t.Fatalf("expected legacy missing source_epoch treated as fresh, got stale=%v reason=%q", stale, reason)
+	}
 	if stale, reason := IsEntryStale(map[string]any{"rubric_rev": "v2", "source_epoch": float64(1), "source_version": float64(1)}, tg, 1, 2, ""); !stale || reason != "source_version_stale" {
 		t.Fatalf("expected source_version_stale, got %v %q", stale, reason)
 	}

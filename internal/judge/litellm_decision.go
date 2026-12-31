@@ -94,8 +94,9 @@ func NewLiteLLMDecisionJudge(providerName, baseURL, apiKey, model string, requir
 	}
 }
 
-func (j *LiteLLMDecisionJudge) Name() string            { return j.ProviderName }
-func (j *LiteLLMDecisionJudge) RequiresEgress() bool    { return j.Egress }
+func (j *LiteLLMDecisionJudge) Name() string         { return j.ProviderName }
+func (j *LiteLLMDecisionJudge) RequiresEgress() bool { return j.Egress }
+func (j *LiteLLMDecisionJudge) SupportsImages() bool { return false }
 func (j *LiteLLMDecisionJudge) Prewarm(context.Context) {}
 
 func (j *LiteLLMDecisionJudge) endpoint() string {

@@ -229,8 +229,8 @@
             "type": "string"
           },
           "after_seq": {
-            "description": "Resume strictly after this commit-safe cursor ('\u003ctxid\u003e:\u003cseq\u003e') or decimal sequence (default '0').",
-            "pattern": "^[0-9]+(:[0-9]+)?$",
+            "description": "Resume strictly after this restore-safe cursor ('\u003cepoch\u003e:\u003ctxid\u003e:\u003cseq\u003e'), legacy '\u003ctxid\u003e:\u003cseq\u003e', or '0'.",
+            "pattern": "^(0|[0-9]+:[0-9]+|[A-Za-z0-9-]+:[0-9]+:[0-9]+)$",
             "type": "string"
           },
           "event_kinds": {
@@ -3747,7 +3747,8 @@
               "resolved",
               "missing_passage",
               "stale_version",
-              "not_found"
+              "not_found",
+              "budget_exceeded"
             ],
             "type": "string"
           },
@@ -6328,6 +6329,7 @@
             "enum": [
               "pending",
               "running",
+              "retrying",
               "completed",
               "failed",
               "cancelled"
@@ -7071,6 +7073,112 @@
           }
         },
         "summary": "List collection changes",
+        "tags": [
+          "Changes"
+        ]
+      }
+    },
+    "/v1/collections/{col}/changes/stream": {
+      "get": {
+        "description": "Permission-aware, cursor-resumable Server-Sent Events stream over committed change events. Supports Last-Event-ID header (takes precedence over after_seq), composite restore-safe cursor '\u003cepoch\u003e:\u003ctxid\u003e:\u003cseq\u003e', emits 'event: cursor' on filtered pages so EventSource advances past foreign traffic, and emits 'event: stream_closed' (reason: token_expired | access_revoked | resync_required | internal_error | deadline_or_disconnect) when terminating.",
+        "operationId": "streamCollectionChanges",
+        "parameters": [
+          {
+            "description": "Collection name.",
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional composite cursor '\u003cepoch\u003e:\u003ctxid\u003e:\u003cseq\u003e' (takes precedence over after_seq).",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Resume strictly after '0' or composite cursor '\u003cepoch\u003e:\u003ctxid\u003e:\u003cseq\u003e'.",
+            "in": "query",
+            "name": "after_seq",
+            "schema": {
+              "default": "0",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated event kinds: upsert,delete,semantic_ready,derived_updated,rubric_invalidated.",
+            "in": "query",
+            "name": "kinds",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Polling interval in milliseconds (100-10000, default 1000).",
+            "in": "query",
+            "name": "poll_ms",
+            "schema": {
+              "default": 1000,
+              "maximum": 10000,
+              "minimum": 100,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Optional maximum number of emitted events before closing (1-1000).",
+            "in": "query",
+            "name": "max_events",
+            "schema": {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum stream duration in seconds (1-300, default 300).",
+            "in": "query",
+            "name": "max_duration_s",
+            "schema": {
+              "default": 300,
+              "maximum": 300,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "text/event-stream yielding change events, 'cursor' checkpoints, heartbeats, and 'stream_closed' termination events."
+          },
+          "401": {
+            "description": "Unauthenticated."
+          },
+          "403": {
+            "description": "Forbidden."
+          },
+          "404": {
+            "description": "Collection not found."
+          },
+          "409": {
+            "description": "Change feed epoch mismatch; resync from cursor 0."
+          },
+          "422": {
+            "description": "Invalid cursor or event kind filter."
+          }
+        },
+        "summary": "Stream collection changes (SSE)",
         "tags": [
           "Changes"
         ]
@@ -10451,7 +10559,7 @@
     },
     "/v1/rank": {
       "post": {
-        "description": "Statelessly rank arbitrary unindexed candidates (text, images, structured attributes) against personal preferences and a typed rubric. Never persists candidates, forces NoCache=true on model calls, enforces explicit egress controls (allow_external requires global admin), returns per-item scores/uncertainty/explanations, and abstains gracefully on low confidence or provider failure.",
+        "description": "Statelessly rank arbitrary unindexed candidates (text, inline base64 images, structured attributes) against personal preferences and a typed rubric. Never persists candidates, forces NoCache=true on model calls, enforces explicit egress controls (allow_external requires global admin), returns aggregate scores/uncertainty/explanations, and abstains gracefully on low confidence or provider failure.",
         "operationId": "rankCandidates",
         "requestBody": {
           "content": {

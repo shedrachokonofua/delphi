@@ -25,6 +25,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
 	delphimcp "github.com/shedrachokonofua/delphi/internal/mcp"
+	"github.com/shedrachokonofua/delphi/internal/media"
 	"github.com/shedrachokonofua/delphi/internal/rank"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
@@ -360,7 +361,7 @@ func TestDelphiAllEightImprovementsPG18(t *testing.T) {
 		t.Fatalf("transient rank mutated records table: %d -> %d", beforeRecs, afterRecs)
 	}
 
-	// 6. Change feed: alice sees pub-a & pub-b, NEVER secret-mid; delete of secret-mid emits redacted marker.
+	// 6. Change feed: alice sees pub-a & pub-b, NEVER secret-mid; foreign delete emits ZERO signal (no redacted leak!).
 	resp, body = doJSON(t, ts, http.MethodDelete, "/v1/collections/notes/records/secret-mid", adminTok, nil)
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("delete secret-mid: %d %v", resp.StatusCode, body)
@@ -376,8 +377,8 @@ func TestDelphiAllEightImprovementsPG18(t *testing.T) {
 	if strings.Contains(string(rawEvents), "secret-mid") {
 		t.Fatalf("SECURITY VIOLATION: alice change feed leaked secret-mid: %s", string(rawEvents))
 	}
-	if !strings.Contains(string(rawEvents), `"redacted":true`) {
-		t.Fatalf("expected redacted delete marker for foreign tombstone, got: %s", string(rawEvents))
+	if strings.Contains(string(rawEvents), `"redacted":true`) {
+		t.Fatalf("SECURITY VIOLATION: foreign delete leaked redacted marker timing/volume: %s", string(rawEvents))
 	}
 
 	// 7. Graph exploration: re-create secret-mid (live) so path pub-a -> secret-mid -> pub-b exists for admin,
@@ -635,5 +636,191 @@ func TestDelphiAllEightImprovementsPG18(t *testing.T) {
 	rawBigCtx, _ := json.Marshal(body)
 	if resp.StatusCode != http.StatusOK || body["status"] != "resolved" || !strings.Contains(string(rawBigCtx), "c-center-1") {
 		t.Fatalf("expected requested center chunk c-center-1 preserved under tight token budget, got %d %s", resp.StatusCode, string(rawBigCtx))
+	}
+
+	// 11. Final-round Claude review regressions verified live against PG18:
+	// (P1-4) media.IsAllowed rejects traversal segments; /v1/rank rejects caller-supplied image_uri.
+	mf := media.NewFetcher([]string{"https://media.example.com/allowed/"}, 1024, "")
+	for _, bad := range []string{
+		"https://media.example.com/allowed/../private/x",
+		"https://media.example.com/allowed/%2e%2e/private/x",
+		`https://media.example.com/allowed\..\private\x`,
+	} {
+		if mf.IsAllowed(bad) {
+			t.Fatalf("media.IsAllowed failed to reject traversal URL %q", bad)
+		}
+	}
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/rank", aliceTok, map[string]any{
+		"query":      "boot",
+		"provider":   "local_rerank",
+		"candidates": []map[string]any{{"id": "img1", "image_uri": "https://media.example.com/allowed/a.jpg"}},
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 rejecting caller-supplied image_uri on /v1/rank, got %d", resp.StatusCode)
+	}
+	// (P2-17) WHERE (:since IS NULL OR occurred_at >= :since) with kind=null prepares cleanly.
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/sql", aliceTok, map[string]any{
+		"sql":    `SELECT external_id FROM records WHERE (:since IS NULL OR updated_at >= :since) ORDER BY external_id`,
+		"params": map[string]any{"since": map[string]any{"kind": "null"}},
+	})
+	if resp.StatusCode != http.StatusOK || body["row_count"] != float64(3) {
+		t.Fatalf("expected 3 scoped rows for NULL timestamp param filter, got %d %v", resp.StatusCode, body)
+	}
+	// (P2-7 / P2-10) Same interaction_id across two distinct principals is isolated; explicit polarity=-1 yields negative weight.
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/feedback", adminTok, map[string]any{
+		"interaction_id": "rel-1", "collection": "notes", "record_external_id": "pub-a",
+		"dimension": "intent", "action": "consider", "polarity": -1,
+	})
+	if resp.StatusCode != http.StatusOK || body["recorded"] != true {
+		t.Fatalf("expected per-principal interaction_id 'rel-1' accepted for admin, got %d %v", resp.StatusCode, body)
+	}
+	var negWeight float64
+	if err := store.Pool.QueryRow(ctx, `SELECT weight FROM feedback_events WHERE subject = 'admin-sub' AND interaction_id = 'rel-1'`).Scan(&negWeight); err != nil || negWeight >= 0 {
+		t.Fatalf("expected negative weight derived from polarity=-1, got %v (err=%v)", negWeight, err)
+	}
+	// (P2-19) indexed_write_seq does not regress when newest record is deleted.
+	resp, body = doJSON(t, ts, http.MethodDelete, "/v1/collections/notes/records/pub-big", adminTok, nil)
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("delete pub-big: %d %v", resp.StatusCode, body)
+	}
+	var delSeq int64
+	_ = store.Pool.QueryRow(ctx, `SELECT max(write_seq) FROM public.records WHERE collection_id = (SELECT id FROM collections WHERE name='notes') AND external_id='pub-big'`).Scan(&delSeq)
+	resp, body = doJSON(t, ts, http.MethodGet, "/v1/collections/notes/coverage?exact=true", adminTok, nil)
+	gotIdxSeq, _ := body["indexed_write_seq"].(float64)
+	if int64(gotIdxSeq) < delSeq {
+		t.Fatalf("indexed_write_seq regressed on delete: got %v < tombstone write_seq %d", gotIdxSeq, delSeq)
+	}
+	// (P2-24) MCP get_context returns version as JSON string and preserves expand_neighbors=0.
+	mcpCtxOut := callMCP("get_context", map[string]any{
+		"collection": "notes", "external_id": "pub-a", "chunk_id": "c-rail", "expand_neighbors": 0,
+	})
+	if !strings.Contains(mcpCtxOut, `"version": "2"`) && !strings.Contains(mcpCtxOut, `\"version\": \"2\"`) {
+		t.Fatalf("expected MCP get_context version as decimal string, got: %s", mcpCtxOut)
+	}
+	if strings.Contains(mcpCtxOut, "c-intro") {
+		t.Fatalf("expected MCP get_context expand_neighbors=0 to exclude c-intro, got: %s", mcpCtxOut)
+	}
+	// (P2-8) Epoch mismatch returns 409 Conflict on HTTP pull and SSE.
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/changes", aliceTok, map[string]any{
+		"after_seq": "bad-epoch:1:1",
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on stale change feed epoch, got %d", resp.StatusCode)
+	}
+	// (P1-1) SSE advances cursor past >100 foreign records without stalling.
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/changes", adminTok, map[string]any{
+		"after_seq": "0",
+		"limit":     500,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("read baseline cursor: %d %v", resp.StatusCode, body)
+	}
+	baseCursor, _ := body["next_cursor"].(string)
+	for i := 0; i < 105; i++ {
+		if _, derr := store.AppendChangeEvent(ctx, db.ChangeEvent{
+			CollectionID:   colNotes.ID,
+			ExternalID:     fmt.Sprintf("foreign-spam-%d", i),
+			EventKind:      db.ChangeEventUpsert,
+			RecordVersion:  1,
+			RecordWriteSeq: int64(1000 + i),
+		}); derr != nil {
+			t.Fatal(derr)
+		}
+	}
+	// Append one visible event for alice's pub-a after the 105 foreign rows.
+	if _, derr := store.AppendChangeEvent(ctx, db.ChangeEvent{
+		CollectionID:   colNotes.ID,
+		ExternalID:     "pub-a",
+		EventKind:      db.ChangeEventDerivedUpdated,
+		RecordVersion:  2,
+		RecordWriteSeq: 2,
+		DerivedKey:     "style",
+		RubricRev:      "v9",
+	}); derr != nil {
+		t.Fatal(derr)
+	}
+	sseCtx2, sseCancel2 := context.WithTimeout(ctx, 5*time.Second)
+	defer sseCancel2()
+	req2, _ := http.NewRequestWithContext(sseCtx2, http.MethodGet, ts.URL+"/v1/collections/notes/changes/stream?after_seq="+baseCursor+"&max_events=1&poll_ms=100", nil)
+	req2.Header.Set("Authorization", "Bearer "+aliceTok)
+	sresp2, err2 := http.DefaultClient.Do(req2)
+	if err2 != nil {
+		t.Fatalf("SSE drain >100 foreign rows failed: %v", err2)
+	}
+	var sseBuf bytes.Buffer
+	_, _ = sseBuf.ReadFrom(sresp2.Body)
+	sresp2.Body.Close()
+	if !strings.Contains(sseBuf.String(), `"rubric_rev":"v9"`) {
+		t.Fatalf("SSE stalled on >100 filtered foreign events! body=%s", sseBuf.String())
+	}
+	// (P2-5) Graph neighbors SQL pushdown ignores 2005 hidden high-weight edges and still returns visible low-weight edge!
+	for i := 0; i < 2005; i++ {
+		if _, lerr := store.Pool.Exec(ctx, `
+			INSERT INTO record_links (src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation, weight, provenance)
+			VALUES ($1, 'pub-a', $1, $2, 'hidden_spam', 1.0, 'test')`, colNotes.ID, fmt.Sprintf("hidden-%d", i)); lerr != nil {
+			t.Fatal(lerr)
+		}
+	}
+	if _, lerr := store.Pool.Exec(ctx, `
+		INSERT INTO record_links (src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation, weight, provenance)
+		VALUES ($1, 'pub-a', $1, 'pub-b', 'low_vis', 0.01, 'test')`, colNotes.ID); lerr != nil {
+		t.Fatal(lerr)
+	}
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/graph/neighbors", aliceTok, map[string]any{
+		"collection": "notes", "external_id": "pub-a", "direction": "out", "limit": 10,
+	})
+	rawVisNbr, _ := json.Marshal(body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(rawVisNbr), `"pub-b"`) || strings.Contains(string(rawVisNbr), "hidden-") {
+		t.Fatalf("graph SQL pushdown failed under 2005 hidden edges: %d %s", resp.StatusCode, string(rawVisNbr))
+	}
+	// (P1-2) Older tagger backfill stops cleanly when rubric config is bumped mid-run.
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/collections/notes/taggers", adminTok, map[string]any{
+		"taggers": []map[string]any{
+			{"name": "silhouette", "provider": "local_rerank", "question": "What silhouette?", "options": []string{"chunky", "sleek"}, "rubric_rev": "v2"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set taggers v2: %d", resp.StatusCode)
+	}
+	colNotes, _ = store.GetCollection(ctx, "notes")
+	var pubAID, pubAEpoch, pubAVer int64
+	if err := store.Pool.QueryRow(ctx, `SELECT id, epoch_seq, version FROM public.records WHERE collection_id = $1 AND external_id = 'pub-a'`, colNotes.ID).Scan(&pubAID, &pubAEpoch, &pubAVer); err != nil {
+		t.Fatal(err)
+	}
+	// Insert a stale v2 tag job (matching AutoTaggerConfig schema), then bump collection config to v3.
+	if _, err := store.Pool.Exec(ctx, `
+		INSERT INTO public.jobs (priority, job_kind, dedupe_key, collection_id, record_id, epoch_seq, record_version, payload, status)
+		VALUES (2, 'tag', $1, $2, $3, $4, $5, '{"name":"silhouette","rubric_rev":"v2","provider":"local_rerank","question":"q","options":["chunky","sleek"]}'::jsonb, 'pending')
+		ON CONFLICT (dedupe_key) DO UPDATE SET status='pending', payload=EXCLUDED.payload, attempts=0, last_error='', lease_token=NULL, lease_until=NULL, available_at=now()`,
+		fmt.Sprintf("tag:silhouette:c%d:r%d:stale-test", colNotes.ID, pubAID), colNotes.ID, pubAID, pubAEpoch, pubAVer); err != nil {
+		t.Fatal(err)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/collections/notes/taggers", adminTok, map[string]any{
+		"taggers": []map[string]any{
+			{"name": "silhouette", "provider": "local_rerank", "question": "What silhouette?", "options": []string{"chunky", "sleek"}, "rubric_rev": "v3"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("bump taggers to v3: %d", resp.StatusCode)
+	}
+	// First seed pub-a with v3 label, then drain stale v2 job — worker must NOT overwrite v3!
+	if _, err := store.Pool.Exec(ctx, `
+		UPDATE public.records SET derived = jsonb_set(derived, '{silhouette}', '{"label":"sleek","rubric_rev":"v3","source":"auto"}'::jsonb, true)
+		WHERE collection_id = $1 AND external_id = 'pub-a'`, colNotes.ID); err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		worked, werr := w.ProcessOne(ctx)
+		if werr != nil {
+			t.Fatalf("worker stale tag drain: %v", werr)
+		}
+		if !worked {
+			break
+		}
+	}
+	var gotLabel, gotRev string
+	_ = store.Pool.QueryRow(ctx, `SELECT derived->'silhouette'->>'label', derived->'silhouette'->>'rubric_rev' FROM public.records WHERE collection_id = $1 AND external_id = 'pub-a'`, colNotes.ID).Scan(&gotLabel, &gotRev)
+	if gotRev != "v3" || gotLabel != "sleek" {
+		t.Fatalf("P1-2 VIOLATION: stale v2 tag job overwrote v3 label: label=%q rev=%q", gotLabel, gotRev)
 	}
 }

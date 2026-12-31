@@ -479,6 +479,18 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	var m19 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0019_final_fixes')`).Scan(&m19); err != nil {
+		return err
+	}
+	if !m19 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0019SQL); err != nil {
+			return fmt.Errorf("0019_final_fixes.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0019_final_fixes') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
 	if err := ensureReadOnlyRoleGrants(ctx, conn); err != nil {
 		return fmt.Errorf("ensure delphi_readonly grants: %w", err)
 	}

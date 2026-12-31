@@ -25,11 +25,17 @@ func TestValidateEventKinds(t *testing.T) {
 	if _, err := ValidateEventKinds([]string{"bogus"}); !errors.Is(err, ErrBadRequest) {
 		t.Fatalf("expected ErrBadRequest for unknown kind, got %v", err)
 	}
-	if tx, seq, leg, err := ParseCursor("42:105"); err != nil || tx != "42" || seq != 105 || leg {
-		t.Fatalf("unexpected composite cursor parse: tx=%q seq=%d leg=%v err=%v", tx, seq, leg, err)
+	if ep, tx, seq, err := ParseCursor("ep1:42:105"); err != nil || ep != "ep1" || tx != "42" || seq != 105 {
+		t.Fatalf("unexpected 3-part composite cursor parse: ep=%q tx=%q seq=%d err=%v", ep, tx, seq, err)
 	}
-	if tx, seq, leg, err := ParseCursor("99"); err != nil || tx != "0" || seq != 99 || !leg {
-		t.Fatalf("unexpected legacy cursor parse: tx=%q seq=%d leg=%v err=%v", tx, seq, leg, err)
+	if ep, tx, seq, err := ParseCursor("42:105"); err != nil || ep != "" || tx != "42" || seq != 105 {
+		t.Fatalf("unexpected 2-part cursor parse: ep=%q tx=%q seq=%d err=%v", ep, tx, seq, err)
+	}
+	if _, _, _, err := ParseCursor("99"); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("expected ErrBadRequest for bare non-zero cursor, got %v", err)
+	}
+	if ep, tx, seq, err := ParseCursor("0"); err != nil || ep != "" || tx != "0" || seq != 0 {
+		t.Fatalf("unexpected zero cursor parse: ep=%q tx=%q seq=%d err=%v", ep, tx, seq, err)
 	}
 	if _, _, _, err := ParseCursor("bad:cursor"); !errors.Is(err, ErrBadRequest) {
 		t.Fatalf("expected ErrBadRequest for invalid cursor, got %v", err)
@@ -112,7 +118,11 @@ func TestChangeFeedScopeAndCursorPG18(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s3, err := store.AppendChangeEvent(ctx, db.ChangeEvent{CollectionID: col.ID, ExternalID: "doc-b", EventKind: db.ChangeEventDelete, RecordVersion: 2, RecordWriteSeq: 12})
+	s3, err := store.AppendChangeEvent(ctx, db.ChangeEvent{CollectionID: col.ID, ExternalID: "doc-b", EventKind: db.ChangeEventDelete, RecordVersion: 2, RecordWriteSeq: 12, PreRow: []byte(`{"fields":{"tenant":"b"}}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3a, err := store.AppendChangeEvent(ctx, db.ChangeEvent{CollectionID: col.ID, ExternalID: "doc-a-del", EventKind: db.ChangeEventDelete, RecordVersion: 2, RecordWriteSeq: 13, PreRow: []byte(`{"fields":{"tenant":"a"}}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,30 +137,35 @@ func TestChangeFeedScopeAndCursorPG18(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Scoped caller: must see doc-a upsert, skip doc-b upsert, receive REDACTED delete marker for doc-b, and see doc-a derived_updated.
-	res, err := svc.ListChanges(ctx, col, Request{AfterSeq: 0, Limit: 10, MandatoryFilter: scope})
+	// Scoped caller: sees doc-a upsert, zero signal for doc-b upsert/delete, full tombstone for doc-a-del, and doc-a derived_updated.
+	res, err := svc.ListChanges(ctx, col, Request{AfterCursor: "0", Limit: 10, MandatoryFilter: scope})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(res.Events) != 3 {
-		t.Fatalf("expected 3 scoped events (doc-a upsert, redacted delete, doc-a derived_updated), got %+v", res.Events)
+		t.Fatalf("expected 3 scoped events (doc-a upsert, doc-a-del tombstone, doc-a derived_updated), got %+v", res.Events)
 	}
 	if res.Events[0].ExternalID != "doc-a" || res.Events[0].Seq != strconv.FormatInt(s1, 10) {
 		t.Fatalf("unexpected first event: %+v", res.Events[0])
 	}
-	if !res.Events[1].Redacted || res.Events[1].ExternalID != "" || res.Events[1].Seq != strconv.FormatInt(s3, 10) {
-		t.Fatalf("expected redacted delete without leaking external_id, got %+v", res.Events[1])
+	if res.Events[1].ExternalID != "doc-a-del" || res.Events[1].EventKind != db.ChangeEventDelete || res.Events[1].Seq != strconv.FormatInt(s3a, 10) {
+		t.Fatalf("expected full tombstone for own delete, got %+v", res.Events[1])
 	}
 	if res.Events[2].EventKind != db.ChangeEventDerivedUpdated || res.Events[2].DerivedKey != "style" || res.Events[2].RubricRev != "v2" {
 		t.Fatalf("unexpected derived event: %+v", res.Events[2])
 	}
+	_ = s3
 
-	// Resume from s3: only derived_updated returned.
-	res2, err := svc.ListChanges(ctx, col, Request{AfterSeq: s3, EventKinds: []string{db.ChangeEventDerivedUpdated}, MandatoryFilter: scope})
+	// Resume from doc-a-del composite cursor: only derived_updated returned.
+	res2, err := svc.ListChanges(ctx, col, Request{AfterCursor: res.Events[1].Cursor, EventKinds: []string{db.ChangeEventDerivedUpdated}, MandatoryFilter: scope})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(res2.Events) != 1 || res2.Events[0].ExternalID != "doc-a" {
 		t.Fatalf("unexpected resumed page: %+v", res2.Events)
+	}
+	// Epoch mismatch must return ErrResyncRequired.
+	if _, err := svc.ListChanges(ctx, col, Request{AfterCursor: "wrong-epoch:1:1", MandatoryFilter: scope}); !errors.Is(err, ErrResyncRequired) {
+		t.Fatalf("expected ErrResyncRequired on epoch mismatch, got %v", err)
 	}
 }

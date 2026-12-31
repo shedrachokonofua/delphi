@@ -348,7 +348,7 @@ func (s *Service) LoadClickPriorsForCaller(ctx context.Context, colID int, issue
 		FROM feedback_events
 		WHERE collection_id = $1 AND record_external_id = ANY($2)
 		  AND issuer = $3 AND subject = $4
-		  AND dimension = 'relevance'
+		  AND (dimension = 'relevance' OR (action IN ('thumbs_up', 'thumbs_down') AND search_id IS NOT NULL))
 		  AND retracted_at IS NULL
 		  AND (expires_at IS NULL OR expires_at > now())
 		GROUP BY record_external_id`,
@@ -460,7 +460,7 @@ func (s *Service) TrainAndGate(ctx context.Context, colID int, profileName strin
 		SELECT COALESCE(search_id,''), record_external_id, action, weight
 		FROM feedback_events
 		WHERE collection_id = $1
-		  AND dimension = 'relevance'
+		  AND (dimension = 'relevance' OR (action IN ('thumbs_up', 'thumbs_down') AND search_id IS NOT NULL))
 		  AND retracted_at IS NULL
 		  AND (expires_at IS NULL OR expires_at > now())
 		ORDER BY created_at DESC

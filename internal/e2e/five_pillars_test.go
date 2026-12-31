@@ -87,6 +87,7 @@ type mockVLJudge struct {
 
 func (j *mockVLJudge) Name() string          { return "local_rerank" }
 func (j *mockVLJudge) RequiresEgress() bool  { return false }
+func (j *mockVLJudge) SupportsImages() bool  { return true }
 func (j *mockVLJudge) Prewarm(context.Context) {}
 func (j *mockVLJudge) Score(_ context.Context, req judge.ScoreRequest) (*judge.ScoreResponse, error) {
 	if req.QueryImageDataURI != "" {

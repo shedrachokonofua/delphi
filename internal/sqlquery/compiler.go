@@ -1118,6 +1118,9 @@ func (c *compiler) compileExprMaybeTS(expr Expr, coerceTS bool, scope *selectSco
 			if err != nil {
 				return "", err
 			}
+			if rp.kind == "null" {
+				return "CAST(NULL AS timestamptz)", nil
+			}
 			if rp.kind == "timestamp" {
 				return "CAST(" + slot + " AS timestamptz)", nil
 			}

@@ -200,11 +200,21 @@ CREATE TABLE jobs (
   available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE feedback_events (
+  id                 BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  interaction_id     TEXT NOT NULL UNIQUE,
+  collection_id      INT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+  record_external_id TEXT NOT NULL,
+  issuer             TEXT NOT NULL,
+  subject            TEXT NOT NULL,
+  action             TEXT NOT NULL,
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 `)
 	if err != nil {
 		t.Fatalf("bootstrap fuzzy schema: %v", err)
 	}
-	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL+"\n"+sqlschema.Migration0012SQL+"\n"+sqlschema.Migration0015SQL+"\n"+sqlschema.Migration0016SQL+"\n"+sqlschema.Migration0018SQL); err != nil {
+	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL+"\n"+sqlschema.Migration0012SQL+"\n"+sqlschema.Migration0015SQL+"\n"+sqlschema.Migration0016SQL+"\n"+sqlschema.Migration0017SQL+"\n"+sqlschema.Migration0018SQL+"\n"+sqlschema.Migration0019SQL); err != nil {
 		t.Fatalf("apply collection migrations: %v", err)
 	}
 

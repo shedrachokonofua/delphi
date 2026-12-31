@@ -139,7 +139,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		if store == nil || store.Pool == nil || searchID == "" || externalID == "" {
 			return
 		}
-		iss, sub := "mcp", "agent"
+		iss, sub := "anonymous", "anonymous"
 		if p, ok := auth.PrincipalFromContext(ctx); ok {
 			iss, sub = p.Issuer, p.Subject
 		}
@@ -149,7 +149,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 				interaction_id, search_id, collection_id, record_external_id, issuer, subject,
 				dimension, action, polarity, weight, metadata
 			) VALUES ($1, $2, $3, $4, $5, $6, 'relevance', 'context_open', 0, 0.5, '{"source":"mcp"}'::jsonb)
-			ON CONFLICT (interaction_id) DO NOTHING`,
+			ON CONFLICT (issuer, subject, interaction_id) DO NOTHING`,
 			iid, searchID, colID, externalID, iss, sub,
 		)
 	}
@@ -443,7 +443,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		ExpectedVersion     string `json:"expected_version,omitempty" jsonschema:"Optional decimal record version fence; mismatch returns status=stale_version."`
 		ExpectedContentHash string `json:"expected_content_hash,omitempty" jsonschema:"Optional record content_hash fence; mismatch returns status=stale_version."`
 		SearchID            string `json:"search_id,omitempty" jsonschema:"Optional search_id from prior search call (records agent context_open relevance signal)."`
-		ExpandNeighbors     int    `json:"expand_neighbors,omitempty" jsonschema:"Adjacent chunks ±k to include (0-5, default 1)."`
+		ExpandNeighbors     *int   `json:"expand_neighbors,omitempty" jsonschema:"Adjacent chunks ±k to include (0-5, default 1)."`
 		IncludeParent       bool   `json:"include_parent,omitempty" jsonschema:"Walk parent_external_id hierarchy (default true)."`
 		MaxTokens           int    `json:"max_tokens,omitempty" jsonschema:"Max token budget (default 2000)."`
 	}
@@ -477,12 +477,16 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 			h := in.ExpectedContentHash
 			expHash = &h
 		}
+		neighbors := 1
+		if in.ExpandNeighbors != nil {
+			neighbors = *in.ExpandNeighbors
+		}
 		res, err := ctxAsm.Assemble(ctx, col, contextasm.Request{
 			RecordExternalID:    in.ExternalID,
 			ChunkID:             cid,
 			ExpectedVersion:     expVer,
 			ExpectedContentHash: expHash,
-			ExpandNeighbors:     max(1, in.ExpandNeighbors),
+			ExpandNeighbors:     neighbors,
 			IncludeParent:       in.IncludeParent,
 			MaxTokens:           in.MaxTokens,
 			MandatoryFilter:     dec.MandatoryFilter,
@@ -493,7 +497,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		if res.Status == contextasm.StatusResolved {
 			recordContextOpen(ctx, col.ID, in.SearchID, in.ExternalID)
 		}
-		b, _ := json.MarshalIndent(res, "", "  ")
+		b, _ := json.MarshalIndent(toMCPContextDTO(res), "", "  ")
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
 		}, nil, nil
@@ -577,7 +581,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 				recordContextOpen(ctx, col.ID, in.SearchID, it.RecordExternalID)
 			}
 		}
-		b, _ := json.MarshalIndent(res, "", "  ")
+		b, _ := json.MarshalIndent(toMCPPackDTO(res), "", "  ")
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
 		}, nil, nil
@@ -928,7 +932,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 				return nil, nil, gerr
 			}
 		}
-		iss, sub := "mcp", "agent"
+		iss, sub := "anonymous", "anonymous"
 		if p, ok := auth.PrincipalFromContext(ctx); ok {
 			iss, sub = p.Issuer, p.Subject
 		}
@@ -981,7 +985,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		if evalSvc == nil {
 			return nil, nil, fmt.Errorf("feedback service not configured")
 		}
-		iss, sub := "mcp", "agent"
+		iss, sub := "anonymous", "anonymous"
 		if p, ok := auth.PrincipalFromContext(ctx); ok {
 			iss, sub = p.Issuer, p.Subject
 		}
@@ -997,7 +1001,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 
 	type listChangesInput struct {
 		Collection string   `json:"collection" jsonschema:"Target collection name."`
-		AfterSeq   string   `json:"after_seq,omitempty" jsonschema:"Resume strictly after this decimal cursor (default 0)."`
+		AfterSeq   string   `json:"after_seq,omitempty" jsonschema:"Resume strictly after this restore-safe cursor ('<epoch>:<txid>:<seq>') or '0' (default '0')."`
 		EventKinds []string `json:"event_kinds,omitempty" jsonschema:"Optional filter: upsert, delete, semantic_ready, derived_updated, rubric_invalidated."`
 		Limit      int      `json:"limit,omitempty" jsonschema:"Max events to return (default 100, max 500)."`
 	}
@@ -1114,4 +1118,126 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	}, &mcp.StreamableHTTPOptions{
 		Stateless: true,
 	})
+}
+
+type mcpContextDTO struct {
+	Collection          string                    `json:"collection"`
+	RecordExternalID    string                    `json:"record_external_id"`
+	Status              string                    `json:"status"`
+	Version             string                    `json:"version"`
+	ContentHash         string                    `json:"content_hash"`
+	ExpectedVersion     *string                   `json:"expected_version,omitempty"`
+	ExpectedContentHash *string                   `json:"expected_content_hash,omitempty"`
+	RequestedChunkID    *string                   `json:"requested_chunk_id,omitempty"`
+	MissingChunkID      *string                   `json:"missing_chunk_id,omitempty"`
+	Title               *string                   `json:"title,omitempty"`
+	Ancestors           []contextasm.AncestorItem `json:"ancestors"`
+	Chunks              []contextasm.ChunkItem    `json:"chunks"`
+	TotalTokens         int                       `json:"total_tokens"`
+	Truncated           bool                      `json:"truncated"`
+}
+
+type mcpPackedItemDTO struct {
+	RecordExternalID    string                    `json:"record_external_id"`
+	Status              string                    `json:"status"`
+	Version             string                    `json:"version"`
+	ContentHash         string                    `json:"content_hash"`
+	ExpectedVersion     *string                   `json:"expected_version,omitempty"`
+	ExpectedContentHash *string                   `json:"expected_content_hash,omitempty"`
+	RequestedChunkID    *string                   `json:"requested_chunk_id,omitempty"`
+	MissingChunkID      *string                   `json:"missing_chunk_id,omitempty"`
+	Title               *string                   `json:"title,omitempty"`
+	Ancestors           []contextasm.AncestorItem `json:"ancestors"`
+	Chunks              []contextasm.ChunkItem    `json:"chunks"`
+	UsedTokens          int                       `json:"used_tokens"`
+	Truncated           bool                      `json:"truncated"`
+}
+
+type mcpPackDTO struct {
+	Collection       string             `json:"collection"`
+	Items            []mcpPackedItemDTO `json:"items"`
+	TotalTokens      int                `json:"total_tokens"`
+	DedupedChunks    int                `json:"deduped_chunks"`
+	DedupedAncestors int                `json:"deduped_ancestors"`
+	SkippedRecords   int                `json:"skipped_records"`
+	MissingPassages  int                `json:"missing_passages"`
+	StaleVersions    int                `json:"stale_versions"`
+	Truncated        bool               `json:"truncated"`
+	TimingMs         int                `json:"timing_ms"`
+}
+
+func formatOptInt64Str(v *int64) *string {
+	if v == nil {
+		return nil
+	}
+	s := strconv.FormatInt(*v, 10)
+	return &s
+}
+
+func toMCPContextDTO(r *contextasm.ContextResult) mcpContextDTO {
+	anc := r.Ancestors
+	if anc == nil {
+		anc = []contextasm.AncestorItem{}
+	}
+	ch := r.Chunks
+	if ch == nil {
+		ch = []contextasm.ChunkItem{}
+	}
+	return mcpContextDTO{
+		Collection:          r.Collection,
+		RecordExternalID:    r.RecordExternalID,
+		Status:              r.Status,
+		Version:             strconv.FormatInt(r.Version, 10),
+		ContentHash:         r.ContentHash,
+		ExpectedVersion:     formatOptInt64Str(r.ExpectedVersion),
+		ExpectedContentHash: r.ExpectedContentHash,
+		RequestedChunkID:    r.RequestedChunkID,
+		MissingChunkID:      r.MissingChunkID,
+		Title:               r.Title,
+		Ancestors:           anc,
+		Chunks:              ch,
+		TotalTokens:         r.TotalTokens,
+		Truncated:           r.Truncated,
+	}
+}
+
+func toMCPPackDTO(r *contextasm.PackResult) mcpPackDTO {
+	items := make([]mcpPackedItemDTO, len(r.Items))
+	for i, it := range r.Items {
+		anc := it.Ancestors
+		if anc == nil {
+			anc = []contextasm.AncestorItem{}
+		}
+		ch := it.Chunks
+		if ch == nil {
+			ch = []contextasm.ChunkItem{}
+		}
+		items[i] = mcpPackedItemDTO{
+			RecordExternalID:    it.RecordExternalID,
+			Status:              it.Status,
+			Version:             strconv.FormatInt(it.Version, 10),
+			ContentHash:         it.ContentHash,
+			ExpectedVersion:     formatOptInt64Str(it.ExpectedVersion),
+			ExpectedContentHash: it.ExpectedContentHash,
+			RequestedChunkID:    it.RequestedChunkID,
+			MissingChunkID:      it.MissingChunkID,
+			Title:               it.Title,
+			Ancestors:           anc,
+			Chunks:              ch,
+			UsedTokens:          it.UsedTokens,
+			Truncated:           it.Truncated,
+		}
+	}
+	return mcpPackDTO{
+		Collection:       r.Collection,
+		Items:            items,
+		TotalTokens:      r.TotalTokens,
+		DedupedChunks:    r.DedupedChunks,
+		DedupedAncestors: r.DedupedAncestors,
+		SkippedRecords:   r.SkippedRecords,
+		MissingPassages:  r.MissingPassages,
+		StaleVersions:    r.StaleVersions,
+		Truncated:        r.Truncated,
+		TimingMs:         r.TimingMs,
+	}
 }

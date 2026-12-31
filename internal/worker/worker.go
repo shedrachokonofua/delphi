@@ -598,6 +598,11 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	if job.jobKind == "tagger_backfill" {
 		return true, w.processTaggerBackfillJob(ctx, job)
 	}
+	if job.jobKind != "embed" {
+		w.failJobTerminal(ctx, job.id, job.leaseToken, fmt.Sprintf("unknown job_kind %q", job.jobKind))
+		w.Metrics.IncWorkerJob(job.jobKind, "error")
+		return true, fmt.Errorf("unknown job_kind %q", job.jobKind)
+	}
 
 	leasedCount := 1
 	defer func() {
@@ -1280,7 +1285,18 @@ func (w *Worker) processTaggerBackfillJob(ctx context.Context, job leasedJob) er
 		return err
 	}
 	if err := w.TaggerBackfillExec.RunTaggerBackfill(ctx, job.collectionID, runID, p.BatchSize, job.id, job.leaseToken); err != nil {
-		w.failJob(ctx, job.id, job.leaseToken, err.Error())
+		terminal := w.failJobTerminal(ctx, job.id, job.leaseToken, err.Error())
+		if terminal {
+			_, _ = w.Store.Pool.Exec(context.WithoutCancel(ctx), `
+				UPDATE public.tagger_backfill_runs
+				SET status = CASE WHEN status = 'cancelled' THEN 'cancelled' ELSE 'failed' END, error = $2, completed_at = now()
+				WHERE id = $1`, runID, err.Error())
+		} else {
+			_, _ = w.Store.Pool.Exec(context.WithoutCancel(ctx), `
+				UPDATE public.tagger_backfill_runs
+				SET status = CASE WHEN cancel_requested THEN 'cancelled' ELSE 'retrying' END, error = $2
+				WHERE id = $1 AND status NOT IN ('cancelled', 'completed', 'failed')`, runID, err.Error())
+		}
 		w.Metrics.IncWorkerJob("tagger_backfill", "error")
 		return err
 	}
@@ -1404,27 +1420,53 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 	}
 	defer pubTx.Rollback(ctx)
 
-	// Hold row locks on BOTH the leased job and the target record through publication so
-	// concurrent updates or lease revocations can never slip in between check and UPDATE.
+	// Match ingest's lock order (record -> job) to eliminate 40P01 deadlocks structurally!
 	var colName, extID string
-	var writeSeq, activeGen int64
+	var writeSeq, activeGen, lockEpoch, lockVer int64
 	var curSource string
-	lockErr := pubTx.QueryRow(ctx, fmt.Sprintf(`
-		SELECT c.name, r.external_id, r.write_seq, COALESCE(c.active_generation, 0), COALESCE(r.derived->$3->>'source', 'auto')
-		FROM jobs j
-		JOIN %s r ON r.id = j.record_id
+	var autoTaggersRaw []byte
+	recLockErr := pubTx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT c.name, c.auto_taggers, r.external_id, r.write_seq, COALESCE(c.active_generation, 0), r.epoch_seq, r.version, COALESCE(r.derived->$2->>'source', 'auto')
+		FROM %s r
 		JOIN collections c ON c.id = r.collection_id
-		WHERE j.id = $1 AND j.lease_token = $2
-		  AND r.epoch_seq = j.epoch_seq AND r.version = j.record_version AND NOT r.deleted
-		FOR UPDATE OF j, r`, recTable), job.id, job.leaseToken, tg.Name).
-		Scan(&colName, &extID, &writeSeq, &activeGen, &curSource)
-	if errors.Is(lockErr, pgx.ErrNoRows) {
-		// Stale version or revoked lease: drop only if we still own this exact lease token.
+		WHERE r.id = $1 AND NOT r.deleted
+		FOR UPDATE OF r`, recTable), *job.recordID, tg.Name).
+		Scan(&colName, &autoTaggersRaw, &extID, &writeSeq, &activeGen, &lockEpoch, &lockVer, &curSource)
+	if errors.Is(recLockErr, pgx.ErrNoRows) {
 		_, _ = pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
 		return pubTx.Commit(ctx)
 	}
-	if lockErr != nil {
-		return lockErr
+	if recLockErr != nil {
+		return recLockErr
+	}
+	var jobEpoch, jobVer int64
+	jobLockErr := pubTx.QueryRow(ctx, `
+		SELECT epoch_seq, record_version FROM jobs
+		WHERE id = $1 AND lease_token = $2
+		FOR UPDATE`, job.id, job.leaseToken).Scan(&jobEpoch, &jobVer)
+	if errors.Is(jobLockErr, pgx.ErrNoRows) {
+		return pubTx.Commit(ctx) // lease lost or superseded by newer rubric backfill
+	}
+	if jobLockErr != nil {
+		return jobLockErr
+	}
+	// Verify record revision matches job AND tagger's rubric_rev is still active in collection config.
+	if lockEpoch != jobEpoch || lockVer != jobVer {
+		_, _ = pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		return pubTx.Commit(ctx)
+	}
+	var liveTaggers []db.AutoTaggerConfig
+	_ = json.Unmarshal(autoTaggersRaw, &liveTaggers)
+	rubricCurrent := false
+	for _, lt := range liveTaggers {
+		if lt.Name == tg.Name && lt.RubricRev == tg.RubricRev {
+			rubricCurrent = true
+			break
+		}
+	}
+	if !rubricCurrent {
+		_, _ = pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		return pubTx.Commit(ctx)
 	}
 	if curSource == "manual" {
 		if _, err := pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken); err != nil {

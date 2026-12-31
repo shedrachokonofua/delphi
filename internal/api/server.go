@@ -225,6 +225,7 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 	mux.Handle("GET /{$}", ui.Handler())
 	// SSE cursor-resumable permission-aware change stream (inherits OIDC Auth + CORS middleware).
 	mux.HandleFunc("GET /v1/collections/{col}/changes/stream", s.handleChangesStream)
+	registerSSEOpenAPI(humaAPI.OpenAPI())
 
 	// Health & readiness probes
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -315,6 +316,96 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 		h = s.Metrics.HTTPMiddleware(h)
 	}
 	return h, humaAPI
+}
+
+// registerSSEOpenAPI documents the raw net/http SSE change stream route in both OpenAPI 3.1 and 3.0.3 specs.
+func registerSSEOpenAPI(oa *huma.OpenAPI) {
+	if oa == nil {
+		return
+	}
+	if oa.Paths == nil {
+		oa.Paths = map[string]*huma.PathItem{}
+	}
+	minPoll := 100.0
+	maxPoll := 10000.0
+	minEv := 1.0
+	maxEv := 1000.0
+	minDur := 1.0
+	maxDur := 300.0
+	oa.Paths["/v1/collections/{col}/changes/stream"] = &huma.PathItem{
+		Get: &huma.Operation{
+			OperationID: "streamCollectionChanges",
+			Summary:     "Stream collection changes (SSE)",
+			Description: "Permission-aware, cursor-resumable Server-Sent Events stream over committed change events. Supports Last-Event-ID header (takes precedence over after_seq), composite restore-safe cursor '<epoch>:<txid>:<seq>', emits 'event: cursor' on filtered pages so EventSource advances past foreign traffic, and emits 'event: stream_closed' (reason: token_expired | access_revoked | resync_required | internal_error | deadline_or_disconnect) when terminating.",
+			Tags:        []string{"Changes"},
+			Parameters: []*huma.Param{
+				{
+					Name:        "col",
+					In:          "path",
+					Required:    true,
+					Description: "Collection name.",
+					Schema:      &huma.Schema{Type: huma.TypeString, Pattern: "^[a-z0-9][a-z0-9._-]{0,62}$"},
+				},
+				{
+					Name:        "Last-Event-ID",
+					In:          "header",
+					Required:    false,
+					Description: "Optional composite cursor '<epoch>:<txid>:<seq>' (takes precedence over after_seq).",
+					Schema:      &huma.Schema{Type: huma.TypeString},
+				},
+				{
+					Name:        "after_seq",
+					In:          "query",
+					Required:    false,
+					Description: "Resume strictly after '0' or composite cursor '<epoch>:<txid>:<seq>'.",
+					Schema:      &huma.Schema{Type: huma.TypeString, Default: "0"},
+				},
+				{
+					Name:        "kinds",
+					In:          "query",
+					Required:    false,
+					Description: "Comma-separated event kinds: upsert,delete,semantic_ready,derived_updated,rubric_invalidated.",
+					Schema:      &huma.Schema{Type: huma.TypeString},
+				},
+				{
+					Name:        "poll_ms",
+					In:          "query",
+					Required:    false,
+					Description: "Polling interval in milliseconds (100-10000, default 1000).",
+					Schema:      &huma.Schema{Type: huma.TypeInteger, Minimum: &minPoll, Maximum: &maxPoll, Default: 1000},
+				},
+				{
+					Name:        "max_events",
+					In:          "query",
+					Required:    false,
+					Description: "Optional maximum number of emitted events before closing (1-1000).",
+					Schema:      &huma.Schema{Type: huma.TypeInteger, Minimum: &minEv, Maximum: &maxEv},
+				},
+				{
+					Name:        "max_duration_s",
+					In:          "query",
+					Required:    false,
+					Description: "Maximum stream duration in seconds (1-300, default 300).",
+					Schema:      &huma.Schema{Type: huma.TypeInteger, Minimum: &minDur, Maximum: &maxDur, Default: 300},
+				},
+			},
+			Responses: map[string]*huma.Response{
+				"200": {
+					Description: "text/event-stream yielding change events, 'cursor' checkpoints, heartbeats, and 'stream_closed' termination events.",
+					Content: map[string]*huma.MediaType{
+						"text/event-stream": {
+							Schema: &huma.Schema{Type: huma.TypeString},
+						},
+					},
+				},
+				"401": {Description: "Unauthenticated."},
+				"403": {Description: "Forbidden."},
+				"404": {Description: "Collection not found."},
+				"409": {Description: "Change feed epoch mismatch; resync from cursor 0."},
+				"422": {Description: "Invalid cursor or event kind filter."},
+			},
+		},
+	}
 }
 
 // NormalizeOpenAPI30 converts Huma's default problem+json response into explicit 4XX/5XX

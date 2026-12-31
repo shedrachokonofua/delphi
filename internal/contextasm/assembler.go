@@ -21,6 +21,7 @@ const (
 	StatusMissingPassage = "missing_passage"
 	StatusStaleVersion   = "stale_version"
 	StatusNotFound       = "not_found"
+	StatusBudgetExceeded = "budget_exceeded"
 )
 
 // Request controls tree-aware, strict version-aware context assembly around a record or chunk.
@@ -122,21 +123,163 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 		maxTokens = 2000
 	}
 
-	compiledScope, err := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 2)
+	compiledScope, err := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 5)
 	if err != nil {
 		return nil, err
 	}
+	chunkID := normalizeChunkID(req.ChunkID)
+	var expHashPtr *string
+	if req.ExpectedContentHash != nil {
+		if trimmed := strings.TrimSpace(*req.ExpectedContentHash); trimmed != "" {
+			expHashPtr = &trimmed
+		}
+	}
 
-	var recID, recVer int64
-	var setID *int64
+	// Single-statement MVCC snapshot: zero BEGIN/ROLLBACK overhead and strict snapshot consistency
+	// across record, version fence, exact center chunk, neighbor window, and recursive ancestors.
+	var q string
+	if col.HasPassages() {
+		ancCTE := `, anc_out AS (SELECT '[]'::jsonb AS items)`
+		if req.IncludeParent {
+			ancScopeP, errP := filter.CompilePredicateOnly(col, req.MandatoryFilter, "p", "p", 5)
+			if errP != nil {
+				return nil, errP
+			}
+			ancCTE = fmt.Sprintf(`,
+			anc AS (
+				SELECT r.external_id, r.title, r.body, r.parent_external_id, 1 AS depth, ARRAY[rec.external_id, r.external_id] AS visited
+				FROM rec
+				JOIN %s r ON rec.version_ok AND rec.parent_external_id IS NOT NULL AND rec.parent_external_id <> ''
+				 AND ($2::text = '' OR EXISTS (SELECT 1 FROM center c WHERE c.center_idx IS NOT NULL))
+				 AND r.external_id = rec.parent_external_id AND NOT r.deleted AND (%s)
+				UNION ALL
+				SELECT p.external_id, p.title, p.body, p.parent_external_id, a.depth + 1, a.visited || p.external_id
+				FROM anc a
+				JOIN %s p ON p.external_id = a.parent_external_id AND NOT p.deleted AND (%s)
+				WHERE a.parent_external_id IS NOT NULL AND a.depth < %d AND NOT (p.external_id = ANY(a.visited))
+			),
+			anc_out AS (
+				SELECT COALESCE(jsonb_agg(
+					jsonb_build_object(
+						'external_id', external_id,
+						'title', title,
+						'body', body
+					) ORDER BY depth ASC
+				), '[]'::jsonb) AS items
+				FROM anc
+			)`, col.RecordsTable(), compiledScope.SQL, col.RecordsTable(), ancScopeP.SQL, maxDepth)
+		}
+		q = fmt.Sprintf(`
+			WITH RECURSIVE
+			rec AS (
+				SELECT
+					r.external_id, r.current_set_id, r.version, r.content_hash, r.title, r.parent_external_id,
+					(($3::bigint IS NULL OR r.version = $3::bigint) AND ($4::text IS NULL OR r.content_hash = $4::text)) AS version_ok
+				FROM %s r
+				WHERE r.external_id = $1 AND NOT r.deleted AND (%s)
+				LIMIT 1
+			),
+			center AS (
+				SELECT
+					rec.current_set_id AS set_id,
+					CASE
+						WHEN NOT rec.version_ok THEN NULL
+						WHEN $2::text = '' AND rec.current_set_id IS NOT NULL THEN 0
+						WHEN $2::text <> '' AND rec.current_set_id IS NOT NULL THEN (
+							SELECT p.chunk_index FROM %s p
+							WHERE p.set_id = rec.current_set_id AND p.chunk_id = $2::text
+							LIMIT 1
+						)
+						ELSE NULL
+					END AS center_idx
+				FROM rec
+			),
+			win_out AS (
+				SELECT COALESCE(jsonb_agg(
+					jsonb_build_object(
+						'chunk_id', p.chunk_id,
+						'chunk_index', p.chunk_index,
+						'modality', COALESCE(p.modality, 'text'),
+						'text', p.chunk_text,
+						'media_uri', p.media_uri,
+						'media_mime', p.media_mime,
+						'locator', p.locator,
+						'token_count', p.token_count,
+						'provenance', p.provenance,
+						'is_center', (p.chunk_index = c.center_idx)
+					) ORDER BY p.chunk_index ASC
+				), '[]'::jsonb) AS items
+				FROM center c
+				JOIN %s p
+				  ON c.center_idx IS NOT NULL
+				 AND p.set_id = c.set_id
+				 AND p.chunk_index >= GREATEST(0, c.center_idx - %d)
+				 AND p.chunk_index <= c.center_idx + %d
+			)%s
+			SELECT
+				rec.version, rec.content_hash, rec.title, rec.version_ok,
+				(c.center_idx IS NOT NULL) AS has_center,
+				w.items, a.items
+			FROM rec
+			CROSS JOIN center c
+			CROSS JOIN win_out w
+			CROSS JOIN anc_out a`,
+			col.RecordsTable(), compiledScope.SQL, col.PassagesTable(), col.PassagesTable(), neighbors, neighbors, ancCTE,
+		)
+	} else {
+		ancCTE := `, anc_out AS (SELECT '[]'::jsonb AS items)`
+		if req.IncludeParent {
+			ancScopeP, errP := filter.CompilePredicateOnly(col, req.MandatoryFilter, "p", "p", 5)
+			if errP != nil {
+				return nil, errP
+			}
+			ancCTE = fmt.Sprintf(`,
+			anc AS (
+				SELECT r.external_id, r.title, r.body, r.parent_external_id, 1 AS depth, ARRAY[rec.external_id, r.external_id] AS visited
+				FROM rec
+				JOIN %s r ON rec.version_ok AND $2::text = '' AND rec.parent_external_id IS NOT NULL AND rec.parent_external_id <> ''
+				 AND r.external_id = rec.parent_external_id AND NOT r.deleted AND (%s)
+				UNION ALL
+				SELECT p.external_id, p.title, p.body, p.parent_external_id, a.depth + 1, a.visited || p.external_id
+				FROM anc a
+				JOIN %s p ON p.external_id = a.parent_external_id AND NOT p.deleted AND (%s)
+				WHERE a.parent_external_id IS NOT NULL AND a.depth < %d AND NOT (p.external_id = ANY(a.visited))
+			),
+			anc_out AS (
+				SELECT COALESCE(jsonb_agg(
+					jsonb_build_object(
+						'external_id', external_id,
+						'title', title,
+						'body', body
+					) ORDER BY depth ASC
+				), '[]'::jsonb) AS items
+				FROM anc
+			)`, col.RecordsTable(), compiledScope.SQL, col.RecordsTable(), ancScopeP.SQL, maxDepth)
+		}
+		q = fmt.Sprintf(`
+			WITH RECURSIVE
+			rec AS (
+				SELECT
+					r.external_id, r.version, r.content_hash, r.title, r.parent_external_id,
+					(($3::bigint IS NULL OR r.version = $3::bigint) AND ($4::text IS NULL OR r.content_hash = $4::text)) AS version_ok
+				FROM %s r
+				WHERE r.external_id = $1 AND NOT r.deleted AND (%s)
+				LIMIT 1
+			)%s
+			SELECT rec.version, rec.content_hash, rec.title, rec.version_ok, false AS has_center, '[]'::jsonb, a.items
+			FROM rec
+			CROSS JOIN anc_out a`,
+			col.RecordsTable(), compiledScope.SQL, ancCTE,
+		)
+	}
+
+	args := append([]any{req.RecordExternalID, chunkID, req.ExpectedVersion, expHashPtr}, compiledScope.Args...)
+	var recVer int64
 	var contentHash string
-	var title, parentExt *string
-	targetArgs := append([]any{req.RecordExternalID}, compiledScope.Args...)
-	err = a.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
-		SELECT r.id, r.current_set_id, r.version, r.content_hash, r.title, r.parent_external_id
-		FROM %s r WHERE r.external_id = $1 AND NOT r.deleted AND (%s)`, col.RecordsTable(), compiledScope.SQL),
-		targetArgs...,
-	).Scan(&recID, &setID, &recVer, &contentHash, &title, &parentExt)
+	var title *string
+	var versionOK, hasCenter bool
+	var chunksRaw, ancRaw []byte
+	err = a.Store.Pool.QueryRow(ctx, q, args...).Scan(&recVer, &contentHash, &title, &versionOK, &hasCenter, &chunksRaw, &ancRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -144,7 +287,6 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 		return nil, err
 	}
 
-	chunkID := normalizeChunkID(req.ChunkID)
 	var reqChunkPtr *string
 	if chunkID != "" {
 		c := chunkID
@@ -164,146 +306,64 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 		Chunks:              []ChunkItem{},
 	}
 
-	// 1. Version / content_hash fence: never serve mismatched text as if it matched.
-	if !checkVersionFence(recVer, contentHash, req.ExpectedVersion, req.ExpectedContentHash) {
+	// 1. Version / content_hash fence.
+	if !versionOK {
 		baseRes.Status = StatusStaleVersion
 		return baseRes, nil
 	}
 
-	// 2. Exact center chunk resolution BEFORE loading neighbors or ancestors.
-	//    - omitted chunk_id => document-level context starting at chunk_index 0.
-	//    - supplied chunk_id => exact match required; never fall back to chunk 0.
-	chunks := []ChunkItem{}
-	usedTokens := 0
-	truncated := false
-	if chunkID != "" {
-		if setID == nil || !col.HasPassages() {
-			miss := chunkID
-			baseRes.Status = StatusMissingPassage
-			baseRes.MissingChunkID = &miss
-			return baseRes, nil
+	// 2. Exact center chunk resolution (never silently fall back to chunk 0).
+	if chunkID != "" && !hasCenter {
+		miss := chunkID
+		baseRes.Status = StatusMissingPassage
+		baseRes.MissingChunkID = &miss
+		return baseRes, nil
+	}
+
+	var allChunks []ChunkItem
+	if len(chunksRaw) > 2 {
+		if err := json.Unmarshal(chunksRaw, &allChunks); err != nil {
+			return nil, fmt.Errorf("decode context chunks: %w", err)
 		}
-		var centerIdx int
-		err := a.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
-			SELECT chunk_index FROM %s WHERE set_id = $1 AND chunk_id = $2 LIMIT 1`,
-			col.PassagesTable()), *setID, chunkID,
-		).Scan(&centerIdx)
-		if errors.Is(err, pgx.ErrNoRows) {
-			miss := chunkID
-			baseRes.Status = StatusMissingPassage
-			baseRes.MissingChunkID = &miss
-			return baseRes, nil
+	}
+	chunks, usedTokens, truncated := selectContextChunks(allChunks, maxTokens, 0)
+
+	// 3. Ancestors packed strictly after reserving the cited passage window.
+	type rawAnc struct {
+		ExternalID string  `json:"external_id"`
+		Title      *string `json:"title"`
+		Body       *string `json:"body"`
+	}
+	ancestors := []AncestorItem{}
+	if req.IncludeParent && len(ancRaw) > 2 {
+		var raws []rawAnc
+		if err := json.Unmarshal(ancRaw, &raws); err != nil {
+			return nil, fmt.Errorf("decode context ancestors: %w", err)
 		}
-		if err != nil {
-			return nil, err
-		}
-		rows, err := a.Store.Pool.Query(ctx, fmt.Sprintf(`
-			SELECT p.chunk_id, p.chunk_index, COALESCE(p.modality,'text'), p.chunk_text, p.media_uri, p.media_mime, p.locator, p.token_count, p.provenance, (p.chunk_index = $2) AS is_center
-			FROM %s p
-			WHERE p.set_id = $1 AND p.chunk_index >= GREATEST(0, $2 - $3) AND p.chunk_index <= $2 + $3
-			ORDER BY p.chunk_index ASC`, col.PassagesTable()),
-			*setID, centerIdx, neighbors)
-		if err != nil {
-			return nil, err
-		}
-		chunks, usedTokens, truncated, err = scanContextChunks(rows, maxTokens, 0)
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		// Guard against concurrent passage-set replacement between center lookup and window query.
-		hasCenter := false
-		for _, ch := range chunks {
-			if ch.IsCenter {
-				hasCenter = true
+		for _, ra := range raws {
+			excerpt := ""
+			if ra.Body != nil {
+				excerpt = *ra.Body
+				if len(excerpt) > 400 {
+					excerpt = excerpt[:400] + "..."
+				}
+			}
+			tok := max(1, len(excerpt)/4)
+			if usedTokens+tok > maxTokens {
+				truncated = true
 				break
 			}
+			usedTokens += tok
+			ancestors = append(ancestors, AncestorItem{
+				ExternalID: ra.ExternalID,
+				Title:      ra.Title,
+				Excerpt:    excerpt,
+				TokenCount: tok,
+			})
 		}
-		if !hasCenter {
-			miss := chunkID
-			baseRes.Status = StatusMissingPassage
-			baseRes.MissingChunkID = &miss
-			return baseRes, nil
+		for i, j := 0, len(ancestors)-1; i < j; i, j = i+1, j-1 {
+			ancestors[i], ancestors[j] = ancestors[j], ancestors[i]
 		}
-	}
-
-	// 3. Cycle-safe parent chain traversal via single WITH RECURSIVE query (nearest parent first, reversed to root->parent)
-	ancestors := []AncestorItem{}
-	if req.IncludeParent && parentExt != nil && *parentExt != "" {
-		ancScopeR, errR := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 4)
-		ancScopeP, errP := filter.CompilePredicateOnly(col, req.MandatoryFilter, "p", "p", 4)
-		if errR == nil && errP == nil {
-			ancArgs := append([]any{req.RecordExternalID, *parentExt, maxDepth}, ancScopeR.Args...)
-			ancRows, err := a.Store.Pool.Query(ctx, fmt.Sprintf(`
-				WITH RECURSIVE anc AS (
-					SELECT r.external_id, r.title, r.body, r.parent_external_id, 1 AS depth, ARRAY[$1::text, r.external_id] AS visited
-					FROM %s r
-					WHERE r.external_id = $2 AND NOT r.deleted AND (%s)
-					UNION ALL
-					SELECT p.external_id, p.title, p.body, p.parent_external_id, a.depth + 1, a.visited || p.external_id
-					FROM anc a
-					JOIN %s p ON p.external_id = a.parent_external_id AND NOT p.deleted AND (%s)
-					WHERE a.parent_external_id IS NOT NULL AND a.depth < $3 AND NOT (p.external_id = ANY(a.visited))
-				)
-				SELECT external_id, title, body
-				FROM anc
-				ORDER BY depth ASC`, col.RecordsTable(), ancScopeR.SQL, col.RecordsTable(), ancScopeP.SQL), ancArgs...)
-			if err == nil {
-				for ancRows.Next() {
-					var cur string
-					var pTitle, pBody *string
-					if serr := ancRows.Scan(&cur, &pTitle, &pBody); serr != nil {
-						break
-					}
-					excerpt := ""
-					if pBody != nil {
-						excerpt = *pBody
-						if len(excerpt) > 400 {
-							excerpt = excerpt[:400] + "..."
-						}
-					}
-					tok := max(1, len(excerpt)/4)
-					if usedTokens+tok > maxTokens {
-						truncated = true
-						break
-					}
-					usedTokens += tok
-					ancestors = append(ancestors, AncestorItem{
-						ExternalID: cur,
-						Title:      pTitle,
-						Excerpt:    excerpt,
-						TokenCount: tok,
-					})
-				}
-				ancRows.Close()
-			}
-			// Reverse so root comes first
-			for i, j := 0, len(ancestors)-1; i < j; i, j = i+1, j-1 {
-				ancestors[i], ancestors[j] = ancestors[j], ancestors[i]
-			}
-		}
-	}
-
-	// 4. Document-level context (omitted chunk_id) intentionally starts at chunk_index 0.
-	if chunkID == "" && setID != nil && col.HasPassages() {
-		rows, err := a.Store.Pool.Query(ctx, fmt.Sprintf(`
-			SELECT p.chunk_id, p.chunk_index, COALESCE(p.modality,'text'), p.chunk_text, p.media_uri, p.media_mime, p.locator, p.token_count, p.provenance, (p.chunk_index = 0) AS is_center
-			FROM %s p
-			WHERE p.set_id = $1 AND p.chunk_index >= 0 AND p.chunk_index <= $2
-			ORDER BY p.chunk_index ASC`, col.PassagesTable()),
-			*setID, neighbors)
-		if err != nil {
-			return nil, err
-		}
-		var chunkUsed int
-		var chunkTrunc bool
-		chunks, chunkUsed, chunkTrunc, err = scanContextChunks(rows, maxTokens, usedTokens)
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		usedTokens = chunkUsed
-		truncated = truncated || chunkTrunc
 	}
 
 	baseRes.Status = StatusResolved
@@ -314,45 +374,18 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 	return baseRes, nil
 }
 
-func scanContextChunks(rows pgx.Rows, maxTokens, usedTokens int) ([]ChunkItem, int, bool, error) {
-	var all []ChunkItem
-	centerIdx := -1
-	for rows.Next() {
-		var cid, mod, txt string
-		var cidx, tok int
-		var mURI, mMime *string
-		var locRaw, provRaw []byte
-		var isCenter bool
-		if err := rows.Scan(&cid, &cidx, &mod, &txt, &mURI, &mMime, &locRaw, &tok, &provRaw, &isCenter); err != nil {
-			return nil, usedTokens, false, err
-		}
-		prov := map[string]string{}
-		_ = json.Unmarshal(provRaw, &prov)
-		var loc map[string]any
-		if len(locRaw) > 2 {
-			_ = json.Unmarshal(locRaw, &loc)
-		}
-		if isCenter {
-			centerIdx = cidx
-		}
-		all = append(all, ChunkItem{
-			ChunkID:    cid,
-			ChunkIndex: cidx,
-			Modality:   mod,
-			Text:       txt,
-			MediaURI:   mURI,
-			MediaMime:  mMime,
-			Locator:    loc,
-			TokenCount: tok,
-			Provenance: prov,
-			IsCenter:   isCenter,
-		})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, usedTokens, false, err
-	}
+func selectContextChunks(all []ChunkItem, maxTokens, usedTokens int) ([]ChunkItem, int, bool) {
 	if len(all) == 0 {
-		return []ChunkItem{}, usedTokens, false, nil
+		return []ChunkItem{}, usedTokens, false
+	}
+	centerIdx := -1
+	for i := range all {
+		if all[i].TokenCount <= 0 {
+			all[i].TokenCount = max(1, len(all[i].Text)/4)
+		}
+		if all[i].IsCenter {
+			centerIdx = all[i].ChunkIndex
+		}
 	}
 
 	// Reserve the requested center chunk first, then fit nearest neighbors, then restore document order.
@@ -389,5 +422,5 @@ func scanContextChunks(rows pgx.Rows, maxTokens, usedTokens int) ([]ChunkItem, i
 	sort.SliceStable(chunks, func(i, j int) bool {
 		return chunks[i].ChunkIndex < chunks[j].ChunkIndex
 	})
-	return chunks, usedTokens, truncated, nil
+	return chunks, usedTokens, truncated
 }
