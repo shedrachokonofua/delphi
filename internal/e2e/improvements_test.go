@@ -41,6 +41,9 @@ type stubClassifierJudge struct {
 	lastNoC   bool
 	label     string
 	scoreCall int
+	failErr   error
+	omitKey   string
+	fixedSc   float64
 }
 
 func (j *stubClassifierJudge) Name() string          { return j.name }
@@ -49,10 +52,18 @@ func (j *stubClassifierJudge) Prewarm(context.Context) {}
 func (j *stubClassifierJudge) Score(_ context.Context, req judge.ScoreRequest) (*judge.ScoreResponse, error) {
 	j.lastNoC = req.NoCache
 	j.scoreCall++
+	if j.failErr != nil {
+		return nil, j.failErr
+	}
 	scores := make(map[string]judge.ScoreItem, len(req.Candidates))
 	for _, c := range req.Candidates {
+		if j.omitKey != "" && c.Key == j.omitKey {
+			continue
+		}
 		sc := 0.40
-		if strings.Contains(strings.ToLower(c.Text), "matte") || strings.Contains(strings.ToLower(c.Text), "winter") {
+		if j.fixedSc > 0 {
+			sc = j.fixedSc
+		} else if strings.Contains(strings.ToLower(c.Text), "matte") || strings.Contains(strings.ToLower(c.Text), "winter") {
 			sc = 0.92
 		}
 		p := sc
@@ -1045,5 +1056,61 @@ func TestDelphiAllEightImprovementsPG18(t *testing.T) {
 	scov2, _ := body["coverage"].(map[string]any)
 	if scov2["counts_known"] != true {
 		t.Fatalf("P2-11 expected exact_count=true to set counts_known=true, got %v", scov2)
+	}
+
+	// 14. Codex fusion-critique bug fixes verified live against PG18:
+	// (a) Personalized recommend taste_rubric must force NoCache=true, surface partial scoring honestly,
+	//     and never let an unjudged raw cosine outrank a judged blended score.
+	localJ.lastNoC = false
+	localJ.omitKey = "pub-b"
+	localJ.fixedSc = 0.10
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/recommend", aliceTok, map[string]any{
+		"positive_external_ids": []string{"pub-a"},
+		"taste_rubric":          "Prefer concise Tokyo guides",
+		"judge_provider":        "local_rerank",
+		"limit":                 5,
+	})
+	localJ.omitKey = ""
+	localJ.fixedSc = 0
+	if resp.StatusCode != http.StatusOK || !localJ.lastNoC || body["rubric_applied"] != true {
+		t.Fatalf("expected taste_rubric NoCache=true and rubric_applied=true, got %d noCache=%v body=%v", resp.StatusCode, localJ.lastNoC, body)
+	}
+	prCov, _ := body["coverage"].(map[string]any)
+	if prRaw, _ := json.Marshal(prCov["degraded_legs"]); !strings.Contains(string(prRaw), "taste_rubric_partial") {
+		t.Fatalf("expected taste_rubric_partial degraded leg, got %v", prCov)
+	}
+	// First item must be judged (pub-b was omitted and must sort AFTER judged items).
+	if rItems, _ := body["items"].([]any); len(rItems) > 0 {
+		first, _ := rItems[0].(map[string]any)
+		if first["rubric_score"] == nil {
+			t.Fatalf("partial-scoring inversion: unjudged item %v outranked judged items", first)
+		}
+	}
+	// (b) Failed judge sets rubric_applied=false and degraded_legs contains taste_rubric_failed.
+	localJ.failErr = errors.New("judge boom")
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/recommend", aliceTok, map[string]any{
+		"positive_external_ids": []string{"pub-a"},
+		"taste_rubric":          "Prefer concise Tokyo guides",
+		"judge_provider":        "local_rerank",
+	})
+	localJ.failErr = nil
+	if resp.StatusCode != http.StatusOK || body["rubric_applied"] != false {
+		t.Fatalf("expected rubric_applied=false on judge failure, got %d %v", resp.StatusCode, body)
+	}
+	if frCov, _ := json.Marshal(body["coverage"]); !strings.Contains(string(frCov), "taste_rubric_failed") {
+		t.Fatalf("expected taste_rubric_failed degraded leg, got %s", string(frCov))
+	}
+	// (c) Graph PPR hydration in /search must respect caller's where filter (city="tokyo" excludes linked city="osaka" pub-b).
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/search", aliceTok, map[string]any{
+		"query": "shinkansen tokyo",
+		"mode":  "lexical",
+		"graph": map[string]any{"hops": 1, "boost": 0.5},
+		"where": map[string]any{"field": "city", "op": "eq", "string_value": "tokyo"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("graph PPR filtered search failed: %d %v", resp.StatusCode, body)
+	}
+	if rawHits, _ := json.Marshal(body["hits"]); strings.Contains(string(rawHits), `"pub-b"`) {
+		t.Fatalf("PPR hydration bypassed user where filter city=tokyo and leaked osaka pub-b: %s", string(rawHits))
 	}
 }

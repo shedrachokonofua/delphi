@@ -283,13 +283,19 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 	}
 
 	// Optional Decision-Model Taste-Rubric Scoring (zero-shot personal curation!)
+	// Personalized rubric calls always force NoCache=true (ScopeHash identifies tenant, not user).
+	// Errors and partial responses are disclosed via cov.DegradedLegs, and scored candidates are
+	// selected before unjudged ones so unjudged raw cosines can never beat judged blended scores.
 	rubricApplied := false
+	var rubricDegraded []string
 	if req.TasteRubric != nil && *req.TasteRubric != "" && len(cands) > 0 {
 		prov := req.JudgeProvider
 		if prov == "" {
 			prov = "local_rerank"
 		}
-		if j := e.Judges[prov]; j != nil {
+		if j := e.Judges[prov]; j == nil {
+			rubricDegraded = append(rubricDegraded, "taste_rubric_unavailable")
+		} else {
 			if j.RequiresEgress() && !col.EgressAllowed {
 				return nil, fmt.Errorf("%w: taste_rubric judge %q blocked by egress_allowed=false", ErrBadRequest, prov)
 			}
@@ -304,7 +310,7 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 				}
 				jc = append(jc, judge.Candidate{Key: c.ext, Text: txt})
 			}
-			if jResp, err := j.Score(ctx, judge.ScoreRequest{
+			jResp, err := j.Score(ctx, judge.ScoreRequest{
 				Query:         "Match user taste profile",
 				Criteria:      *req.TasteRubric,
 				Mode:          "rubric",
@@ -312,14 +318,26 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 				MaxCandidates: 40,
 				MaxTokens:     16000,
 				DeadlineMs:    4000,
-				CacheScope:    req.ScopeHash,
-			}); err == nil {
-				rubricApplied = true
+				NoCache:       true, // personalized scoring must never share tenant-scoped cache entries
+			})
+			if err != nil {
+				rubricDegraded = append(rubricDegraded, "taste_rubric_failed")
+			} else {
+				judgedCount := 0
 				for i := range cands {
 					if sc, ok := jResp.Scores[cands[i].ext]; ok {
 						rs := sc.RawScore
 						cands[i].rubricScore = &rs
 						cands[i].rel = 0.65*rs + 0.35*cands[i].rel
+						judgedCount++
+					}
+				}
+				if judgedCount == 0 {
+					rubricDegraded = append(rubricDegraded, "taste_rubric_empty")
+				} else {
+					rubricApplied = true
+					if judgedCount < len(jc) {
+						rubricDegraded = append(rubricDegraded, "taste_rubric_partial")
 					}
 				}
 			}
@@ -327,33 +345,54 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 	}
 
 	// Maximal Marginal Relevance (MMR) greedy selection so feeds never collapse into near-duplicates!
-	selected := make([]recCand, 0, min(limit, len(cands)))
-	used := make([]bool, len(cands))
-	for len(selected) < limit && len(selected) < len(cands) {
-		bestIdx := -1
-		bestMMR := -1e9
-		for i, c := range cands {
-			if used[i] {
-				continue
-			}
-			maxSim := 0.0
-			for _, sel := range selected {
-				sim := dotVec(c.vec, sel.vec)
-				if sim > maxSim {
-					maxSim = sim
+	// When taste_rubric ran, run MMR over judged candidates first and only backfill remaining slots
+	// from unjudged candidates so raw cosines can never outrank rubric-blended scores.
+	mmrSelect := func(pool []recCand, selected []recCand) []recCand {
+		used := make([]bool, len(pool))
+		for len(selected) < limit {
+			bestIdx := -1
+			bestMMR := -1e9
+			for i, c := range pool {
+				if used[i] {
+					continue
+				}
+				maxSim := 0.0
+				for _, sel := range selected {
+					sim := dotVec(c.vec, sel.vec)
+					if sim > maxSim {
+						maxSim = sim
+					}
+				}
+				mmr := lambda*c.rel - (1.0-lambda)*maxSim
+				if mmr > bestMMR {
+					bestMMR = mmr
+					bestIdx = i
 				}
 			}
-			mmr := lambda*c.rel - (1.0-lambda)*maxSim
-			if mmr > bestMMR {
-				bestMMR = mmr
-				bestIdx = i
+			if bestIdx < 0 {
+				break
+			}
+			used[bestIdx] = true
+			selected = append(selected, pool[bestIdx])
+		}
+		return selected
+	}
+	selected := make([]recCand, 0, min(limit, len(cands)))
+	if rubricApplied {
+		var judged, unjudged []recCand
+		for _, c := range cands {
+			if c.rubricScore != nil {
+				judged = append(judged, c)
+			} else {
+				unjudged = append(unjudged, c)
 			}
 		}
-		if bestIdx < 0 {
-			break
+		selected = mmrSelect(judged, selected)
+		if len(selected) < limit && len(unjudged) > 0 {
+			selected = mmrSelect(unjudged, selected)
 		}
-		used[bestIdx] = true
-		selected = append(selected, cands[bestIdx])
+	} else {
+		selected = mmrSelect(cands, selected)
 	}
 
 	items := make([]Item, 0, len(selected))
@@ -377,6 +416,9 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		Limit:     poolSize,
 		Processed: int64(len(cands)),
 		Capped:    nearCapped || len(cands) >= poolSize,
+	}
+	for _, leg := range rubricDegraded {
+		cov.AddDegradedLeg(leg)
 	}
 	if !req.ExactCoverage {
 		known := false

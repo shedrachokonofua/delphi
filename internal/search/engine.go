@@ -979,7 +979,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 		if effGraph.CrossCollection && len(req.AuthorizedCollections) > 0 {
 			gErr = e.applyCrossCollectionPPR(stepCtx, col, effGraph, req.AuthorizedCollections, ordered, cands)
 		} else {
-			gErr = e.applyGraphPPR(stepCtx, col, effGraph, req.MandatoryFilter, ordered, cands)
+			gErr = e.applyGraphPPR(stepCtx, col, effGraph, req.MandatoryFilter, rootFilter, req.Refinements, req.AsOf, ordered, cands)
 		}
 		endStep(gErr)
 		if gErr == nil {
@@ -1977,7 +1977,7 @@ func (e *Engine) loadSimilarVector(ctx context.Context, col *db.Collection, exte
 
 // applyGraphPPR runs lightweight 1-2 hop Personalized PageRank over record_links in Go (<2ms)
 // to boost and surface multi-hop connected records (HippoRAG 2 style, zero Neo4j!).
-func (e *Engine) applyGraphPPR(ctx context.Context, col *db.Collection, g *GraphSpec, mandatoryFilter *filter.Node, seeds []*candItem, cands map[string]*candItem) error {
+func (e *Engine) applyGraphPPR(ctx context.Context, col *db.Collection, g *GraphSpec, mandatoryFilter, userFilter *filter.Node, refinements map[string][]string, asOf *time.Time, seeds []*candItem, cands map[string]*candItem) error {
 	seedLimit := min(20, len(seeds))
 	alpha := g.PPRAlpha
 	if alpha <= 0 || alpha >= 1 {
@@ -2094,7 +2094,9 @@ func (e *Engine) applyGraphPPR(ctx context.Context, col *db.Collection, g *Graph
 		newExts = newExts[:10]
 	}
 	if len(newExts) > 0 {
-		compiled, cerr := filter.CompilePredicateOnly(col, mandatoryFilter, "r", "r", 2)
+		// Newly hydrated PPR neighbors must satisfy the caller's full query filter (mandatory scope,
+		// user where, refinements, as_of, and valid_time_default='current'), not just mandatory scope.
+		compiled, cerr := filter.CompileScoped(col, mandatoryFilter, userFilter, refinements, "", asOf, "r", "r", 2)
 		if cerr != nil {
 			return cerr
 		}
@@ -2102,7 +2104,7 @@ func (e *Engine) applyGraphPPR(ctx context.Context, col *db.Collection, g *Graph
 		rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
 			SELECT r.id, r.external_id, r.version, r.title, COALESCE(r.body,''), r.fields, COALESCE(r.group_key,''), r.occurred_at
 			FROM %s r
-			WHERE NOT r.deleted AND r.external_id = ANY($1) AND (%s)`, col.RecordsTable(), compiled.SQL), args...)
+			WHERE r.collection_id = %d AND NOT r.deleted AND r.external_id = ANY($1) AND (%s)`, col.RecordsTable(), col.ID, compiled.SQL), args...)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
