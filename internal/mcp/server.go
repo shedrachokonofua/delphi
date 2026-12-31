@@ -14,20 +14,35 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/fuzzy"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/media"
+	"github.com/shedrachokonofua/delphi/internal/rank"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
 )
+
+// Extras supplies optional platform services to the MCP handler without breaking existing callers.
+type Extras struct {
+	SQL  *sqlquery.Executor
+	Rank *rank.Engine
+}
 
 // NewHandler creates the read-only Streamable HTTP MCP handler registered at /mcp.
 // Never exposes write or admin tools to agents; enforces per-caller OIDC collection grants
 // and row-level scope_filter predicates on every tool.
 func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, eng *search.Engine, ctxAsm *contextasm.Assembler, optSQL ...*sqlquery.Executor) http.Handler {
-	var sqlExec *sqlquery.Executor
+	var ext Extras
 	if len(optSQL) > 0 && optSQL[0] != nil {
-		sqlExec = optSQL[0]
-	} else {
+		ext.SQL = optSQL[0]
+	}
+	return NewHandlerWithExtras(store, authz, ing, eng, ctxAsm, ext)
+}
+
+// NewHandlerWithExtras creates the MCP handler wired with optional SQL and platform engines.
+func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, eng *search.Engine, ctxAsm *contextasm.Assembler, ext Extras) http.Handler {
+	sqlExec := ext.SQL
+	if sqlExec == nil {
 		sqlExec = sqlquery.NewExecutor(store, eng)
 	}
+	rankEng := ext.Rank
 
 	resolveRead := func(ctx context.Context, col *db.Collection) (*auth.AccessDecision, error) {
 		if authz == nil {
@@ -617,6 +632,61 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 			Limit:           in.Limit,
 			Cursor:          cur,
 			MandatoryFilter: dec.MandatoryFilter,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	type rankCandidatesInput struct {
+		Query        string             `json:"query,omitempty" jsonschema:"Decision query describing what to pick."`
+		Candidates   []rank.Candidate   `json:"candidates" jsonschema:"Transient unindexed candidates (text, images, structured attributes; max 128). Never persisted."`
+		Preferences  *rank.Preferences  `json:"preferences,omitempty" jsonschema:"Caller-supplied personal preferences and positive/negative examples."`
+		Rubric       *rank.Rubric       `json:"rubric,omitempty" jsonschema:"Weighted rubric criteria and deterministic attribute dealbreakers."`
+		Provider     string             `json:"provider,omitempty" jsonschema:"Ranking provider (defaults to local_rerank)."`
+		EgressPolicy string             `json:"egress_policy,omitempty" jsonschema:"local_only (default) or allow_external (requires global admin)."`
+		Limit        int                `json:"limit,omitempty" jsonschema:"Max ranked items to return."`
+		DeadlineMs   int                `json:"deadline_ms,omitempty" jsonschema:"Deadline in milliseconds (100-30000)."`
+		MaxTokens    int                `json:"max_tokens,omitempty" jsonschema:"Token budget for model scoring."`
+		AbstainBelow *float64           `json:"abstain_below,omitempty" jsonschema:"Abstain when top score is below this threshold (0-1)."`
+		MinMargin    *float64           `json:"min_margin,omitempty" jsonschema:"Abstain when top-1 minus top-2 score margin is below this threshold (0-1)."`
+		OnFailure    string             `json:"on_failure,omitempty" jsonschema:"abstain (default) or error."`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "rank_candidates",
+		Description: "Statelessly rank arbitrary unindexed candidates (text, images, structured attributes) against personal preferences and a typed rubric. Zero persistence, NoCache=true, explicit egress controls, per-item scores/uncertainty/explanations, and graceful abstention.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in rankCandidatesInput) (*mcp.CallToolResult, any, error) {
+		if rankEng == nil {
+			return nil, nil, fmt.Errorf("transient ranking engine not configured")
+		}
+		callerCanEgress := false
+		if authz == nil {
+			callerCanEgress = true
+		} else {
+			p, ok := auth.PrincipalFromContext(ctx)
+			if !ok {
+				return nil, nil, auth.ErrUnauthenticated
+			}
+			callerCanEgress = p.IsAdmin
+		}
+		res, err := rankEng.Rank(ctx, rank.Request{
+			Query:           in.Query,
+			Candidates:      in.Candidates,
+			Preferences:     in.Preferences,
+			Rubric:          in.Rubric,
+			Provider:        in.Provider,
+			EgressPolicy:    in.EgressPolicy,
+			CallerCanEgress: callerCanEgress,
+			Limit:           in.Limit,
+			DeadlineMs:      in.DeadlineMs,
+			MaxTokens:       in.MaxTokens,
+			AbstainBelow:    in.AbstainBelow,
+			MinMargin:       in.MinMargin,
+			OnFailure:       in.OnFailure,
 		})
 		if err != nil {
 			return nil, nil, err

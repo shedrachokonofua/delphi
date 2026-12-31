@@ -34,6 +34,7 @@ type ScoreRequest struct {
 	MaxImages         int
 	DeadlineMs        int
 	CacheScope        string // scores are only reused between requests with the same scope
+	NoCache           bool   // bypasses shared score LRU completely (required for transient/unindexed ranking)
 }
 
 // ScoreItem holds the honest judge output for one candidate.

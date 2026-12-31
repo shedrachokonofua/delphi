@@ -33,12 +33,13 @@ type cachedScore struct {
 	modelRev string
 }
 
-// passage is one distinct text to score. Candidates that share a text share its score.
+// passage is one distinct text+media item to score. Candidates that share an identical text+media payload share its score within one request.
 type passage struct {
-	key    scoreKey
-	text   string
-	tokens int
-	cands  []string
+	key          scoreKey
+	text         string
+	imageDataURI string
+	tokens       int
+	cands        []string
 }
 
 type statusError struct {
@@ -78,15 +79,17 @@ func (j *LiteLLMDecisionJudge) Score(ctx context.Context, req ScoreRequest) (*Sc
 	var missing []*passage
 	seen := map[scoreKey]*passage{}
 	for _, c := range budgeted {
-		key := j.scoreKey(req, c.Text)
-		if hit, ok := j.scores.Get(key); ok {
-			scores[c.Key] = hit.item.withKey(c.Key)
-			modelRev = hit.modelRev
-			continue
+		key := j.scoreKey(req, c.Text, c.ImageDataURI)
+		if !req.NoCache {
+			if hit, ok := j.scores.Get(key); ok {
+				scores[c.Key] = hit.item.withKey(c.Key)
+				modelRev = hit.modelRev
+				continue
+			}
 		}
 		p := seen[key]
 		if p == nil {
-			p = &passage{key: key, text: c.Text, tokens: max(c.TokenCount, len(c.Text)/4)}
+			p = &passage{key: key, text: c.Text, imageDataURI: c.ImageDataURI, tokens: max(c.TokenCount, len(c.Text)/4)}
 			seen[key] = p
 			missing = append(missing, p)
 		}
@@ -115,7 +118,9 @@ func (j *LiteLLMDecisionJudge) Score(ctx context.Context, req ScoreRequest) (*Sc
 				if !ok {
 					continue // the model left this passage out
 				}
-				j.scores.Set(p.key, cachedScore{item: item, modelRev: rev})
+				if !req.NoCache {
+					j.scores.Set(p.key, cachedScore{item: item, modelRev: rev})
+				}
 				for _, k := range p.cands {
 					scores[k] = item.withKey(k)
 				}
@@ -173,13 +178,13 @@ func (j *LiteLLMDecisionJudge) withinBudget(req ScoreRequest) []Candidate {
 	return req.Candidates
 }
 
-func (j *LiteLLMDecisionJudge) scoreKey(req ScoreRequest, text string) scoreKey {
+func (j *LiteLLMDecisionJudge) scoreKey(req ScoreRequest, text, imageDataURI string) scoreKey {
 	mode := "predicate"
 	if req.Mode == "rubric" {
 		mode = "rubric"
 	}
 	h := sha256.New()
-	for _, part := range []string{req.CacheScope, j.Model, mode, req.Query, strings.TrimSpace(req.Criteria), text} {
+	for _, part := range []string{req.CacheScope, j.Model, mode, req.Query, strings.TrimSpace(req.Criteria), text, imageDataURI} {
 		fmt.Fprintf(h, "%d:%s", len(part), part) // lengths keep neighbouring parts apart
 	}
 	return scoreKey(h.Sum(nil))
@@ -217,7 +222,11 @@ func (j *LiteLLMDecisionJudge) scorePassages(ctx context.Context, req ScoreReque
 	questions := make([]map[string]any, len(ps))
 	position := make(map[string]int, len(ps))
 	for i, p := range ps {
-		fmt.Fprintf(&input, "[P%d]\n%s\n\n", i, p.text)
+		fmt.Fprintf(&input, "[P%d]\n%s\n", i, p.text)
+		if p.imageDataURI != "" {
+			fmt.Fprintf(&input, "[P%d_IMAGE_ATTACHED]\n", i)
+		}
+		input.WriteString("\n")
 		name := fmt.Sprintf("p_%d", i)
 		position[name] = i
 		if req.Mode == "rubric" {

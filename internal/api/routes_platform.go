@@ -18,6 +18,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/fuzzy"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/ltr"
+	"github.com/shedrachokonofua/delphi/internal/rank"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
@@ -1799,6 +1800,45 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
 		return &struct{ Body FieldReindexRunDTO }{Body: toFieldReindexRunDTO(run)}, nil
+	})
+
+	// 14. Stateless, Egress-Controlled Transient Candidate Ranking (zero persistence, NoCache=true)
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "rankCandidates",
+		Method:      http.MethodPost,
+		Path:        "/v1/rank",
+		Summary:     "Rank transient candidates",
+		Description: "Statelessly rank arbitrary unindexed candidates (text, images, structured attributes) against personal preferences and a typed rubric. Never persists candidates, forces NoCache=true on model calls, enforces explicit egress controls (allow_external requires global admin), returns per-item scores/uncertainty/explanations, and abstains gracefully on low confidence or provider failure.",
+		Tags:        []string{"Search"},
+	}, func(ctx context.Context, in *struct {
+		Body rank.Request `json:"body"`
+	}) (*struct{ Body rank.Result }, error) {
+		if s.Rank == nil {
+			return nil, huma.Error503ServiceUnavailable("transient ranking engine not configured")
+		}
+		req := in.Body
+		req.CallerCanEgress = false
+		if s.Auth == nil {
+			req.CallerCanEgress = true
+		} else {
+			p, ok := auth.PrincipalFromContext(ctx)
+			if !ok {
+				return nil, huma.Error401Unauthorized(auth.ErrUnauthenticated.Error())
+			}
+			// Fail closed: uncollected transient ranking grants external model egress strictly to global admins.
+			req.CallerCanEgress = p.IsAdmin
+		}
+		res, err := s.Rank.Rank(ctx, req)
+		if err != nil {
+			if errors.Is(err, rank.ErrEgressForbidden) {
+				return nil, huma.Error403Forbidden(err.Error())
+			}
+			if errors.Is(err, rank.ErrBadRequest) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body rank.Result }{Body: *res}, nil
 	})
 }
 

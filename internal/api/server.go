@@ -21,6 +21,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/ltr"
 	"github.com/shedrachokonofua/delphi/internal/metrics"
+	"github.com/shedrachokonofua/delphi/internal/rank"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
@@ -152,6 +153,7 @@ type Server struct {
 	Fuzzy       *fuzzy.Engine
 	Analytics   *analytics.Service
 	Recommend   *recommend.Engine
+	Rank        *rank.Engine
 	SQL         *sqlquery.Executor
 	EmbedModel  string
 	LiteLLMMod  string

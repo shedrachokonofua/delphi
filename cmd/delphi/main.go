@@ -27,6 +27,7 @@ import (
 	delphimcp "github.com/shedrachokonofua/delphi/internal/mcp"
 	"github.com/shedrachokonofua/delphi/internal/media"
 	"github.com/shedrachokonofua/delphi/internal/metrics"
+	"github.com/shedrachokonofua/delphi/internal/rank"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
@@ -196,6 +197,7 @@ func main() {
 	ctxAsm := contextasm.New(store)
 	evalSvc := eval.NewService(store, eng)
 	recEng := recommend.NewEngine(store, localJudge, decisionJudge, geminiJudge, jevJudge)
+	rankEng := rank.NewEngine(mediaFetcher, localJudge, decisionJudge, geminiJudge, jevJudge)
 	sqlExec := sqlquery.NewExecutor(store, eng)
 	sqlExec.Metrics = reg
 	sqlExec.Logger = logger
@@ -229,7 +231,10 @@ func main() {
 		)
 	}
 
-	mcpHandler := delphimcp.NewHandler(store, authz, ing, eng, ctxAsm, sqlExec)
+	mcpHandler := delphimcp.NewHandlerWithExtras(store, authz, ing, eng, ctxAsm, delphimcp.Extras{
+		SQL:  sqlExec,
+		Rank: rankEng,
+	})
 	apiSrv := &api.Server{
 		Store:       store,
 		Auth:        authz,
@@ -242,6 +247,7 @@ func main() {
 		Fuzzy:       fuzzyEng,
 		Analytics:   analyticsSvc,
 		Recommend:   recEng,
+		Rank:        rankEng,
 		SQL:         sqlExec,
 		EmbedModel:  cfg.EmbedModelID,
 		LiteLLMMod:  cfg.EmbedModel,
