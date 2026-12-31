@@ -6,23 +6,32 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/shedrachokonofua/delphi/internal/auth"
+	"github.com/shedrachokonofua/delphi/internal/changes"
 	"github.com/shedrachokonofua/delphi/internal/contextasm"
 	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/eval"
 	"github.com/shedrachokonofua/delphi/internal/fuzzy"
+	"github.com/shedrachokonofua/delphi/internal/graph"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/media"
 	"github.com/shedrachokonofua/delphi/internal/rank"
+	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
 )
 
 // Extras supplies optional platform services to the MCP handler without breaking existing callers.
 type Extras struct {
-	SQL  *sqlquery.Executor
-	Rank *rank.Engine
+	SQL       *sqlquery.Executor
+	Rank      *rank.Engine
+	Recommend *recommend.Engine
+	Eval      *eval.Service
+	Changes   *changes.Service
+	Graph     *graph.Service
 }
 
 // NewHandler creates the read-only Streamable HTTP MCP handler registered at /mcp.
@@ -43,6 +52,19 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		sqlExec = sqlquery.NewExecutor(store, eng)
 	}
 	rankEng := ext.Rank
+	recEng := ext.Recommend
+	evalSvc := ext.Eval
+	if evalSvc == nil && store != nil {
+		evalSvc = eval.NewService(store, eng)
+	}
+	changesSvc := ext.Changes
+	if changesSvc == nil && store != nil {
+		changesSvc = changes.NewService(store)
+	}
+	graphSvc := ext.Graph
+	if graphSvc == nil && store != nil {
+		graphSvc = graph.NewService(store)
+	}
 
 	resolveRead := func(ctx context.Context, col *db.Collection) (*auth.AccessDecision, error) {
 		if authz == nil {
@@ -139,24 +161,49 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		MatchMode     string  `json:"match_mode,omitempty" jsonschema:"Optional match strategy: auto, exact, prefix, substring, or trigram."`
 		MaxCandidates int     `json:"max_candidates,omitempty" jsonschema:"Bounded candidate cap (default 500)."`
 	}
+	type mcpQueryMedia struct {
+		URI        string `json:"uri,omitempty" jsonschema:"Optional allowlisted image/audio/video URI."`
+		MimeType   string `json:"mime_type,omitempty" jsonschema:"MIME type for media query."`
+		DataBase64 string `json:"data_base64,omitempty" jsonschema:"Optional base64-encoded query media bytes."`
+	}
+	type mcpFacetSpec struct {
+		Field       string `json:"field" jsonschema:"Facetable metadata field name."`
+		Limit       int    `json:"limit,omitempty" jsonschema:"Max facet buckets (default 10)."`
+		Disjunctive bool   `json:"disjunctive,omitempty" jsonschema:"Compute disjunctive facet counts ignoring refinements on this field."`
+		Scope       string `json:"scope,omitempty" jsonschema:"filter (default) or query scope."`
+	}
+	type mcpGroupBySpec struct {
+		Field       string `json:"field" jsonschema:"Field to group hits by."`
+		MaxPerGroup int    `json:"max_per_group,omitempty" jsonschema:"Max hits retained per group."`
+	}
+	type mcpSortSpec struct {
+		Field string `json:"field" jsonschema:"Sortable field name."`
+		Dir   string `json:"dir,omitempty" jsonschema:"asc or desc."`
+	}
 	type searchInput struct {
 		Collection      string           `json:"collection,omitempty" jsonschema:"Single target collection name (e.g. orion.notes)."`
 		Collections     []string         `json:"collections,omitempty" jsonschema:"Multiple collections for federated search (e.g. [notes, docs])."`
-		Query           string           `json:"query,omitempty" jsonschema:"Search query text (supports \"exact phrases\", a NEAR/5 b, CamelCase/snake_case). Optional when filters are provided."`
+		Query           string           `json:"query,omitempty" jsonschema:"Search query text (supports \"exact phrases\", a NEAR/5 b, CamelCase/snake_case). Optional when filters or query_media are provided."`
+		QueryMedia      []mcpQueryMedia  `json:"query_media,omitempty" jsonschema:"Optional image/audio/video query attachments for visual/multimodal search."`
 		Profile         string           `json:"profile,omitempty" jsonschema:"Named query profile (defaults to default)."`
+		Mode            string           `json:"mode,omitempty" jsonschema:"Retrieval mode: hybrid (default), lexical, or semantic."`
 		Filter          string           `json:"filter,omitempty" jsonschema:"Optional filter expression string (supports derived.* predicates)."`
 		Filters         []mcpFieldFilter `json:"filters,omitempty" jsonschema:"Mandatory field-scoped fuzzy/exact/prefix/substring filters evaluated independently of ranking."`
 		Modalities      []string         `json:"modalities,omitempty" jsonschema:"Optional modality filter (text, image, pdf_page, audio_segment, video_segment)."`
-		Limit           int      `json:"limit,omitempty" jsonschema:"Max hits to return (default 10, max 25)."`
-		GraphHops       int      `json:"graph_hops,omitempty" jsonschema:"Optional associative graph hops (0-2)."`
-		CrossCollection bool     `json:"cross_collection,omitempty" jsonschema:"Traverse authorized record_links across collections when graph_hops > 0."`
-		ExpandNeighbors int      `json:"expand_neighbors,omitempty" jsonschema:"Inline ±k neighboring chunks around each hit (0-3)."`
-		MMRDiversity    float64  `json:"mmr_diversity,omitempty" jsonschema:"Maximal Marginal Relevance diversity (0.0-1.0)."`
-		MaxPerSource    int      `json:"max_per_source,omitempty" jsonschema:"Max hits per source/record."`
-		TypoTolerance   bool     `json:"typo_tolerance,omitempty" jsonschema:"Enable pg_trgm typo-tolerant fallback."`
-		Prefix          bool     `json:"prefix,omitempty" jsonschema:"Enable prefix/autocomplete matching."`
-		Stance          bool     `json:"stance,omitempty" jsonschema:"Compute lightweight consensus/conflict stance summary over top hits."`
-		IncludeMedia    bool     `json:"include_media,omitempty" jsonschema:"Return scoped thumbnail ImageContent / ResourceLink blocks for visual hits."`
+		Facets          []mcpFacetSpec   `json:"facets,omitempty" jsonschema:"Scoped facet aggregations (supports scope=query|filter and disjunctive counts)."`
+		GroupBy         *mcpGroupBySpec  `json:"group_by,omitempty" jsonschema:"Optional result grouping by metadata field."`
+		Sort            []mcpSortSpec    `json:"sort,omitempty" jsonschema:"Optional explicit sort clauses."`
+		Explain         bool             `json:"explain,omitempty" jsonschema:"Return per-hit ranking component explanations."`
+		Limit           int              `json:"limit,omitempty" jsonschema:"Max hits to return (default 10, max 25)."`
+		GraphHops       int              `json:"graph_hops,omitempty" jsonschema:"Optional associative graph hops (0-2)."`
+		CrossCollection bool             `json:"cross_collection,omitempty" jsonschema:"Traverse authorized record_links across collections when graph_hops > 0."`
+		ExpandNeighbors int              `json:"expand_neighbors,omitempty" jsonschema:"Inline ±k neighboring chunks around each hit (0-3)."`
+		MMRDiversity    float64          `json:"mmr_diversity,omitempty" jsonschema:"Maximal Marginal Relevance diversity (0.0-1.0)."`
+		MaxPerSource    int              `json:"max_per_source,omitempty" jsonschema:"Max hits per source/record."`
+		TypoTolerance   bool             `json:"typo_tolerance,omitempty" jsonschema:"Enable pg_trgm typo-tolerant fallback."`
+		Prefix          bool             `json:"prefix,omitempty" jsonschema:"Enable prefix/autocomplete matching."`
+		Stance          bool             `json:"stance,omitempty" jsonschema:"Compute lightweight consensus/conflict stance summary over top hits."`
+		IncludeMedia    bool             `json:"include_media,omitempty" jsonschema:"Return scoped thumbnail ImageContent / ResourceLink blocks for visual hits."`
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search",
@@ -228,8 +275,10 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		q := in.Query
 		sreq := search.Request{
 			Profile:         in.Profile,
+			Mode:            in.Mode,
 			Modalities:      in.Modalities,
 			IncludeMedia:    in.IncludeMedia,
+			Explain:         in.Explain,
 			Limit:           lim,
 			View:            "compact",
 			MandatoryFilter: dec.MandatoryFilter,
@@ -240,6 +289,33 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 			TypoTolerance:   in.TypoTolerance,
 			Prefix:          in.Prefix,
 			Stance:          in.Stance,
+		}
+		for _, qm := range in.QueryMedia {
+			sreq.QueryMedia = append(sreq.QueryMedia, search.QueryMediaInput{
+				URI:        qm.URI,
+				MimeType:   qm.MimeType,
+				DataBase64: qm.DataBase64,
+			})
+		}
+		for _, fc := range in.Facets {
+			sreq.Facets = append(sreq.Facets, search.FacetSpec{
+				Field:       fc.Field,
+				Limit:       fc.Limit,
+				Disjunctive: fc.Disjunctive,
+				Scope:       fc.Scope,
+			})
+		}
+		if in.GroupBy != nil {
+			sreq.GroupBy = &search.GroupBySpec{
+				Field:       in.GroupBy.Field,
+				MaxPerGroup: in.GroupBy.MaxPerGroup,
+			}
+		}
+		for _, so := range in.Sort {
+			sreq.Sort = append(sreq.Sort, search.SortSpec{
+				Field: so.Field,
+				Dir:   so.Dir,
+			})
 		}
 		if p, ok := auth.PrincipalFromContext(ctx); ok {
 			sreq.CallerIssuer = p.Issuer
@@ -688,6 +764,327 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 			MinMargin:       in.MinMargin,
 			OnFailure:       in.OnFailure,
 		})
+		if err != nil {
+			return nil, nil, err
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	type recommendInput struct {
+		Collection          string   `json:"collection" jsonschema:"Target collection name."`
+		PositiveExternalIDs []string `json:"positive_external_ids,omitempty" jsonschema:"Seed record external_ids to match."`
+		NegativeExternalIDs []string `json:"negative_external_ids,omitempty" jsonschema:"Seed record external_ids to avoid."`
+		UseFeedbackProfile  bool     `json:"use_feedback_profile,omitempty" jsonschema:"Pull caller's active preference profile (defaults to dimension=taste; excludes context_open/relevance)."`
+		Dimensions          []string `json:"dimensions,omitempty" jsonschema:"Feedback dimensions to consume when use_feedback_profile=true (default [taste])."`
+		ContextTags         []string `json:"context_tags,omitempty" jsonschema:"Filter feedback profile to matching context tags."`
+		ContextKey          string   `json:"context_key,omitempty" jsonschema:"Filter feedback profile to exact context_key."`
+		Filter              string   `json:"filter,omitempty" jsonschema:"Optional filter expression."`
+		Modalities          []string `json:"modalities,omitempty" jsonschema:"Optional modality filter."`
+		Limit               int      `json:"limit,omitempty" jsonschema:"Max recommendations (1-50, default 10)."`
+		MMRDiversity        float64  `json:"mmr_diversity,omitempty" jsonschema:"MMR diversity (0-1)."`
+		Novelty             float64  `json:"novelty,omitempty" jsonschema:"Exploration novelty boost (0-1)."`
+		TasteRubric         string   `json:"taste_rubric,omitempty" jsonschema:"Optional natural-language taste rubric scored by an authorized judge."`
+		JudgeProvider       string   `json:"judge_provider,omitempty" jsonschema:"Optional judge provider."`
+		ExcludeSeeds        bool     `json:"exclude_seeds,omitempty" jsonschema:"Exclude positive seed records from results."`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "recommend",
+		Description: "Generate personalized recommendations from seed records and/or the caller's dimensional taste profile with MMR diversity, novelty, optional taste rubric scoring, and honest coverage.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recommendInput) (*mcp.CallToolResult, any, error) {
+		if recEng == nil {
+			return nil, nil, fmt.Errorf("recommendation engine not configured")
+		}
+		col, err := store.GetCollection(ctx, in.Collection)
+		if err != nil {
+			return nil, nil, fmt.Errorf("collection %q: %w", in.Collection, err)
+		}
+		dec, err := resolveRead(ctx, col)
+		if err != nil {
+			return nil, nil, err
+		}
+		rreq := recommend.Request{
+			PositiveExternalIDs: in.PositiveExternalIDs,
+			NegativeExternalIDs: in.NegativeExternalIDs,
+			UseFeedbackProfile:  in.UseFeedbackProfile,
+			Dimensions:          in.Dimensions,
+			ContextTags:         in.ContextTags,
+			ContextKey:          in.ContextKey,
+			Modalities:          in.Modalities,
+			MandatoryFilter:     dec.MandatoryFilter,
+			ScopeHash:           dec.ScopeHash,
+			Limit:               in.Limit,
+			MMRDiversity:        in.MMRDiversity,
+			Novelty:             in.Novelty,
+			JudgeProvider:       in.JudgeProvider,
+			ExcludeSeeds:        in.ExcludeSeeds,
+		}
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			rreq.Issuer, rreq.Subject = p.Issuer, p.Subject
+		}
+		if in.Filter != "" {
+			f := in.Filter
+			rreq.FilterExpr = &f
+		}
+		if in.TasteRubric != "" {
+			tr := in.TasteRubric
+			rreq.TasteRubric = &tr
+		}
+		res, err := recEng.Recommend(ctx, col, rreq)
+		if err != nil {
+			return nil, nil, err
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	type coverageInput struct {
+		Collection string `json:"collection" jsonschema:"Target collection name."`
+		Exact      *bool  `json:"exact,omitempty" jsonschema:"Compute exact counts (default true); false uses fast reltuples estimates."`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "collection_coverage",
+		Description: "Inspect collection freshness, record/passage totals, embedded/unembedded counts, and pending/failed embed jobs.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in coverageInput) (*mcp.CallToolResult, any, error) {
+		col, err := store.GetCollection(ctx, in.Collection)
+		if err != nil {
+			return nil, nil, fmt.Errorf("collection %q: %w", in.Collection, err)
+		}
+		if _, err := resolveRead(ctx, col); err != nil {
+			return nil, nil, err
+		}
+		exact := true
+		if in.Exact != nil {
+			exact = *in.Exact
+		}
+		st, err := store.GetCoverage(ctx, col, exact)
+		if err != nil {
+			return nil, nil, err
+		}
+		b, _ := json.MarshalIndent(st, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	type recordFeedbackInput struct {
+		InteractionID string            `json:"interaction_id,omitempty" jsonschema:"Optional idempotency key."`
+		SearchID      string            `json:"search_id,omitempty" jsonschema:"Optional search_id for retrieval relevance attribution."`
+		Collection    string            `json:"collection" jsonschema:"Target collection name."`
+		ExternalID    string            `json:"record_external_id" jsonschema:"Target record external_id (must be within caller scope)."`
+		Dimension     string            `json:"dimension,omitempty" jsonschema:"relevance | taste | intent | outcome."`
+		Action        string            `json:"action" jsonschema:"Feedback action (e.g. like, dislike, save, dismiss, consider, buy, return, wear, abandon, cite, thumbs_up, thumbs_down)."`
+		Polarity      *int              `json:"polarity,omitempty" jsonschema:"Optional explicit polarity (-1, 0, 1)."`
+		Weight        float64           `json:"weight,omitempty" jsonschema:"Optional signal weight."`
+		ContextTags   []string          `json:"context_tags,omitempty" jsonschema:"Optional context labels (e.g. winter_footwear, japan_trip)."`
+		ContextKey    string            `json:"context_key,omitempty" jsonschema:"Optional exact context key."`
+		ExpiresAt     string            `json:"expires_at,omitempty" jsonschema:"Optional RFC3339 expiration timestamp."`
+		SupersedesID  string            `json:"supersedes_id,omitempty" jsonschema:"Prior interaction_id corrected atomically by this event."`
+		Metadata      map[string]string `json:"metadata,omitempty" jsonschema:"Optional metadata key-value pairs."`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "record_feedback",
+		Description: "Explicitly record permissioned, dimensional user feedback (relevance, taste, intent, outcome) with optional context tags, expiration, and atomic correction via supersedes_id.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordFeedbackInput) (*mcp.CallToolResult, any, error) {
+		if evalSvc == nil {
+			return nil, nil, fmt.Errorf("feedback service not configured")
+		}
+		col, err := store.GetCollection(ctx, in.Collection)
+		if err != nil {
+			return nil, nil, fmt.Errorf("collection %q: %w", in.Collection, err)
+		}
+		dec, err := resolveRead(ctx, col)
+		if err != nil {
+			return nil, nil, err
+		}
+		if dec.MandatoryFilter != nil {
+			if _, gerr := ing.GetRecordScoped(ctx, col, in.ExternalID, dec.MandatoryFilter); gerr != nil {
+				return nil, nil, gerr
+			}
+		}
+		iss, sub := "mcp", "agent"
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			iss, sub = p.Issuer, p.Subject
+		}
+		var sid *string
+		if in.SearchID != "" {
+			s := in.SearchID
+			sid = &s
+		}
+		var exp *time.Time
+		if in.ExpiresAt != "" {
+			t, terr := time.Parse(time.RFC3339, in.ExpiresAt)
+			if terr != nil {
+				return nil, nil, fmt.Errorf("invalid expires_at RFC3339: %w", terr)
+			}
+			exp = &t
+		}
+		ok, err := evalSvc.RecordFeedback(ctx, eval.FeedbackInput{
+			InteractionID:    in.InteractionID,
+			SearchID:         sid,
+			CollectionID:     col.ID,
+			RecordExternalID: in.ExternalID,
+			Issuer:           iss,
+			Subject:          sub,
+			Dimension:        in.Dimension,
+			Action:           in.Action,
+			Polarity:         in.Polarity,
+			Weight:           in.Weight,
+			ContextTags:      in.ContextTags,
+			ContextKey:       in.ContextKey,
+			ExpiresAt:        exp,
+			SupersedesID:     in.SupersedesID,
+			Metadata:         in.Metadata,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		b, _ := json.MarshalIndent(map[string]any{"recorded": ok}, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	type retractFeedbackInput struct {
+		InteractionID string `json:"interaction_id" jsonschema:"Previously recorded interaction_id owned by caller."`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "retract_feedback",
+		Description: "Undo a previously recorded feedback event owned by the authenticated caller while keeping audit history.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in retractFeedbackInput) (*mcp.CallToolResult, any, error) {
+		if evalSvc == nil {
+			return nil, nil, fmt.Errorf("feedback service not configured")
+		}
+		iss, sub := "mcp", "agent"
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			iss, sub = p.Issuer, p.Subject
+		}
+		retracted, err := evalSvc.RetractFeedback(ctx, iss, sub, in.InteractionID)
+		if err != nil {
+			return nil, nil, err
+		}
+		b, _ := json.MarshalIndent(map[string]any{"interaction_id": in.InteractionID, "retracted": retracted}, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	type listChangesInput struct {
+		Collection string   `json:"collection" jsonschema:"Target collection name."`
+		AfterSeq   string   `json:"after_seq,omitempty" jsonschema:"Resume strictly after this decimal cursor (default 0)."`
+		EventKinds []string `json:"event_kinds,omitempty" jsonschema:"Optional filter: upsert, delete, semantic_ready, derived_updated, rubric_invalidated."`
+		Limit      int      `json:"limit,omitempty" jsonschema:"Max events to return (default 100, max 500)."`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "list_changes",
+		Description: "Read the permission-aware, cursor-resumable change feed for a collection (including derived_updated and rubric_invalidated events).",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listChangesInput) (*mcp.CallToolResult, any, error) {
+		if changesSvc == nil {
+			return nil, nil, fmt.Errorf("change feed service not configured")
+		}
+		col, err := store.GetCollection(ctx, in.Collection)
+		if err != nil {
+			return nil, nil, fmt.Errorf("collection %q: %w", in.Collection, err)
+		}
+		dec, err := resolveRead(ctx, col)
+		if err != nil {
+			return nil, nil, err
+		}
+		var afterSeq int64
+		if in.AfterSeq != "" {
+			afterSeq, err = strconv.ParseInt(in.AfterSeq, 10, 64)
+			if err != nil {
+				return nil, nil, fmt.Errorf("invalid after_seq %q: %w", in.AfterSeq, err)
+			}
+		}
+		res, err := changesSvc.ListChanges(ctx, col, changes.Request{
+			AfterSeq:        afterSeq,
+			EventKinds:      in.EventKinds,
+			Limit:           in.Limit,
+			MandatoryFilter: dec.MandatoryFilter,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	loadGraphCols := func(ctx context.Context) (map[int]graph.AuthorizedCollection, error) {
+		readable, err := listReadable(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[int]graph.AuthorizedCollection, len(readable))
+		for _, ac := range readable {
+			out[ac.Collection.ID] = graph.AuthorizedCollection{
+				Collection:      ac.Collection,
+				MandatoryFilter: ac.MandatoryFilter,
+			}
+		}
+		return out, nil
+	}
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "graph_neighbors",
+		Description: "Explore incoming/outgoing/both neighbors and backlinks for a record with edge provenance evidence and per-hop permission enforcement.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in graph.NeighborsRequest) (*mcp.CallToolResult, any, error) {
+		if graphSvc == nil {
+			return nil, nil, fmt.Errorf("graph service not configured")
+		}
+		cols, err := loadGraphCols(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := graphSvc.Neighbors(ctx, cols, in)
+		if err != nil {
+			return nil, nil, err
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "graph_path",
+		Description: "Find the shortest bounded path (<=4 hops) between two records with edge provenance evidence and per-hop permission enforcement.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in graph.PathRequest) (*mcp.CallToolResult, any, error) {
+		if graphSvc == nil {
+			return nil, nil, fmt.Errorf("graph service not configured")
+		}
+		cols, err := loadGraphCols(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := graphSvc.Path(ctx, cols, in)
+		if err != nil {
+			return nil, nil, err
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		}, nil, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "graph_subgraph",
+		Description: "Extract a bounded visualization subgraph around seed records with edge provenance evidence, truncation status, and honest coverage.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in graph.SubgraphRequest) (*mcp.CallToolResult, any, error) {
+		if graphSvc == nil {
+			return nil, nil, fmt.Errorf("graph service not configured")
+		}
+		cols, err := loadGraphCols(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := graphSvc.Subgraph(ctx, cols, in)
 		if err != nil {
 			return nil, nil, err
 		}

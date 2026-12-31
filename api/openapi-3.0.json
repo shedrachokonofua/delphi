@@ -183,6 +183,74 @@
         ],
         "type": "object"
       },
+      "Candidate": {
+        "additionalProperties": false,
+        "properties": {
+          "attributes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "image_base64": {
+            "type": "string"
+          },
+          "image_mime": {
+            "type": "string"
+          },
+          "image_uri": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "ChangesPullRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ChangesPullRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "after_seq": {
+            "description": "Resume strictly after this decimal change sequence cursor (default 0).",
+            "pattern": "^[0-9]+$",
+            "type": "string"
+          },
+          "event_kinds": {
+            "description": "Optional filter: upsert, delete, semantic_ready, derived_updated, rubric_invalidated.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "nullable": true,
+            "type": "array"
+          },
+          "limit": {
+            "format": "int64",
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "ChunkItem": {
         "additionalProperties": false,
         "properties": {
@@ -442,6 +510,7 @@
             "type": "string"
           },
           "chunk_id": {
+            "description": "Omit for document-level context starting at chunk 0; supply for strict exact passage resolution (returns status=missing_passage if absent).",
             "type": "string"
           },
           "expand_neighbors": {
@@ -449,6 +518,15 @@
             "maximum": 5,
             "minimum": 0,
             "type": "integer"
+          },
+          "expected_content_hash": {
+            "description": "Optional record content_hash fence; mismatch returns status=stale_version.",
+            "type": "string"
+          },
+          "expected_version": {
+            "description": "Optional 64-bit record version fence encoded as decimal string; mismatch returns status=stale_version.",
+            "pattern": "^[0-9]+$",
+            "type": "string"
           },
           "include_parent": {
             "type": "boolean"
@@ -475,12 +553,12 @@
         ],
         "type": "object"
       },
-      "ContextResult": {
+      "ContextResultDTO": {
         "additionalProperties": false,
         "properties": {
           "$schema": {
             "description": "A URL to the JSON Schema for this object.",
-            "example": "https://example.com/schemas/ContextResult.json",
+            "example": "https://example.com/schemas/ContextResultDTO.json",
             "format": "uri",
             "readOnly": true,
             "type": "string"
@@ -500,7 +578,31 @@
           "collection": {
             "type": "string"
           },
+          "content_hash": {
+            "type": "string"
+          },
+          "expected_content_hash": {
+            "type": "string"
+          },
+          "expected_version": {
+            "type": "string"
+          },
+          "missing_chunk_id": {
+            "type": "string"
+          },
           "record_external_id": {
+            "type": "string"
+          },
+          "requested_chunk_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "resolved",
+              "missing_passage",
+              "stale_version",
+              "not_found"
+            ],
             "type": "string"
           },
           "title": {
@@ -512,15 +614,98 @@
           },
           "truncated": {
             "type": "boolean"
+          },
+          "version": {
+            "type": "string"
           }
         },
         "required": [
           "collection",
           "record_external_id",
+          "status",
+          "version",
+          "content_hash",
           "ancestors",
           "chunks",
           "total_tokens",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "CoverageStats": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/CoverageStats.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "active_generation": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "embedded_passages": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "exact": {
+            "type": "boolean"
+          },
+          "failed_embed_jobs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "generation_coverage": {
+            "format": "double",
+            "type": "number"
+          },
+          "indexed_write_seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "measured_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "pending_embed_jobs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "storage_class": {
+            "type": "string"
+          },
+          "total_passages": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total_records": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unembedded_passages": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "collection",
+          "storage_class",
+          "active_generation",
+          "indexed_write_seq",
+          "total_records",
+          "total_passages",
+          "embedded_passages",
+          "unembedded_passages",
+          "pending_embed_jobs",
+          "failed_embed_jobs",
+          "generation_coverage",
+          "exact",
+          "measured_at"
         ],
         "type": "object"
       },
@@ -544,6 +729,92 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "Criterion": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "weight": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "CriterionScore": {
+        "additionalProperties": false,
+        "properties": {
+          "contribution": {
+            "format": "double",
+            "type": "number"
+          },
+          "name": {
+            "type": "string"
+          },
+          "raw_score": {
+            "format": "double",
+            "type": "number"
+          },
+          "source": {
+            "type": "string"
+          },
+          "weight": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "name",
+          "weight",
+          "raw_score",
+          "contribution",
+          "source"
+        ],
+        "type": "object"
+      },
+      "Dealbreaker": {
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "op": {
+            "enum": [
+              "eq",
+              "neq",
+              "gt",
+              "gte",
+              "lt",
+              "lte",
+              "in",
+              "exists"
+            ],
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "op"
+        ],
         "type": "object"
       },
       "DeleteCollectionResult": {
@@ -758,6 +1029,88 @@
         ],
         "type": "object"
       },
+      "DetectStaleTaggersRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/DetectStaleTaggersRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "expected_model_revs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "limit": {
+            "format": "int64",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "taggers": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "nullable": true,
+            "type": "array"
+          },
+          "where": {
+            "$ref": "#/components/schemas/FilterNode"
+          }
+        },
+        "type": "object"
+      },
+      "EdgeDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "direction": {
+            "type": "string"
+          },
+          "evidence": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "provenance": {
+            "type": "string"
+          },
+          "relation": {
+            "type": "string"
+          },
+          "source_collection": {
+            "type": "string"
+          },
+          "source_external_id": {
+            "type": "string"
+          },
+          "target_collection": {
+            "type": "string"
+          },
+          "target_external_id": {
+            "type": "string"
+          },
+          "weight": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "source_collection",
+          "source_external_id",
+          "target_collection",
+          "target_external_id",
+          "relation",
+          "weight",
+          "provenance"
+        ],
+        "type": "object"
+      },
       "EnrichmentConfig": {
         "additionalProperties": false,
         "properties": {
@@ -934,6 +1287,52 @@
           "status",
           "query_count",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "EventDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "derived_key": {
+            "type": "string"
+          },
+          "event_kind": {
+            "enum": [
+              "upsert",
+              "delete",
+              "semantic_ready",
+              "derived_updated",
+              "rubric_invalidated"
+            ],
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "record_version": {
+            "type": "string"
+          },
+          "record_write_seq": {
+            "type": "string"
+          },
+          "redacted": {
+            "type": "boolean"
+          },
+          "rubric_rev": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "event_kind",
+          "occurred_at"
         ],
         "type": "object"
       },
@@ -1371,6 +1770,44 @@
         ],
         "type": "object"
       },
+      "FeedResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/FeedResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "after_seq": {
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/EventDTO"
+            },
+            "type": "array"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "after_seq",
+          "next_cursor",
+          "has_more",
+          "events"
+        ],
+        "type": "object"
+      },
       "FeedbackRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1392,12 +1829,47 @@
               "thumbs_up",
               "thumbs_down",
               "cite",
-              "context_open"
+              "context_open",
+              "like",
+              "dislike",
+              "consider",
+              "buy",
+              "return",
+              "wear",
+              "abandon"
             ],
             "type": "string"
           },
           "collection": {
             "minLength": 1,
+            "type": "string"
+          },
+          "context_key": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "context_tags": {
+            "description": "Optional context labels (e.g. winter_footwear, japan_trip).",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "nullable": true,
+            "type": "array"
+          },
+          "dimension": {
+            "description": "Feedback dimension separating retrieval activity (relevance) from personal preference (taste/intent/outcome).",
+            "enum": [
+              "relevance",
+              "taste",
+              "intent",
+              "outcome"
+            ],
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "Optional expiration timestamp after which the signal is excluded.",
+            "format": "date-time",
             "type": "string"
           },
           "interaction_id": {
@@ -1409,6 +1881,12 @@
             },
             "type": "object"
           },
+          "polarity": {
+            "format": "int64",
+            "maximum": 1,
+            "minimum": -1,
+            "type": "integer"
+          },
           "position": {
             "format": "int64",
             "type": "integer"
@@ -1418,6 +1896,10 @@
             "type": "string"
           },
           "search_id": {
+            "type": "string"
+          },
+          "supersedes_id": {
+            "description": "Prior interaction_id replaced/corrected atomically by this event.",
             "type": "string"
           },
           "weight": {
@@ -2665,6 +3147,154 @@
         ],
         "type": "object"
       },
+      "ListTaggerBackfillsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ListTaggerBackfillsResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/TaggerBackfillRunDTO"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "runs"
+        ],
+        "type": "object"
+      },
+      "MacroCoverageDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "capped": {
+            "type": "boolean"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "degraded_legs": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "eligible": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "excluded": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "exhaustive": {
+            "type": "boolean"
+          },
+          "limit": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "macro": {
+            "type": "string"
+          },
+          "processed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unembedded": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "macro",
+          "collection",
+          "eligible",
+          "processed",
+          "excluded",
+          "unembedded",
+          "capped",
+          "exhaustive"
+        ],
+        "type": "object"
+      },
+      "ManualDerivedOverrideRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ManualDerivedOverrideRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "external_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "key": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "maxLength": 512,
+            "type": "string"
+          }
+        },
+        "required": [
+          "external_id",
+          "key",
+          "label"
+        ],
+        "type": "object"
+      },
+      "ManualDerivedOverrideResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/ManualDerivedOverrideResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "saved": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "external_id",
+          "key",
+          "source",
+          "saved"
+        ],
+        "type": "object"
+      },
       "MediaAttachment": {
         "additionalProperties": false,
         "properties": {
@@ -2782,6 +3412,139 @@
         ],
         "type": "object"
       },
+      "NeighborsRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/NeighborsRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "direction": {
+            "enum": [
+              "both",
+              "out",
+              "in"
+            ],
+            "type": "string"
+          },
+          "external_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "format": "int64",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "provenances": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "nullable": true,
+            "type": "array"
+          },
+          "relations": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "nullable": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "collection",
+          "external_id"
+        ],
+        "type": "object"
+      },
+      "NeighborsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/NeighborsResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/SemanticCoverage"
+          },
+          "edges": {
+            "items": {
+              "$ref": "#/components/schemas/EdgeDTO"
+            },
+            "type": "array"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/NodeDTO"
+            },
+            "type": "array"
+          },
+          "seed": {
+            "$ref": "#/components/schemas/NodeDTO"
+          }
+        },
+        "required": [
+          "seed",
+          "nodes",
+          "edges",
+          "coverage"
+        ],
+        "type": "object"
+      },
+      "NodeDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "external_id",
+          "version"
+        ],
+        "type": "object"
+      },
+      "NodeRef": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "external_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "external_id"
+        ],
+        "type": "object"
+      },
       "PackContextItemDTO": {
         "additionalProperties": false,
         "properties": {
@@ -2793,6 +3556,13 @@
             "maximum": 5,
             "minimum": 0,
             "type": "integer"
+          },
+          "expected_content_hash": {
+            "type": "string"
+          },
+          "expected_version": {
+            "pattern": "^[0-9]+$",
+            "type": "string"
           },
           "include_parent": {
             "type": "boolean"
@@ -2862,12 +3632,12 @@
         ],
         "type": "object"
       },
-      "PackResult": {
+      "PackResultDTO": {
         "additionalProperties": false,
         "properties": {
           "$schema": {
             "description": "A URL to the JSON Schema for this object.",
-            "example": "https://example.com/schemas/PackResult.json",
+            "example": "https://example.com/schemas/PackResultDTO.json",
             "format": "uri",
             "readOnly": true,
             "type": "string"
@@ -2885,11 +3655,19 @@
           },
           "items": {
             "items": {
-              "$ref": "#/components/schemas/PackedItem"
+              "$ref": "#/components/schemas/PackedItemDTO"
             },
             "type": "array"
           },
+          "missing_passages": {
+            "format": "int64",
+            "type": "integer"
+          },
           "skipped_records": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "stale_versions": {
             "format": "int64",
             "type": "integer"
           },
@@ -2912,12 +3690,14 @@
           "deduped_chunks",
           "deduped_ancestors",
           "skipped_records",
+          "missing_passages",
+          "stale_versions",
           "truncated",
           "timing_ms"
         ],
         "type": "object"
       },
-      "PackedItem": {
+      "PackedItemDTO": {
         "additionalProperties": false,
         "properties": {
           "ancestors": {
@@ -2932,7 +3712,31 @@
             },
             "type": "array"
           },
+          "content_hash": {
+            "type": "string"
+          },
+          "expected_content_hash": {
+            "type": "string"
+          },
+          "expected_version": {
+            "type": "string"
+          },
+          "missing_chunk_id": {
+            "type": "string"
+          },
           "record_external_id": {
+            "type": "string"
+          },
+          "requested_chunk_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "resolved",
+              "missing_passage",
+              "stale_version",
+              "not_found"
+            ],
             "type": "string"
           },
           "title": {
@@ -2944,15 +3748,194 @@
           "used_tokens": {
             "format": "int64",
             "type": "integer"
+          },
+          "version": {
+            "type": "string"
           }
         },
         "required": [
           "record_external_id",
+          "status",
+          "version",
+          "content_hash",
           "ancestors",
           "chunks",
           "used_tokens",
           "truncated"
         ],
+        "type": "object"
+      },
+      "Param": {
+        "additionalProperties": false,
+        "properties": {
+          "bool_value": {
+            "type": "boolean"
+          },
+          "float_value": {
+            "format": "double",
+            "type": "number"
+          },
+          "int_value": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "null",
+              "string",
+              "int",
+              "float",
+              "bool",
+              "timestamp",
+              "strings"
+            ],
+            "type": "string"
+          },
+          "string_value": {
+            "type": "string"
+          },
+          "strings": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "time_value": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "PathRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/PathRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "direction": {
+            "enum": [
+              "both",
+              "out",
+              "in"
+            ],
+            "type": "string"
+          },
+          "max_hops": {
+            "format": "int64",
+            "maximum": 4,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "provenances": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "nullable": true,
+            "type": "array"
+          },
+          "relations": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "nullable": true,
+            "type": "array"
+          },
+          "source": {
+            "$ref": "#/components/schemas/NodeRef"
+          },
+          "target": {
+            "$ref": "#/components/schemas/NodeRef"
+          }
+        },
+        "required": [
+          "source",
+          "target"
+        ],
+        "type": "object"
+      },
+      "PathResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/PathResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/SemanticCoverage"
+          },
+          "edges": {
+            "items": {
+              "$ref": "#/components/schemas/EdgeDTO"
+            },
+            "type": "array"
+          },
+          "found": {
+            "type": "boolean"
+          },
+          "hops": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/NodeDTO"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "found",
+          "hops",
+          "nodes",
+          "edges",
+          "coverage"
+        ],
+        "type": "object"
+      },
+      "Preferences": {
+        "additionalProperties": false,
+        "properties": {
+          "context_tags": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "nullable": true,
+            "type": "array"
+          },
+          "negative_examples": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 12,
+            "nullable": true,
+            "type": "array"
+          },
+          "positive_examples": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 12,
+            "nullable": true,
+            "type": "array"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "QueryMediaInput": {
@@ -3079,6 +4062,64 @@
         ],
         "type": "object"
       },
+      "RankedItem": {
+        "additionalProperties": false,
+        "properties": {
+          "abstained": {
+            "type": "boolean"
+          },
+          "calibration_state": {
+            "type": "string"
+          },
+          "confidence": {
+            "format": "double",
+            "type": "number"
+          },
+          "criterion_scores": {
+            "items": {
+              "$ref": "#/components/schemas/CriterionScore"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "dealbreakers_hit": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "rank": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          },
+          "uncertainty": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "rank",
+          "id",
+          "score",
+          "confidence",
+          "uncertainty",
+          "calibration_state",
+          "abstained",
+          "explanation"
+        ],
+        "type": "object"
+      },
       "RecommendRequest": {
         "additionalProperties": false,
         "properties": {
@@ -3088,6 +4129,27 @@
             "format": "uri",
             "readOnly": true,
             "type": "string"
+          },
+          "context_key": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "context_tags": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "nullable": true,
+            "type": "array"
+          },
+          "dimensions": {
+            "description": "Feedback dimensions to consume (defaults to ['taste']; excludes retrieval context_open/relevance by default).",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "nullable": true,
+            "type": "array"
           },
           "exclude_seeds": {
             "type": "boolean"
@@ -3163,6 +4225,9 @@
           "collection": {
             "type": "string"
           },
+          "coverage": {
+            "$ref": "#/components/schemas/SemanticCoverage"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/Item"
@@ -3191,6 +4256,7 @@
           "positive_seeds",
           "negative_seeds",
           "rubric_applied",
+          "coverage",
           "timing_total_ms"
         ],
         "type": "object"
@@ -3431,6 +4497,13 @@
       "RecordLink": {
         "additionalProperties": false,
         "properties": {
+          "evidence": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional provenance evidence key-value pairs stored with the edge.",
+            "type": "object"
+          },
           "relation": {
             "description": "Edge label e.g. wikilink, reply_to, cites, mentions, entity.",
             "minLength": 1,
@@ -3867,6 +4940,172 @@
         ],
         "type": "object"
       },
+      "Request": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/Request.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "abstain_below": {
+            "format": "double",
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/Candidate"
+            },
+            "maxItems": 128,
+            "minItems": 1,
+            "nullable": true,
+            "type": "array"
+          },
+          "deadline_ms": {
+            "format": "int64",
+            "maximum": 30000,
+            "minimum": 100,
+            "type": "integer"
+          },
+          "egress_policy": {
+            "enum": [
+              "local_only",
+              "allow_external"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "format": "int64",
+            "maximum": 128,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_tokens": {
+            "format": "int64",
+            "maximum": 65536,
+            "minimum": 256,
+            "type": "integer"
+          },
+          "min_margin": {
+            "format": "double",
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "on_failure": {
+            "enum": [
+              "abstain",
+              "error"
+            ],
+            "type": "string"
+          },
+          "preferences": {
+            "$ref": "#/components/schemas/Preferences"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "rubric": {
+            "$ref": "#/components/schemas/Rubric"
+          }
+        },
+        "required": [
+          "candidates"
+        ],
+        "type": "object"
+      },
+      "Result": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/Result.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "abstain_reason": {
+            "type": "string"
+          },
+          "calibration_state": {
+            "type": "string"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/SemanticCoverage"
+          },
+          "egress_used": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RankedItem"
+            },
+            "type": "array"
+          },
+          "model_rev": {
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "ok",
+              "abstain",
+              "degraded"
+            ],
+            "type": "string"
+          },
+          "persisted": {
+            "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "timing_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "outcome",
+          "provider",
+          "egress_used",
+          "calibration_state",
+          "persisted",
+          "items",
+          "coverage",
+          "timing_ms"
+        ],
+        "type": "object"
+      },
+      "RetractFeedbackResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/RetractFeedbackResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "interaction_id": {
+            "type": "string"
+          },
+          "retracted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "interaction_id",
+          "retracted"
+        ],
+        "type": "object"
+      },
       "RotateEpochRequest": {
         "additionalProperties": false,
         "properties": {
@@ -3947,6 +5186,31 @@
           "applied_graph",
           "skipped_judge"
         ],
+        "type": "object"
+      },
+      "Rubric": {
+        "additionalProperties": false,
+        "properties": {
+          "criteria": {
+            "items": {
+              "$ref": "#/components/schemas/Criterion"
+            },
+            "maxItems": 12,
+            "nullable": true,
+            "type": "array"
+          },
+          "dealbreakers": {
+            "items": {
+              "$ref": "#/components/schemas/Dealbreaker"
+            },
+            "maxItems": 16,
+            "nullable": true,
+            "type": "array"
+          },
+          "instructions": {
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "SQLCell": {
@@ -4033,8 +5297,15 @@
             "minimum": 1,
             "type": "integer"
           },
+          "params": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Param"
+            },
+            "description": "Typed named parameters bound natively via PostgreSQL $N placeholders (never interpolated; missing, unused, or mistyped params are rejected).",
+            "type": "object"
+          },
           "sql": {
-            "description": "Read-only PostgreSQL SELECT/WITH query (supports delphi_score(...) hybrid search macros).",
+            "description": "Read-only PostgreSQL SELECT/WITH query (supports typed :name parameters and delphi_score(...) hybrid search macros).",
             "maxLength": 16384,
             "minLength": 1,
             "type": "string"
@@ -4066,6 +5337,13 @@
             "items": {
               "$ref": "#/components/schemas/SQLColumn"
             },
+            "type": "array"
+          },
+          "coverage": {
+            "items": {
+              "$ref": "#/components/schemas/MacroCoverageDTO"
+            },
+            "nullable": true,
             "type": "array"
           },
           "exhaustive": {
@@ -4524,6 +5802,53 @@
         ],
         "type": "object"
       },
+      "SemanticCoverage": {
+        "additionalProperties": false,
+        "properties": {
+          "capped": {
+            "type": "boolean"
+          },
+          "degraded_legs": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "eligible": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "excluded": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "exhaustive": {
+            "type": "boolean"
+          },
+          "limit": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "processed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unembedded": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "eligible",
+          "processed",
+          "excluded",
+          "unembedded",
+          "capped",
+          "exhaustive"
+        ],
+        "type": "object"
+      },
       "SetAutoTaggersRequest": {
         "additionalProperties": false,
         "properties": {
@@ -4582,6 +5907,73 @@
         },
         "required": [
           "field"
+        ],
+        "type": "object"
+      },
+      "StaleRecordItem": {
+        "additionalProperties": false,
+        "properties": {
+          "current_model": {
+            "type": "string"
+          },
+          "current_rubric": {
+            "type": "string"
+          },
+          "expected_model": {
+            "type": "string"
+          },
+          "expected_rubric": {
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "record_version": {
+            "type": "string"
+          },
+          "tagger": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "external_id",
+          "record_version",
+          "tagger",
+          "reason",
+          "expected_rubric"
+        ],
+        "type": "object"
+      },
+      "StaleReport": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/StaleReport.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/SemanticCoverage"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/StaleRecordItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "collection",
+          "items",
+          "coverage"
         ],
         "type": "object"
       },
@@ -4685,6 +6077,48 @@
         },
         "type": "object"
       },
+      "StartTaggerBackfillRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/StartTaggerBackfillRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "batch_size": {
+            "format": "int64",
+            "maximum": 1000,
+            "minimum": 10,
+            "type": "integer"
+          },
+          "expected_model_revs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "stale_only": {
+            "type": "boolean"
+          },
+          "sync": {
+            "type": "boolean"
+          },
+          "taggers": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "nullable": true,
+            "type": "array"
+          },
+          "where": {
+            "$ref": "#/components/schemas/FilterNode"
+          }
+        },
+        "type": "object"
+      },
       "StatsResult": {
         "additionalProperties": false,
         "properties": {
@@ -4717,6 +6151,199 @@
           "pending_jobs",
           "failed_jobs",
           "running_jobs"
+        ],
+        "type": "object"
+      },
+      "SubgraphRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/SubgraphRequest.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "depth": {
+            "format": "int64",
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "direction": {
+            "enum": [
+              "both",
+              "out",
+              "in"
+            ],
+            "type": "string"
+          },
+          "max_edges": {
+            "format": "int64",
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_nodes": {
+            "format": "int64",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "provenances": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "nullable": true,
+            "type": "array"
+          },
+          "relations": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "nullable": true,
+            "type": "array"
+          },
+          "seeds": {
+            "items": {
+              "$ref": "#/components/schemas/NodeRef"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "nullable": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "seeds"
+        ],
+        "type": "object"
+      },
+      "SubgraphResult": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/SubgraphResult.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/SemanticCoverage"
+          },
+          "edges": {
+            "items": {
+              "$ref": "#/components/schemas/EdgeDTO"
+            },
+            "type": "array"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/NodeDTO"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "nodes",
+          "edges",
+          "truncated",
+          "coverage"
+        ],
+        "type": "object"
+      },
+      "TaggerBackfillRunDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "example": "https://example.com/schemas/TaggerBackfillRunDTO.json",
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "cancel_requested": {
+            "type": "boolean"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "completed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "last_record_id": {
+            "type": "string"
+          },
+          "records_completed": {
+            "type": "string"
+          },
+          "records_eligible": {
+            "type": "string"
+          },
+          "records_enqueued": {
+            "type": "string"
+          },
+          "records_failed": {
+            "type": "string"
+          },
+          "records_scanned": {
+            "type": "string"
+          },
+          "records_skipped_manual": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "stale_only": {
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          "taggers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "run_id",
+          "collection",
+          "taggers",
+          "stale_only",
+          "status",
+          "cancel_requested",
+          "last_record_id",
+          "records_eligible",
+          "records_scanned",
+          "records_enqueued",
+          "records_skipped_manual",
+          "records_completed",
+          "records_failed",
+          "created_at"
         ],
         "type": "object"
       },
@@ -5374,6 +7001,69 @@
         ]
       }
     },
+    "/v1/collections/{col}/changes": {
+      "post": {
+        "description": "Cursor-resumable, permission-aware change feed covering upsert, delete, semantic_ready, derived_updated, and rubric_invalidated events.",
+        "operationId": "listCollectionChanges",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangesPullRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List collection changes",
+        "tags": [
+          "Changes"
+        ]
+      }
+    },
     "/v1/collections/{col}/context": {
       "post": {
         "description": "Assemble tree-aware parent and neighbor chunk context fitted to max_tokens.",
@@ -5404,7 +7094,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ContextResult"
+                  "$ref": "#/components/schemas/ContextResultDTO"
                 }
               }
             },
@@ -5467,7 +7157,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PackResult"
+                  "$ref": "#/components/schemas/PackResultDTO"
                 }
               }
             },
@@ -5497,6 +7187,133 @@
         "summary": "Batch pack context",
         "tags": [
           "Search"
+        ]
+      }
+    },
+    "/v1/collections/{col}/coverage": {
+      "get": {
+        "description": "Return collection freshness, record/passage totals, embedded/unembedded counts, and pending/failed embed jobs.",
+        "operationId": "getCollectionCoverage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Compute exact counts (default true); pass false for instant reltuples estimates.",
+            "explode": false,
+            "in": "query",
+            "name": "exact",
+            "schema": {
+              "default": true,
+              "description": "Compute exact counts (default true); pass false for instant reltuples estimates.",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoverageStats"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get collection coverage",
+        "tags": [
+          "Collections"
+        ]
+      }
+    },
+    "/v1/collections/{col}/derived/override": {
+      "post": {
+        "description": "Record a manual classification override at derived[key] with source='manual' so future auto-taggers and rubric backfills preserve it.",
+        "operationId": "setManualDerivedOverride",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManualDerivedOverrideRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManualDerivedOverrideResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Set manual derived classification override",
+        "tags": [
+          "Taggers"
         ]
       }
     },
@@ -7832,6 +9649,316 @@
         ]
       }
     },
+    "/v1/collections/{col}/taggers/backfills": {
+      "get": {
+        "description": "List recent selective tagger backfill runs and live counters for a collection.",
+        "operationId": "listTaggerBackfills",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "format": "int64",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListTaggerBackfillsResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List tagger backfill runs",
+        "tags": [
+          "Taggers"
+        ]
+      },
+      "post": {
+        "description": "Reclassify matching/stale records when a rubric or model changes. Preserves manual judgments (source='manual'), supports cancellation, and emits rubric_invalidated events.",
+        "operationId": "startTaggerBackfill",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartTaggerBackfillRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaggerBackfillRunDTO"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Start selective tagger backfill",
+        "tags": [
+          "Taggers"
+        ]
+      }
+    },
+    "/v1/collections/{col}/taggers/backfills/{run_id}": {
+      "get": {
+        "description": "Fetch live checkpoint progress and counters for one tagger backfill run.",
+        "operationId": "getTaggerBackfill",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaggerBackfillRunDTO"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get tagger backfill run",
+        "tags": [
+          "Taggers"
+        ]
+      }
+    },
+    "/v1/collections/{col}/taggers/backfills/{run_id}/cancel": {
+      "post": {
+        "description": "Request cancellation of a pending or running tagger backfill run.",
+        "operationId": "cancelTaggerBackfill",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaggerBackfillRunDTO"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Cancel tagger backfill run",
+        "tags": [
+          "Taggers"
+        ]
+      }
+    },
+    "/v1/collections/{col}/taggers/stale": {
+      "post": {
+        "description": "Inspect live records for missing or stale derived.* entries (rubric_rev, model_rev, source_version) while preserving manual judgments.",
+        "operationId": "detectStaleTaggers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "col",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DetectStaleTaggersRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StaleReport"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Detect stale auto-tagger classifications",
+        "tags": [
+          "Taggers"
+        ]
+      }
+    },
     "/v1/feedback": {
       "post": {
         "description": "Record deduplicated user or agent interaction feedback for evals and recommendations.",
@@ -7881,6 +10008,280 @@
         "summary": "Record feedback",
         "tags": [
           "Eval \u0026 Feedback"
+        ]
+      }
+    },
+    "/v1/feedback/{interaction_id}": {
+      "put": {
+        "description": "Atomically retract a prior feedback event and record a replacement event with supersedes_id set.",
+        "operationId": "correctFeedback",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "interaction_id",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedbackResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Correct feedback",
+        "tags": [
+          "Eval \u0026 Feedback"
+        ]
+      }
+    },
+    "/v1/feedback/{interaction_id}/retract": {
+      "post": {
+        "description": "Undo a previously recorded feedback event owned by the authenticated caller while preserving audit history.",
+        "operationId": "retractFeedback",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "interaction_id",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetractFeedbackResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Retract feedback",
+        "tags": [
+          "Eval \u0026 Feedback"
+        ]
+      }
+    },
+    "/v1/graph/neighbors": {
+      "post": {
+        "description": "Return direct incoming/outgoing/both edges with provenance evidence and authorized neighbor nodes.",
+        "operationId": "graphNeighbors",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NeighborsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NeighborsResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Traverse graph neighbors",
+        "tags": [
+          "Graph"
+        ]
+      }
+    },
+    "/v1/graph/path": {
+      "post": {
+        "description": "Find the shortest bounded BFS path between two records while enforcing permissions and scope filters at every hop.",
+        "operationId": "graphPath",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PathRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PathResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Find shortest graph path",
+        "tags": [
+          "Graph"
+        ]
+      }
+    },
+    "/v1/graph/subgraph": {
+      "post": {
+        "description": "Extract a visualization-ready bounded subgraph around seed records with edge provenance evidence and honest truncation coverage.",
+        "operationId": "graphSubgraph",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubgraphRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubgraphResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Extract bounded subgraph",
+        "tags": [
+          "Graph"
         ]
       }
     },
@@ -8036,6 +10437,58 @@
         ]
       }
     },
+    "/v1/rank": {
+      "post": {
+        "description": "Statelessly rank arbitrary unindexed candidates (text, images, structured attributes) against personal preferences and a typed rubric. Never persists candidates, forces NoCache=true on model calls, enforces explicit egress controls (allow_external requires global admin), returns per-item scores/uncertainty/explanations, and abstains gracefully on low confidence or provider failure.",
+        "operationId": "rankCandidates",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Request"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Result"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Rank transient candidates",
+        "tags": [
+          "Search"
+        ]
+      }
+    },
     "/v1/search/federated": {
       "post": {
         "description": "Search across multiple authorized collections with per-collection reserves and egress intersection.",
@@ -8142,7 +10595,7 @@
     },
     "/v1/stats": {
       "get": {
-        "description": "Inspect collection counts and async embedding queue status.",
+        "description": "Inspect collection counts and async embedding queue status (global admin only).",
         "operationId": "getStats",
         "responses": {
           "200": {

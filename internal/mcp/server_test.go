@@ -59,7 +59,12 @@ func TestStatelessMCPAcrossIndependentPods(t *testing.T) {
 		t.Fatalf("podB tools/list failed: status=%d body=%s", listRec.Code, listRec.Body.String())
 	}
 	body := listRec.Body.String()
-	for _, tool := range []string{"list_collections", "search", "get_record", "get_context", "sql_schema", "sql_query"} {
+	for _, tool := range []string{
+		"list_collections", "search", "get_record", "get_context", "pack_context",
+		"sql_schema", "sql_query", "match_field", "rank_candidates",
+		"recommend", "collection_coverage", "record_feedback", "retract_feedback",
+		"list_changes", "graph_neighbors", "graph_path", "graph_subgraph",
+	} {
 		if !strings.Contains(body, tool) {
 			t.Fatalf("expected tool %q in stateless tools/list response: %s", tool, body)
 		}

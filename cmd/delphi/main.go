@@ -239,8 +239,12 @@ func main() {
 	}
 
 	mcpHandler := delphimcp.NewHandlerWithExtras(store, authz, ing, eng, ctxAsm, delphimcp.Extras{
-		SQL:  sqlExec,
-		Rank: rankEng,
+		SQL:       sqlExec,
+		Rank:      rankEng,
+		Recommend: recEng,
+		Eval:      evalSvc,
+		Changes:   changesSvc,
+		Graph:     graphSvc,
 	})
 	apiSrv := &api.Server{
 		Store:       store,
