@@ -1007,4 +1007,43 @@ func TestDelphiAllEightImprovementsPG18(t *testing.T) {
 	if rcovExact["counts_known"] != true {
 		t.Fatalf("expected recommend exact_coverage=true to set counts_known=true, got %v", rcovExact)
 	}
+
+	// 13. Final P2-3 & P2-11 verification on live PG18:
+	// (P2-3) record_links_{src,dst}_weight_idx exist and serve per-direction top-K in weight DESC order.
+	var idxCnt int
+	if err := store.Pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_indexes
+		WHERE schemaname = 'public' AND tablename = 'record_links'
+		  AND indexname IN ('record_links_src_weight_idx', 'record_links_dst_weight_idx')`).Scan(&idxCnt); err != nil || idxCnt != 2 {
+		t.Fatalf("expected both weight indexes from migration 0020, got count=%d err=%v", idxCnt, err)
+	}
+	// (P2-11) DetectStale keyset cursor pagination walks past limit=1 and skips count(*) unless exact_count=true.
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/taggers/stale", adminTok, map[string]any{
+		"taggers": []string{"silhouette"},
+		"limit":   1,
+	})
+	if resp.StatusCode != http.StatusOK || body["has_more"] != true {
+		t.Fatalf("P2-11 expected has_more=true on limit=1 stale page, got %d %v", resp.StatusCode, body)
+	}
+	scov, _ := body["coverage"].(map[string]any)
+	if scov["counts_known"] != false || scov["exhaustive"] != false {
+		t.Fatalf("P2-11 expected counts_known=false exhaustive=false on default stale page, got %v", scov)
+	}
+	nextCur, _ := body["next_cursor"].(string)
+	if nextCur == "" {
+		t.Fatalf("P2-11 expected non-empty next_cursor, got %v", body)
+	}
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/taggers/stale", adminTok, map[string]any{
+		"taggers":      []string{"silhouette"},
+		"limit":        10,
+		"after_cursor": nextCur,
+		"exact_count":  true,
+	})
+	if resp.StatusCode != http.StatusOK || body["has_more"] != false {
+		t.Fatalf("P2-11 expected second stale page to complete cleanly, got %d %v", resp.StatusCode, body)
+	}
+	scov2, _ := body["coverage"].(map[string]any)
+	if scov2["counts_known"] != true {
+		t.Fatalf("P2-11 expected exact_count=true to set counts_known=true, got %v", scov2)
+	}
 }

@@ -58,3 +58,6 @@ var Migration0018SQL string
 
 //go:embed 0019_final_fixes.sql
 var Migration0019SQL string
+
+//go:embed 0020_graph_weight_indexes.sql
+var Migration0020SQL string

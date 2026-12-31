@@ -1043,6 +1043,15 @@
             "readOnly": true,
             "type": "string"
           },
+          "after_cursor": {
+            "description": "Optional decimal record cursor from previous next_cursor for scanning past the first page.",
+            "pattern": "^[0-9]+$",
+            "type": "string"
+          },
+          "exact_count": {
+            "description": "Compute exact eligible count (default false to avoid full table scans on large collections).",
+            "type": "boolean"
+          },
           "expected_model_revs": {
             "additionalProperties": {
               "type": "string"
@@ -5983,16 +5992,23 @@
           "coverage": {
             "$ref": "#/components/schemas/SemanticCoverage"
           },
+          "has_more": {
+            "type": "boolean"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/StaleRecordItem"
             },
             "type": "array"
+          },
+          "next_cursor": {
+            "type": "string"
           }
         },
         "required": [
           "collection",
           "items",
+          "has_more",
           "coverage"
         ],
         "type": "object"

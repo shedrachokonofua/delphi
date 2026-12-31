@@ -491,6 +491,18 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	var m20 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0020_graph_weight_indexes')`).Scan(&m20); err != nil {
+		return err
+	}
+	if !m20 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0020SQL); err != nil {
+			return fmt.Errorf("0020_graph_weight_indexes.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0020_graph_weight_indexes') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
 	if err := ensureReadOnlyRoleGrants(ctx, conn); err != nil {
 		return fmt.Errorf("ensure delphi_readonly grants: %w", err)
 	}

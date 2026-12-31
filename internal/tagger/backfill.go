@@ -72,11 +72,24 @@ type StaleRecordItem struct {
 	ExpectedModel  string `json:"expected_model,omitempty"`
 }
 
-// StaleReport discloses detected stale classifications alongside honest coverage counts.
+// StaleReport discloses detected stale classifications alongside cursor pagination and honest coverage counts.
 type StaleReport struct {
 	Collection string              `json:"collection"`
 	Items      []StaleRecordItem   `json:"items" nullable:"false"`
+	NextCursor string              `json:"next_cursor,omitempty"`
+	HasMore    bool                `json:"has_more"`
 	Coverage   db.SemanticCoverage `json:"coverage"`
+}
+
+// DetectStaleRequest configures keyset-paginated stale detection.
+type DetectStaleRequest struct {
+	Mandatory         *filter.Node
+	UserFilter        *filter.Node
+	TaggerNames       []string
+	ExpectedModelRevs map[string]string
+	Limit             int
+	AfterCursor       string // optional decimal record ID cursor ("" or "0" starts at beginning)
+	ExactCount        bool   // opt-in full eligible count (default false to avoid full table scans)
 }
 
 // Service manages stale-result detection, selective backfill lifecycles, cancellation, and manual overrides.
@@ -192,45 +205,73 @@ func resolveTaggers(configured []db.AutoTaggerConfig, requested []string) ([]db.
 	return selected, names, nil
 }
 
-// DetectStale scans live authorized records and reports stale derived classifications with honest coverage.
+// DetectStale scans the first page of live authorized records (compat wrapper over DetectStalePaged).
 func (s *Service) DetectStale(ctx context.Context, col *db.Collection, mandatory, userFilter *filter.Node, taggerNames []string, expectedModelRevs map[string]string, limit int) (*StaleReport, error) {
+	return s.DetectStalePaged(ctx, col, DetectStaleRequest{
+		Mandatory:         mandatory,
+		UserFilter:        userFilter,
+		TaggerNames:       taggerNames,
+		ExpectedModelRevs: expectedModelRevs,
+		Limit:             limit,
+		ExactCount:        false,
+	})
+}
+
+// DetectStalePaged scans live authorized records in (collection_id, id) keyset order with optional exact counting.
+func (s *Service) DetectStalePaged(ctx context.Context, col *db.Collection, req DetectStaleRequest) (*StaleReport, error) {
 	configured, err := s.Store.GetAutoTaggers(ctx, col.ID)
 	if err != nil {
 		return nil, err
 	}
-	selected, _, err := resolveTaggers(configured, taggerNames)
+	selected, _, err := resolveTaggers(configured, req.TaggerNames)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateExpectedModelRevs(selected, expectedModelRevs); err != nil {
+	if err := validateExpectedModelRevs(selected, req.ExpectedModelRevs); err != nil {
 		return nil, err
 	}
+	limit := req.Limit
 	if limit <= 0 {
 		limit = 200
 	}
 	if limit > 1000 {
 		limit = 1000
 	}
-	combined := filter.Intersect(mandatory, userFilter)
-	compiled, err := filter.CompilePredicateOnly(col, combined, "r", "r", 1)
+	var afterID int64
+	if raw := strings.TrimSpace(req.AfterCursor); raw != "" && raw != "0" {
+		v, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil || v < 0 {
+			return nil, fmt.Errorf("%w: invalid after_cursor %q", ErrBadRequest, req.AfterCursor)
+		}
+		afterID = v
+	}
+	combined := filter.Intersect(req.Mandatory, req.UserFilter)
+	compiled, err := filter.CompilePredicateOnly(col, combined, "r", "r", 2)
 	if err != nil {
 		return nil, err
 	}
 
 	var totalEligible int64
-	if err := s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
-		SELECT count(*) FROM %s r WHERE NOT r.deleted AND %s`, col.RecordsTable(), compiled.SQL),
-		compiled.Args...,
-	).Scan(&totalEligible); err != nil {
-		return nil, err
+	if req.ExactCount {
+		cCompiled, cerr := filter.CompilePredicateOnly(col, combined, "r", "r", 1)
+		if cerr != nil {
+			return nil, cerr
+		}
+		if err := s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+			SELECT count(*) FROM %s r WHERE r.collection_id = %d AND NOT r.deleted AND %s`,
+			col.RecordsTable(), col.ID, cCompiled.SQL),
+			cCompiled.Args...,
+		).Scan(&totalEligible); err != nil {
+			return nil, err
+		}
 	}
 
-	args := append([]any(nil), compiled.Args...)
-	args = append(args, limit)
+	args := append([]any{afterID}, compiled.Args...)
+	args = append(args, limit+1)
 	rows, err := s.Store.Pool.Query(ctx, fmt.Sprintf(`
-		SELECT r.external_id, r.epoch_seq, r.version, r.derived
+		SELECT r.id, r.external_id, r.epoch_seq, r.version, r.derived
 		FROM %s r
-		WHERE r.collection_id = %d AND NOT r.deleted AND %s
+		WHERE r.collection_id = %d AND r.id > $1 AND NOT r.deleted AND %s
 		ORDER BY r.collection_id ASC, r.id ASC
 		LIMIT $%d`, col.RecordsTable(), col.ID, compiled.SQL, len(args)),
 		args...,
@@ -240,32 +281,49 @@ func (s *Service) DetectStale(ctx context.Context, col *db.Collection, mandatory
 	}
 	defer rows.Close()
 
-	items := make([]StaleRecordItem, 0)
-	var scanned int64
+	type scannedRow struct {
+		id         int64
+		ext        string
+		epoch, ver int64
+		derivedRaw []byte
+	}
+	rawRows := make([]scannedRow, 0, min(limit+1, 256))
 	for rows.Next() {
-		var ext string
-		var epoch, ver int64
-		var derivedRaw []byte
-		if err := rows.Scan(&ext, &epoch, &ver, &derivedRaw); err != nil {
+		var sr scannedRow
+		if err := rows.Scan(&sr.id, &sr.ext, &sr.epoch, &sr.ver, &sr.derivedRaw); err != nil {
 			return nil, err
 		}
-		scanned++
-		derived := decodeDerived(derivedRaw)
+		rawRows = append(rawRows, sr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	hasMore := len(rawRows) > limit
+	if hasMore {
+		rawRows = rawRows[:limit]
+	}
+
+	items := make([]StaleRecordItem, 0)
+	var lastID int64
+	for _, sr := range rawRows {
+		lastID = sr.id
+		derived := decodeDerived(sr.derivedRaw)
 		for _, tg := range selected {
 			var entry map[string]any
 			if derived != nil {
 				entry = derived[tg.Name]
 			}
-			expMod := expectedModelRevs[tg.Name]
-			stale, reason := IsEntryStale(entry, tg, epoch, ver, expMod)
+			expMod := req.ExpectedModelRevs[tg.Name]
+			stale, reason := IsEntryStale(entry, tg, sr.epoch, sr.ver, expMod)
 			if !stale {
 				continue
 			}
 			curRub, _ := entry["rubric_rev"].(string)
 			curMod, _ := entry["model_rev"].(string)
 			items = append(items, StaleRecordItem{
-				ExternalID:     ext,
-				RecordVersion:  strconv.FormatInt(ver, 10),
+				ExternalID:     sr.ext,
+				RecordVersion:  strconv.FormatInt(sr.ver, 10),
 				Tagger:         tg.Name,
 				Reason:         reason,
 				CurrentRubric:  curRub,
@@ -275,19 +333,34 @@ func (s *Service) DetectStale(ctx context.Context, col *db.Collection, mandatory
 			})
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	scanned := int64(len(rawRows))
+	nextCursor := ""
+	if hasMore && lastID > 0 {
+		nextCursor = strconv.FormatInt(lastID, 10)
 	}
 	cov := db.SemanticCoverage{
-		Eligible:  totalEligible,
 		Processed: scanned,
 		Limit:     limit,
-		Capped:    totalEligible > scanned,
+		Capped:    hasMore,
+	}
+	if req.ExactCount {
+		known := true
+		cov.CountsKnown = &known
+		cov.Eligible = totalEligible
+		if !hasMore && afterID == 0 {
+			cov.Capped = totalEligible > scanned
+		}
+	} else {
+		known := false
+		cov.CountsKnown = &known
+		cov.AddDegradedLeg("coverage_not_computed")
 	}
 	cov.Finalize()
 	return &StaleReport{
 		Collection: col.Name,
 		Items:      items,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
 		Coverage:   cov,
 	}, nil
 }

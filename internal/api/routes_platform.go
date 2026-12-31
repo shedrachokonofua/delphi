@@ -2016,7 +2016,15 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		if svc == nil {
 			svc = tagger.NewService(s.Store)
 		}
-		rep, err := svc.DetectStale(ctx, col, dec.MandatoryFilter, userFilter, in.Body.Taggers, in.Body.ExpectedModelRevs, in.Body.Limit)
+		rep, err := svc.DetectStalePaged(ctx, col, tagger.DetectStaleRequest{
+			Mandatory:         dec.MandatoryFilter,
+			UserFilter:        userFilter,
+			TaggerNames:       in.Body.Taggers,
+			ExpectedModelRevs: in.Body.ExpectedModelRevs,
+			Limit:             in.Body.Limit,
+			AfterCursor:       in.Body.AfterCursor,
+			ExactCount:        in.Body.ExactCount,
+		})
 		if err != nil {
 			if errors.Is(err, tagger.ErrBadRequest) || errors.Is(err, filter.ErrInvalidFilter) {
 				return nil, huma.Error422UnprocessableEntity(err.Error())
@@ -2270,6 +2278,8 @@ type DetectStaleTaggersRequest struct {
 	Where             *FilterNode       `json:"where,omitempty"`
 	ExpectedModelRevs map[string]string `json:"expected_model_revs,omitempty"`
 	Limit             int               `json:"limit,omitempty" minimum:"1" maximum:"1000" required:"false"`
+	AfterCursor       string            `json:"after_cursor,omitempty" pattern:"^[0-9]+$" required:"false" doc:"Optional decimal record cursor from previous next_cursor for scanning past the first page."`
+	ExactCount        bool              `json:"exact_count,omitempty" required:"false" doc:"Compute exact eligible count (default false to avoid full table scans on large collections)."`
 }
 
 type ManualDerivedOverrideRequest struct {
