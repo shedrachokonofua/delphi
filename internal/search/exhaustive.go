@@ -17,9 +17,9 @@ type ExhaustiveScore struct {
 	Score      float64
 }
 
-// ScoreExhaustive scores all matching records in a collection (lifting the 250-result Search cap
-// up to maxRecords, e.g. 25,000) strictly enforcing MandatoryFilter, combining full BM25 lexical
-// scoring and binary+FP16 vector scoring via RRF.
+// ScoreExhaustive scores matching records in a collection (up to maxRecords, default 25,000, max 50,000)
+// strictly enforcing MandatoryFilter, combining BM25 lexical scoring and binary+FP16 vector scoring via RRF.
+// It returns honest SemanticCoverage disclosing eligible, processed, excluded, unembedded, capped, and degraded legs.
 func (e *Engine) ScoreExhaustive(
 	ctx context.Context,
 	col *db.Collection,
@@ -27,16 +27,29 @@ func (e *Engine) ScoreExhaustive(
 	query string,
 	profileName string,
 	maxRecords int,
-) ([]ExhaustiveScore, error) {
+) ([]ExhaustiveScore, db.SemanticCoverage, error) {
 	if maxRecords <= 0 {
 		maxRecords = 25000
 	}
 	if maxRecords > 50000 {
 		maxRecords = 50000
 	}
+	cov := db.SemanticCoverage{Limit: maxRecords}
 	_, prof, err := col.ResolveProfile(profileName)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrBadRequest, err)
+		return nil, cov, fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
+
+	// Measure total authorized eligible records once so capped/excluded counts are exact.
+	eligCompiled, cerr := filter.CompilePredicateOnly(col, mandatoryFilter, "r", "r", 1)
+	if cerr != nil {
+		return nil, cov, cerr
+	}
+	if err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT count(*) FROM %s r WHERE NOT r.deleted AND (%s)`,
+		col.RecordsTable(), eligCompiled.SQL), eligCompiled.Args...,
+	).Scan(&cov.Eligible); err != nil {
+		return nil, cov, err
 	}
 
 	ops := ParseLexicalOperators(query)
@@ -52,11 +65,10 @@ func (e *Engine) ScoreExhaustive(
 	}
 
 	// 1. Exhaustive Lexical Leg (BM25 over passages/records, up to maxRecords)
-	// Pool connections pin plan_cache_mode = force_custom_plan via RuntimeParams (no per-query tx needed).
 	if prof.Mode != "semantic" && lexQ != "" {
 		compiled, cerr := filter.CompileScoped(col, mandatoryFilter, nil, nil, "", nil, "r", "r", 2)
 		if cerr != nil {
-			return nil, cerr
+			return nil, cov, cerr
 		}
 		args := append([]any{lexQ}, compiled.Args...)
 		var q string
@@ -71,7 +83,7 @@ func (e *Engine) ScoreExhaustive(
 				HAVING MIN(%s <@> to_bm25query($1, '%s')) < 0
 				ORDER BY best_neg_bm25 ASC
 				LIMIT %d`,
-				text, idx, col.PassagesTable(), col.RecordsTable(), compiled.SQL, text, idx, maxRecords,
+				text, idx, col.PassagesTable(), col.RecordsTable(), compiled.SQL, text, idx, maxRecords+1,
 			)
 		} else {
 			q = fmt.Sprintf(`
@@ -81,44 +93,92 @@ func (e *Engine) ScoreExhaustive(
 				  AND (r.body <@> to_bm25query($1, '%s')) < 0
 				ORDER BY best_neg_bm25 ASC
 				LIMIT %d`,
-				col.RecordsBM25Idx(), col.RecordsTable(), compiled.SQL, col.RecordsBM25Idx(), maxRecords,
+				col.RecordsBM25Idx(), col.RecordsTable(), compiled.SQL, col.RecordsBM25Idx(), maxRecords+1,
 			)
 		}
 		rows, qerr := e.Store.Pool.Query(ctx, q, args...)
-		if qerr == nil {
+		if qerr != nil {
+			cov.AddDegradedLeg("lexical_error")
+		} else {
 			rank := 0
 			for rows.Next() {
 				var extID string
 				var neg float64
 				if rows.Scan(&extID, &neg) == nil && neg < 0 {
 					rank++
+					if rank > maxRecords {
+						cov.Capped = true
+						break
+					}
 					scores[extID] += 1.0 / (rrfK + float64(rank))
 				}
+			}
+			if rows.Err() != nil {
+				cov.AddDegradedLeg("lexical_error")
 			}
 			rows.Close()
 		}
 	}
 
 	// 2. Exhaustive Semantic Vector Leg (binary candidate scan + FP16 exact cosine, up to maxRecords)
-	if prof.Mode != "lexical" && e.Scheduler != nil && col.HasManagedVectors() && col.ActiveGeneration > 0 {
-		litellmModel := e.Store.GetGenerationLiteLLMModel(ctx, col.ActiveGeneration)
-		qv, embErr := e.Scheduler.EmbedInteractive(ctx, litellmModel, prof.QueryInstruct, query)
-		if embErr == nil && len(qv) > 0 {
-			found, ferr := nearest.Find(ctx, e.Store, col, qv, ingest.BinaryQuantize(qv), maxRecords, nearest.Filter{Mandatory: mandatoryFilter})
-			if ferr == nil {
-				rank := 0
-				seen := map[string]bool{} // a record ranks by its closest passage
-				for _, p := range found {
-					if p.Cosine <= 0 || seen[p.ExternalID] {
-						continue
+	if prof.Mode != "lexical" {
+		if !col.HasManagedVectors() || col.ActiveGeneration == 0 {
+			cov.AddDegradedLeg("vector_unavailable")
+		} else if e.Scheduler == nil {
+			cov.AddDegradedLeg("vector_embed_unavailable")
+		} else {
+			// Count eligible embedded records so unembedded is reported honestly.
+			embCompiled, ecerr := filter.CompilePredicateOnly(col, mandatoryFilter, "r", "r", 2)
+			if ecerr == nil {
+				var embRecords int64
+				embArgs := append([]any{col.ActiveGeneration}, embCompiled.Args...)
+				if err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+					SELECT count(DISTINCT b.record_id)
+					FROM %s b
+					JOIN %s r ON r.id = b.record_id
+					WHERE b.generation_id = $1 AND NOT r.deleted AND (%s)`,
+					col.BitsTable(), col.RecordsTable(), embCompiled.SQL), embArgs...,
+				).Scan(&embRecords); err == nil {
+					cov.Unembedded = max(0, cov.Eligible-embRecords)
+				}
+			}
+
+			litellmModel := e.Store.GetGenerationLiteLLMModel(ctx, col.ActiveGeneration)
+			qv, embErr := e.Scheduler.EmbedInteractive(ctx, litellmModel, prof.QueryInstruct, query)
+			if embErr != nil || len(qv) == 0 {
+				cov.AddDegradedLeg("vector_embed_unavailable")
+			} else {
+				found, ferr := nearest.Find(ctx, e.Store, col, qv, ingest.BinaryQuantize(qv), maxRecords+1, nearest.Filter{Mandatory: mandatoryFilter})
+				if ferr != nil {
+					cov.AddDegradedLeg("vector_query_error")
+				} else {
+					if len(found) > maxRecords {
+						cov.Capped = true
+						found = found[:maxRecords]
 					}
-					seen[p.ExternalID] = true
-					rank++
-					scores[p.ExternalID] += 1.0 / (rrfK + float64(rank))
+					rank := 0
+					seen := map[string]bool{} // a record ranks by its closest passage
+					for _, p := range found {
+						if p.Cosine <= 0 || seen[p.ExternalID] {
+							continue
+						}
+						seen[p.ExternalID] = true
+						rank++
+						scores[p.ExternalID] += 1.0 / (rrfK + float64(rank))
+					}
 				}
 			}
 		}
 	}
+
+	if cov.Capped {
+		cov.Processed = int64(maxRecords)
+		cov.Excluded = max(0, cov.Eligible-cov.Processed)
+	} else {
+		cov.Processed = max(0, cov.Eligible-cov.Unembedded)
+		cov.Excluded = 0
+	}
+	cov.Finalize()
 
 	out := make([]ExhaustiveScore, 0, len(scores))
 	for ext, sc := range scores {
@@ -130,5 +190,5 @@ func (e *Engine) ScoreExhaustive(
 		}
 		return out[i].ExternalID < out[j].ExternalID
 	})
-	return out, nil
+	return out, cov, nil
 }

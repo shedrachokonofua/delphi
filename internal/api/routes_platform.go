@@ -26,20 +26,70 @@ import (
 // --- Context Assembly DTOs ---
 
 type ContextRequest struct {
-	RecordExternalID string  `json:"record_external_id" minLength:"1"`
-	ChunkID          *string `json:"chunk_id,omitempty"`
-	ExpandNeighbors  int     `json:"expand_neighbors,omitempty" minimum:"0" maximum:"5" required:"false"`
-	IncludeParent    bool    `json:"include_parent,omitempty" required:"false"`
-	MaxParentDepth   int     `json:"max_parent_depth,omitempty" minimum:"1" maximum:"4" required:"false"`
-	MaxTokens        int     `json:"max_tokens,omitempty" minimum:"128" maximum:"32000" required:"false"`
+	RecordExternalID    string  `json:"record_external_id" minLength:"1"`
+	ChunkID             *string `json:"chunk_id,omitempty" doc:"Omit for document-level context starting at chunk 0; supply for strict exact passage resolution (returns status=missing_passage if absent)."`
+	ExpectedVersion     *string `json:"expected_version,omitempty" pattern:"^[0-9]+$" doc:"Optional 64-bit record version fence encoded as decimal string; mismatch returns status=stale_version."`
+	ExpectedContentHash *string `json:"expected_content_hash,omitempty" doc:"Optional record content_hash fence; mismatch returns status=stale_version."`
+	ExpandNeighbors     int     `json:"expand_neighbors,omitempty" minimum:"0" maximum:"5" required:"false"`
+	IncludeParent       bool    `json:"include_parent,omitempty" required:"false"`
+	MaxParentDepth      int     `json:"max_parent_depth,omitempty" minimum:"1" maximum:"4" required:"false"`
+	MaxTokens           int     `json:"max_tokens,omitempty" minimum:"128" maximum:"32000" required:"false"`
+}
+
+type ContextResultDTO struct {
+	Collection          string                    `json:"collection"`
+	RecordExternalID    string                    `json:"record_external_id"`
+	Status              string                    `json:"status" enum:"resolved,missing_passage,stale_version,not_found"`
+	Version             string                    `json:"version"`
+	ContentHash         string                    `json:"content_hash"`
+	ExpectedVersion     *string                   `json:"expected_version,omitempty"`
+	ExpectedContentHash *string                   `json:"expected_content_hash,omitempty"`
+	RequestedChunkID    *string                   `json:"requested_chunk_id,omitempty"`
+	MissingChunkID      *string                   `json:"missing_chunk_id,omitempty"`
+	Title               *string                   `json:"title,omitempty"`
+	Ancestors           []contextasm.AncestorItem `json:"ancestors" nullable:"false"`
+	Chunks              []contextasm.ChunkItem    `json:"chunks" nullable:"false"`
+	TotalTokens         int                       `json:"total_tokens"`
+	Truncated           bool                      `json:"truncated"`
 }
 
 type PackContextItemDTO struct {
-	RecordExternalID string  `json:"record_external_id" minLength:"1"`
-	ChunkID          *string `json:"chunk_id,omitempty"`
-	ExpandNeighbors  *int    `json:"expand_neighbors,omitempty" minimum:"0" maximum:"5"`
-	IncludeParent    *bool   `json:"include_parent,omitempty"`
-	MaxParentDepth   *int    `json:"max_parent_depth,omitempty" minimum:"1" maximum:"4"`
+	RecordExternalID    string  `json:"record_external_id" minLength:"1"`
+	ChunkID             *string `json:"chunk_id,omitempty"`
+	ExpectedVersion     *string `json:"expected_version,omitempty" pattern:"^[0-9]+$"`
+	ExpectedContentHash *string `json:"expected_content_hash,omitempty"`
+	ExpandNeighbors     *int    `json:"expand_neighbors,omitempty" minimum:"0" maximum:"5"`
+	IncludeParent       *bool   `json:"include_parent,omitempty"`
+	MaxParentDepth      *int    `json:"max_parent_depth,omitempty" minimum:"1" maximum:"4"`
+}
+
+type PackedItemDTO struct {
+	RecordExternalID    string                    `json:"record_external_id"`
+	Status              string                    `json:"status" enum:"resolved,missing_passage,stale_version,not_found"`
+	Version             string                    `json:"version"`
+	ContentHash         string                    `json:"content_hash"`
+	ExpectedVersion     *string                   `json:"expected_version,omitempty"`
+	ExpectedContentHash *string                   `json:"expected_content_hash,omitempty"`
+	RequestedChunkID    *string                   `json:"requested_chunk_id,omitempty"`
+	MissingChunkID      *string                   `json:"missing_chunk_id,omitempty"`
+	Title               *string                   `json:"title,omitempty"`
+	Ancestors           []contextasm.AncestorItem `json:"ancestors" nullable:"false"`
+	Chunks              []contextasm.ChunkItem    `json:"chunks" nullable:"false"`
+	UsedTokens          int                       `json:"used_tokens"`
+	Truncated           bool                      `json:"truncated"`
+}
+
+type PackResultDTO struct {
+	Collection       string          `json:"collection"`
+	Items            []PackedItemDTO `json:"items" nullable:"false"`
+	TotalTokens      int             `json:"total_tokens"`
+	DedupedChunks    int             `json:"deduped_chunks"`
+	DedupedAncestors int             `json:"deduped_ancestors"`
+	SkippedRecords   int             `json:"skipped_records"`
+	MissingPassages  int             `json:"missing_passages"`
+	StaleVersions    int             `json:"stale_versions"`
+	Truncated        bool            `json:"truncated"`
+	TimingMs         int             `json:"timing_ms"`
 }
 
 type PackContextRequest struct {
@@ -396,13 +446,27 @@ type SQLRow struct {
 	Values []SQLCell `json:"values" nullable:"false"`
 }
 
+type MacroCoverageDTO struct {
+	Macro        string   `json:"macro"`
+	Collection   string   `json:"collection"`
+	Eligible     int64    `json:"eligible"`
+	Processed    int64    `json:"processed"`
+	Excluded     int64    `json:"excluded"`
+	Unembedded   int64    `json:"unembedded"`
+	Capped       bool     `json:"capped"`
+	Limit        int      `json:"limit,omitempty"`
+	Exhaustive   bool     `json:"exhaustive"`
+	DegradedLegs []string `json:"degraded_legs,omitempty"`
+}
+
 type SQLQueryResult struct {
-	Columns    []SQLColumn `json:"columns" nullable:"false"`
-	Rows       []SQLRow    `json:"rows" nullable:"false"`
-	RowCount   int         `json:"row_count"`
-	Truncated  bool        `json:"truncated"`
-	Exhaustive bool        `json:"exhaustive"`
-	TimingMs   int         `json:"timing_ms"`
+	Columns    []SQLColumn        `json:"columns" nullable:"false"`
+	Rows       []SQLRow           `json:"rows" nullable:"false"`
+	RowCount   int                `json:"row_count"`
+	Truncated  bool               `json:"truncated"`
+	Exhaustive bool               `json:"exhaustive"`
+	Coverage   []MacroCoverageDTO `json:"coverage,omitempty"`
+	TimingMs   int                `json:"timing_ms"`
 }
 
 type SQLSchemaColumn struct {
@@ -435,19 +499,29 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 	}, func(ctx context.Context, in *struct {
 		Col  string         `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body ContextRequest `json:"body"`
-	}) (*struct{ Body contextasm.ContextResult }, error) {
+	}) (*struct{ Body ContextResultDTO }, error) {
 		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
 		if err != nil {
 			return nil, err
 		}
+		var expVer *int64
+		if in.Body.ExpectedVersion != nil {
+			v, perr := strconv.ParseInt(*in.Body.ExpectedVersion, 10, 64)
+			if perr != nil {
+				return nil, huma.Error422UnprocessableEntity("invalid expected_version")
+			}
+			expVer = &v
+		}
 		res, err := s.Context.Assemble(ctx, col, contextasm.Request{
-			RecordExternalID: in.Body.RecordExternalID,
-			ChunkID:          in.Body.ChunkID,
-			ExpandNeighbors:  in.Body.ExpandNeighbors,
-			IncludeParent:    in.Body.IncludeParent,
-			MaxParentDepth:   in.Body.MaxParentDepth,
-			MaxTokens:        in.Body.MaxTokens,
-			MandatoryFilter:  dec.MandatoryFilter,
+			RecordExternalID:    in.Body.RecordExternalID,
+			ChunkID:             in.Body.ChunkID,
+			ExpectedVersion:     expVer,
+			ExpectedContentHash: in.Body.ExpectedContentHash,
+			ExpandNeighbors:     in.Body.ExpandNeighbors,
+			IncludeParent:       in.Body.IncludeParent,
+			MaxParentDepth:      in.Body.MaxParentDepth,
+			MaxTokens:           in.Body.MaxTokens,
+			MandatoryFilter:     dec.MandatoryFilter,
 		})
 		if errors.Is(err, contextasm.ErrNotFound) {
 			return nil, huma.Error404NotFound("record not found")
@@ -455,7 +529,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		if err != nil {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
-		return &struct{ Body contextasm.ContextResult }{Body: *res}, nil
+		return &struct{ Body ContextResultDTO }{Body: toContextResultDTO(res)}, nil
 	})
 
 	// 1b. Batch Context Packing (deduplicated cross-hit chunks & ancestors in <=3 batched queries)
@@ -469,7 +543,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 	}, func(ctx context.Context, in *struct {
 		Col  string             `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body PackContextRequest `json:"body"`
-	}) (*struct{ Body contextasm.PackResult }, error) {
+	}) (*struct{ Body PackResultDTO }, error) {
 		t0 := time.Now()
 		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
 		if err != nil {
@@ -477,12 +551,22 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		}
 		items := make([]contextasm.PackItemInput, 0, len(in.Body.Items))
 		for _, it := range in.Body.Items {
+			var expVer *int64
+			if it.ExpectedVersion != nil {
+				v, perr := strconv.ParseInt(*it.ExpectedVersion, 10, 64)
+				if perr != nil {
+					return nil, huma.Error422UnprocessableEntity("invalid expected_version")
+				}
+				expVer = &v
+			}
 			items = append(items, contextasm.PackItemInput{
-				RecordExternalID: it.RecordExternalID,
-				ChunkID:          it.ChunkID,
-				ExpandNeighbors:  it.ExpandNeighbors,
-				IncludeParent:    it.IncludeParent,
-				MaxParentDepth:   it.MaxParentDepth,
+				RecordExternalID:    it.RecordExternalID,
+				ChunkID:             it.ChunkID,
+				ExpectedVersion:     expVer,
+				ExpectedContentHash: it.ExpectedContentHash,
+				ExpandNeighbors:     it.ExpandNeighbors,
+				IncludeParent:       it.IncludeParent,
+				MaxParentDepth:      it.MaxParentDepth,
 			})
 		}
 		res, err := s.Context.Pack(ctx, col, contextasm.PackRequest{
@@ -502,7 +586,30 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
 		s.Metrics.ObserveContextPack("ok", res.DedupedChunks, time.Since(t0))
-		return &struct{ Body contextasm.PackResult }{Body: *res}, nil
+		return &struct{ Body PackResultDTO }{Body: toPackResultDTO(res)}, nil
+	})
+
+	// 1c. Standalone Collection Freshness & Embedding Coverage
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "getCollectionCoverage",
+		Method:      http.MethodGet,
+		Path:        "/v1/collections/{col}/coverage",
+		Summary:     "Get collection coverage",
+		Description: "Return collection freshness, record/passage totals, embedded/unembedded counts, and pending/failed embed jobs.",
+		Tags:        []string{"Collections"},
+	}, func(ctx context.Context, in *struct {
+		Col   string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Exact bool   `query:"exact" default:"true" doc:"Compute exact counts (default true); pass false for instant reltuples estimates."`
+	}) (*struct{ Body db.CoverageStats }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		st, err := s.Store.GetCoverage(ctx, col, in.Exact)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body db.CoverageStats }{Body: st}, nil
 	})
 
 	// 2. Durable Feedback & Impressions
@@ -1646,13 +1753,108 @@ func toSQLQueryResult(r *sqlquery.Result) SQLQueryResult {
 		}
 		rows[i] = SQLRow{Values: cells}
 	}
+	var covs []MacroCoverageDTO
+	if len(r.Coverage) > 0 {
+		covs = make([]MacroCoverageDTO, len(r.Coverage))
+		for i, c := range r.Coverage {
+			covs[i] = MacroCoverageDTO{
+				Macro:        c.Macro,
+				Collection:   c.Collection,
+				Eligible:     c.Eligible,
+				Processed:    c.Processed,
+				Excluded:     c.Excluded,
+				Unembedded:   c.Unembedded,
+				Capped:       c.Capped,
+				Limit:        c.Limit,
+				Exhaustive:   c.Exhaustive,
+				DegradedLegs: c.DegradedLegs,
+			}
+		}
+	}
 	return SQLQueryResult{
 		Columns:    cols,
 		Rows:       rows,
 		RowCount:   r.RowCount,
 		Truncated:  r.Truncated,
 		Exhaustive: r.Exhaustive,
+		Coverage:   covs,
 		TimingMs:   r.TimingMs,
+	}
+}
+
+func formatOptInt64(v *int64) *string {
+	if v == nil {
+		return nil
+	}
+	s := strconv.FormatInt(*v, 10)
+	return &s
+}
+
+func toContextResultDTO(r *contextasm.ContextResult) ContextResultDTO {
+	anc := r.Ancestors
+	if anc == nil {
+		anc = []contextasm.AncestorItem{}
+	}
+	ch := r.Chunks
+	if ch == nil {
+		ch = []contextasm.ChunkItem{}
+	}
+	return ContextResultDTO{
+		Collection:          r.Collection,
+		RecordExternalID:    r.RecordExternalID,
+		Status:              r.Status,
+		Version:             strconv.FormatInt(r.Version, 10),
+		ContentHash:         r.ContentHash,
+		ExpectedVersion:     formatOptInt64(r.ExpectedVersion),
+		ExpectedContentHash: r.ExpectedContentHash,
+		RequestedChunkID:    r.RequestedChunkID,
+		MissingChunkID:      r.MissingChunkID,
+		Title:               r.Title,
+		Ancestors:           anc,
+		Chunks:              ch,
+		TotalTokens:         r.TotalTokens,
+		Truncated:           r.Truncated,
+	}
+}
+
+func toPackResultDTO(r *contextasm.PackResult) PackResultDTO {
+	items := make([]PackedItemDTO, len(r.Items))
+	for i, it := range r.Items {
+		anc := it.Ancestors
+		if anc == nil {
+			anc = []contextasm.AncestorItem{}
+		}
+		ch := it.Chunks
+		if ch == nil {
+			ch = []contextasm.ChunkItem{}
+		}
+		items[i] = PackedItemDTO{
+			RecordExternalID:    it.RecordExternalID,
+			Status:              it.Status,
+			Version:             strconv.FormatInt(it.Version, 10),
+			ContentHash:         it.ContentHash,
+			ExpectedVersion:     formatOptInt64(it.ExpectedVersion),
+			ExpectedContentHash: it.ExpectedContentHash,
+			RequestedChunkID:    it.RequestedChunkID,
+			MissingChunkID:      it.MissingChunkID,
+			Title:               it.Title,
+			Ancestors:           anc,
+			Chunks:              ch,
+			UsedTokens:          it.UsedTokens,
+			Truncated:           it.Truncated,
+		}
+	}
+	return PackResultDTO{
+		Collection:       r.Collection,
+		Items:            items,
+		TotalTokens:      r.TotalTokens,
+		DedupedChunks:    r.DedupedChunks,
+		DedupedAncestors: r.DedupedAncestors,
+		SkippedRecords:   r.SkippedRecords,
+		MissingPassages:  r.MissingPassages,
+		StaleVersions:    r.StaleVersions,
+		Truncated:        r.Truncated,
+		TimingMs:         r.TimingMs,
 	}
 }
 

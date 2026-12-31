@@ -428,7 +428,7 @@ func TestFourFeaturesLivePG18(t *testing.T) {
 		if rr.Code != http.StatusOK {
 			t.Fatalf("pack status=%d body=%s", rr.Code, rr.Body.String())
 		}
-		var packed contextasm.PackResult
+		var packed api.PackResultDTO
 		if err := json.Unmarshal(rr.Body.Bytes(), &packed); err != nil {
 			t.Fatal(err)
 		}
@@ -444,6 +444,57 @@ func TestFourFeaturesLivePG18(t *testing.T) {
 		if strings.Contains(rr.Body.String(), "CLASSIFIED") {
 			t.Fatalf("SECURITY VIOLATION: secret parent body leaked to scoped reader!")
 		}
+		// Ensure strict citation resolution distinguishes omitted chunk_id, missing chunk_id, and stale version.
+		rrMissing := doAuthedJSON(t, handler, http.MethodPost, "/v1/collections/osprey.docs/context", "reader", map[string]any{
+			"record_external_id": "sec_regex",
+			"chunk_id":           "nonexistent-passage",
+			"expand_neighbors":   1,
+		})
+		if rrMissing.Code != http.StatusOK {
+			t.Fatalf("strict missing context status=%d body=%s", rrMissing.Code, rrMissing.Body.String())
+		}
+		var missDTO api.ContextResultDTO
+		if err := json.Unmarshal(rrMissing.Body.Bytes(), &missDTO); err != nil {
+			t.Fatal(err)
+		}
+		if missDTO.Status != contextasm.StatusMissingPassage || len(missDTO.Chunks) != 0 || missDTO.MissingChunkID == nil || *missDTO.MissingChunkID != "nonexistent-passage" {
+			t.Fatalf("expected missing_passage with empty chunks, got %+v", missDTO)
+		}
+		rrStale := doAuthedJSON(t, handler, http.MethodPost, "/v1/collections/osprey.docs/context", "reader", map[string]any{
+			"record_external_id": "sec_regex",
+			"expected_version":   "9999",
+		})
+		var staleDTO api.ContextResultDTO
+		if err := json.Unmarshal(rrStale.Body.Bytes(), &staleDTO); err != nil {
+			t.Fatal(err)
+		}
+		if staleDTO.Status != contextasm.StatusStaleVersion || len(staleDTO.Chunks) != 0 || staleDTO.Version == "9999" {
+			t.Fatalf("expected stale_version with empty chunks, got %+v", staleDTO)
+		}
+		rrDoc := doAuthedJSON(t, handler, http.MethodPost, "/v1/collections/osprey.docs/context", "reader", map[string]any{
+			"record_external_id": "sec_regex",
+		})
+		var docDTO api.ContextResultDTO
+		if err := json.Unmarshal(rrDoc.Body.Bytes(), &docDTO); err != nil {
+			t.Fatal(err)
+		}
+		if docDTO.Status != contextasm.StatusResolved || len(docDTO.Chunks) == 0 || docDTO.Chunks[0].ChunkIndex != 0 {
+			t.Fatalf("expected document-level resolved starting at chunk 0, got %+v", docDTO)
+		}
+		rrPackStrict := doAuthedJSON(t, handler, http.MethodPost, "/v1/collections/osprey.docs/context/pack", "reader", map[string]any{
+			"items": []map[string]any{
+				{"record_external_id": "sec_regex", "chunk_id": "missing-id"},
+				{"record_external_id": "sec_regex", "expected_version": "9999"},
+				{"record_external_id": "sec_regex"},
+			},
+		})
+		var packStrict api.PackResultDTO
+		if err := json.Unmarshal(rrPackStrict.Body.Bytes(), &packStrict); err != nil {
+			t.Fatal(err)
+		}
+		if packStrict.MissingPassages != 1 || packStrict.StaleVersions != 1 {
+			t.Fatalf("expected 1 missing_passage and 1 stale_version, got %+v", packStrict)
+		}
 		// Ensure strict budget enforcement works
 		rrTight := doAuthedJSON(t, handler, http.MethodPost, "/v1/collections/osprey.docs/context/pack", "reader", map[string]any{
 			"items": []map[string]any{
@@ -454,7 +505,7 @@ func TestFourFeaturesLivePG18(t *testing.T) {
 			"include_parent":   true,
 			"max_tokens":       250,
 		})
-		var tight contextasm.PackResult
+		var tight api.PackResultDTO
 		if err := json.Unmarshal(rrTight.Body.Bytes(), &tight); err != nil {
 			t.Fatal(err)
 		}

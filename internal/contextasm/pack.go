@@ -21,13 +21,15 @@ const (
 	HardMaxTokens   = 32000
 )
 
-// PackItemInput identifies one ranked search hit (record + optional center chunk) to pack.
+// PackItemInput identifies one ranked search hit (record + optional center chunk + version fence) to pack.
 type PackItemInput struct {
-	RecordExternalID string
-	ChunkID          *string
-	ExpandNeighbors  *int  // overrides PackRequest.ExpandNeighbors when set (0..5)
-	IncludeParent    *bool // overrides PackRequest.IncludeParent when set
-	MaxParentDepth   *int  // overrides PackRequest.MaxParentDepth when set (1..4)
+	RecordExternalID    string
+	ChunkID             *string // nil or "" => document-level context starting at chunk 0; non-empty => exact resolution required
+	ExpectedVersion     *int64  // optional record version fence; mismatch returns status="stale_version"
+	ExpectedContentHash *string // optional record content_hash fence; mismatch returns status="stale_version"
+	ExpandNeighbors     *int    // overrides PackRequest.ExpandNeighbors when set (0..5)
+	IncludeParent       *bool   // overrides PackRequest.IncludeParent when set
+	MaxParentDepth      *int    // overrides PackRequest.MaxParentDepth when set (1..4)
 }
 
 // PackRequest configures a single-roundtrip, deduplicated, token-budgeted batch context pack.
@@ -43,12 +45,19 @@ type PackRequest struct {
 
 // PackedItem holds the deduplicated context slice assembled for one requested record/chunk.
 type PackedItem struct {
-	RecordExternalID string         `json:"record_external_id"`
-	Title            *string        `json:"title,omitempty"`
-	Ancestors        []AncestorItem `json:"ancestors" nullable:"false"`
-	Chunks           []ChunkItem    `json:"chunks" nullable:"false"`
-	UsedTokens       int            `json:"used_tokens"`
-	Truncated        bool           `json:"truncated"`
+	RecordExternalID    string         `json:"record_external_id"`
+	Status              string         `json:"status"`
+	Version             int64          `json:"version"`
+	ContentHash         string         `json:"content_hash"`
+	ExpectedVersion     *int64         `json:"expected_version,omitempty"`
+	ExpectedContentHash *string        `json:"expected_content_hash,omitempty"`
+	RequestedChunkID    *string        `json:"requested_chunk_id,omitempty"`
+	MissingChunkID      *string        `json:"missing_chunk_id,omitempty"`
+	Title               *string        `json:"title,omitempty"`
+	Ancestors           []AncestorItem `json:"ancestors" nullable:"false"`
+	Chunks              []ChunkItem    `json:"chunks" nullable:"false"`
+	UsedTokens          int            `json:"used_tokens"`
+	Truncated           bool           `json:"truncated"`
 }
 
 // PackResult is returned by Assembler.Pack.
@@ -59,16 +68,20 @@ type PackResult struct {
 	DedupedChunks    int          `json:"deduped_chunks"`
 	DedupedAncestors int          `json:"deduped_ancestors"`
 	SkippedRecords   int          `json:"skipped_records"`
+	MissingPassages  int          `json:"missing_passages"`
+	StaleVersions    int          `json:"stale_versions"`
 	Truncated        bool         `json:"truncated"`
 	TimingMs         int          `json:"timing_ms"`
 }
 
 type packRecordRow struct {
-	recID     int64
-	extID     string
-	setID     *int64
-	title     *string
-	parentExt *string
+	recID       int64
+	extID       string
+	setID       *int64
+	version     int64
+	contentHash string
+	title       *string
+	parentExt   *string
 }
 
 type resolvedPackItem struct {
@@ -78,6 +91,7 @@ type resolvedPackItem struct {
 	maxParentDepth int
 	chunkID        string
 	rec            *packRecordRow
+	status         string // resolved | missing_passage | stale_version | not_found
 }
 
 type ancestorRow struct {
@@ -94,8 +108,8 @@ type chunkKey struct {
 }
 
 // Pack assembles context for multiple ranked hits in at most 3 batched PostgreSQL queries
-// (records, recursive ancestors, passage neighbor windows), deduplicating overlapping chunks
-// and shared parent excerpts across hits while strictly enforcing MaxTokens and MandatoryFilter.
+// (records, recursive ancestors, passage neighbor windows), enforcing exact chunk_id resolution,
+// expected_version / expected_content_hash fences, deduplication, MaxTokens, and MandatoryFilter.
 func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackRequest) (*PackResult, error) {
 	t0 := time.Now()
 	if len(req.Items) == 0 {
@@ -145,7 +159,7 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 	}
 	recArgs := append([]any{extIDs}, compiledScope.Args...)
 	recRows, err := a.Store.Pool.Query(ctx, fmt.Sprintf(`
-		SELECT r.id, r.external_id, r.current_set_id, r.title, r.parent_external_id
+		SELECT r.id, r.external_id, r.current_set_id, r.version, r.content_hash, r.title, r.parent_external_id
 		FROM %s r
 		WHERE r.external_id = ANY($1::text[]) AND NOT r.deleted AND (%s)`,
 		col.RecordsTable(), compiledScope.SQL,
@@ -156,7 +170,7 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 	recMap := make(map[string]*packRecordRow, len(extIDs))
 	for recRows.Next() {
 		var rr packRecordRow
-		if err := recRows.Scan(&rr.recID, &rr.extID, &rr.setID, &rr.title, &rr.parentExt); err != nil {
+		if err := recRows.Scan(&rr.recID, &rr.extID, &rr.setID, &rr.version, &rr.contentHash, &rr.title, &rr.parentExt); err != nil {
 			recRows.Close()
 			return nil, err
 		}
@@ -169,25 +183,49 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 	}
 	recRows.Close()
 
-	// Resolve per-item parameters and collect unique ancestor roots & passage window requests.
+	// Resolve per-item parameters, version fences, and collect passage window requests.
 	resolved := make([]resolvedPackItem, 0, len(req.Items))
 	skippedRecords := 0
+	staleVersions := 0
+	missingPassages := 0
 	parentSeedSet := map[string]struct{}{}
 	maxDepthNeeded := 0
-	type windowReq struct {
-		setID     int64
-		chunkID   string
-		neighbors int
-	}
-	var windowReqs []windowReq
+	hasWindowReq := false
 
 	for _, it := range req.Items {
 		extID := strings.TrimSpace(it.RecordExternalID)
+		cid := normalizeChunkID(it.ChunkID)
 		rr := recMap[extID]
 		if rr == nil {
 			skippedRecords++
+			resolved = append(resolved, resolvedPackItem{
+				input:   it,
+				chunkID: cid,
+				status:  StatusNotFound,
+			})
 			continue
 		}
+		if !checkVersionFence(rr.version, rr.contentHash, it.ExpectedVersion, it.ExpectedContentHash) {
+			staleVersions++
+			resolved = append(resolved, resolvedPackItem{
+				input:   it,
+				chunkID: cid,
+				rec:     rr,
+				status:  StatusStaleVersion,
+			})
+			continue
+		}
+		if cid != "" && (!col.HasPassages() || rr.setID == nil) {
+			missingPassages++
+			resolved = append(resolved, resolvedPackItem{
+				input:   it,
+				chunkID: cid,
+				rec:     rr,
+				status:  StatusMissingPassage,
+			})
+			continue
+		}
+
 		nb := defNeighbors
 		if it.ExpandNeighbors != nil {
 			nb = clampInt(*it.ExpandNeighbors, 0, 5)
@@ -200,10 +238,6 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 		if it.MaxParentDepth != nil {
 			dp = clampInt(*it.MaxParentDepth, 1, 4)
 		}
-		cid := ""
-		if it.ChunkID != nil {
-			cid = strings.TrimSpace(*it.ChunkID)
-		}
 		resolved = append(resolved, resolvedPackItem{
 			input:          it,
 			neighbors:      nb,
@@ -211,23 +245,142 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 			maxParentDepth: dp,
 			chunkID:        cid,
 			rec:            rr,
+			status:         StatusResolved,
 		})
-		if incP && rr.parentExt != nil && *rr.parentExt != "" {
-			parentSeedSet[*rr.parentExt] = struct{}{}
-			if dp > maxDepthNeeded {
-				maxDepthNeeded = dp
-			}
-		}
 		if col.HasPassages() && rr.setID != nil {
-			windowReqs = append(windowReqs, windowReq{
-				setID:     *rr.setID,
-				chunkID:   cid,
-				neighbors: nb,
-			})
+			hasWindowReq = true
 		}
 	}
 
-	// Query 2: Batch-load cycle-safe ancestor graph across all distinct parent seeds.
+	// Query 2 (Passages first so missing_passage skips parent loading & budget cleanly!):
+	// Strict exact center_chunk_id lookup via LEFT JOIN; NULL center_idx yields zero rows (never chunk 0!).
+	type windowChunk struct {
+		item ChunkItem
+	}
+	chunksByReqIdx := make([][]windowChunk, len(resolved))
+	if hasWindowReq {
+		reqIdxs := make([]int, 0, len(resolved))
+		setIDs := make([]int64, 0, len(resolved))
+		chunkIDs := make([]string, 0, len(resolved))
+		neighs := make([]int, 0, len(resolved))
+		reqMap := make([]int, 0, len(resolved))
+		wi := 0
+		for ri, it := range resolved {
+			if it.status != StatusResolved || !col.HasPassages() || it.rec.setID == nil {
+				continue
+			}
+			reqIdxs = append(reqIdxs, wi)
+			setIDs = append(setIDs, *it.rec.setID)
+			chunkIDs = append(chunkIDs, it.chunkID)
+			neighs = append(neighs, it.neighbors)
+			reqMap = append(reqMap, ri)
+			wi++
+		}
+		if len(reqIdxs) > 0 {
+			rows, err := a.Store.Pool.Query(ctx, fmt.Sprintf(`
+				WITH reqs AS (
+					SELECT * FROM unnest($1::int[], $2::bigint[], $3::text[], $4::int[])
+						AS t(req_idx, set_id, center_chunk_id, neighbors)
+				),
+				centers AS (
+					SELECT
+						r.req_idx,
+						r.set_id,
+						r.neighbors,
+						CASE
+							WHEN r.center_chunk_id = '' THEN 0
+							ELSE pmatch.chunk_index
+						END AS center_idx
+					FROM reqs r
+					LEFT JOIN %s pmatch
+					  ON r.center_chunk_id <> ''
+					 AND pmatch.set_id = r.set_id
+					 AND pmatch.chunk_id = r.center_chunk_id
+				)
+				SELECT
+					c.req_idx,
+					p.chunk_id, p.chunk_index, COALESCE(p.modality,'text'), p.chunk_text,
+					p.media_uri, p.media_mime, p.locator, p.token_count, p.provenance,
+					(p.chunk_index = c.center_idx) AS is_center
+				FROM centers c
+				JOIN %s p
+				  ON c.center_idx IS NOT NULL
+				 AND p.set_id = c.set_id
+				 AND p.chunk_index >= GREATEST(0, c.center_idx - c.neighbors)
+				 AND p.chunk_index <= c.center_idx + c.neighbors
+				ORDER BY c.req_idx ASC, p.chunk_index ASC`,
+				col.PassagesTable(), col.PassagesTable(),
+			), reqIdxs, setIDs, chunkIDs, neighs)
+			if err != nil {
+				return nil, fmt.Errorf("batch load passage windows: %w", err)
+			}
+			for rows.Next() {
+				var wi int
+				var cid, mod, txt string
+				var cidx, tok int
+				var mURI, mMime *string
+				var locRaw, provRaw []byte
+				var isCenter bool
+				if err := rows.Scan(&wi, &cid, &cidx, &mod, &txt, &mURI, &mMime, &locRaw, &tok, &provRaw, &isCenter); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				if tok <= 0 {
+					tok = max(1, len(txt)/4)
+				}
+				prov := map[string]string{}
+				_ = json.Unmarshal(provRaw, &prov)
+				var loc map[string]any
+				if len(locRaw) > 2 {
+					_ = json.Unmarshal(locRaw, &loc)
+				}
+				if wi >= 0 && wi < len(reqMap) {
+					ri := reqMap[wi]
+					chunksByReqIdx[ri] = append(chunksByReqIdx[ri], windowChunk{
+						item: ChunkItem{
+							ChunkID:    cid,
+							ChunkIndex: cidx,
+							Modality:   mod,
+							Text:       txt,
+							MediaURI:   mURI,
+							MediaMime:  mMime,
+							Locator:    loc,
+							TokenCount: tok,
+							Provenance: prov,
+							IsCenter:   isCenter,
+						},
+					})
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+		}
+	}
+
+	// Mark any explicitly requested chunk_id with no resolved center as missing_passage,
+	// and collect ancestor seeds strictly from resolved items.
+	for ri := range resolved {
+		it := &resolved[ri]
+		if it.status != StatusResolved {
+			continue
+		}
+		if it.chunkID != "" && len(chunksByReqIdx[ri]) == 0 {
+			it.status = StatusMissingPassage
+			missingPassages++
+			continue
+		}
+		if it.includeParent && it.rec.parentExt != nil && *it.rec.parentExt != "" {
+			parentSeedSet[*it.rec.parentExt] = struct{}{}
+			if it.maxParentDepth > maxDepthNeeded {
+				maxDepthNeeded = it.maxParentDepth
+			}
+		}
+	}
+
+	// Query 3: Batch-load cycle-safe ancestor graph across all distinct parent seeds of resolved items.
 	ancByExt := map[string]ancestorRow{}
 	if len(parentSeedSet) > 0 && maxDepthNeeded > 0 {
 		seeds := make([]string, 0, len(parentSeedSet))
@@ -290,108 +443,6 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 		}
 	}
 
-	// Query 3: Batch-load all center + ±neighbors chunks across all requested items in one CTE query.
-	type windowChunk struct {
-		item ChunkItem
-	}
-	chunksByReqIdx := make([][]windowChunk, len(resolved))
-	if len(windowReqs) > 0 {
-		reqIdxs := make([]int, 0, len(windowReqs))
-		setIDs := make([]int64, 0, len(windowReqs))
-		chunkIDs := make([]string, 0, len(windowReqs))
-		neighs := make([]int, 0, len(windowReqs))
-		reqMap := make([]int, 0, len(windowReqs))
-		wi := 0
-		for ri, it := range resolved {
-			if col.HasPassages() && it.rec.setID != nil {
-				reqIdxs = append(reqIdxs, wi)
-				setIDs = append(setIDs, *it.rec.setID)
-				chunkIDs = append(chunkIDs, it.chunkID)
-				neighs = append(neighs, it.neighbors)
-				reqMap = append(reqMap, ri)
-				wi++
-			}
-		}
-		rows, err := a.Store.Pool.Query(ctx, fmt.Sprintf(`
-			WITH reqs AS (
-				SELECT * FROM unnest($1::int[], $2::bigint[], $3::text[], $4::int[])
-					AS t(req_idx, set_id, center_chunk_id, neighbors)
-			),
-			centers AS (
-				SELECT
-					r.req_idx,
-					r.set_id,
-					r.neighbors,
-					CASE
-						WHEN r.center_chunk_id = '' THEN 0
-						ELSE COALESCE(
-							(SELECT p2.chunk_index FROM %s p2 WHERE p2.set_id = r.set_id AND p2.chunk_id = r.center_chunk_id LIMIT 1),
-							0
-						)
-					END AS center_idx
-				FROM reqs r
-			)
-			SELECT
-				c.req_idx,
-				p.chunk_id, p.chunk_index, COALESCE(p.modality,'text'), p.chunk_text,
-				p.media_uri, p.media_mime, p.locator, p.token_count, p.provenance,
-				(p.chunk_index = c.center_idx) AS is_center
-			FROM centers c
-			JOIN %s p
-			  ON p.set_id = c.set_id
-			 AND p.chunk_index >= GREATEST(0, c.center_idx - c.neighbors)
-			 AND p.chunk_index <= c.center_idx + c.neighbors
-			ORDER BY c.req_idx ASC, p.chunk_index ASC`,
-			col.PassagesTable(), col.PassagesTable(),
-		), reqIdxs, setIDs, chunkIDs, neighs)
-		if err != nil {
-			return nil, fmt.Errorf("batch load passage windows: %w", err)
-		}
-		for rows.Next() {
-			var wi int
-			var cid, mod, txt string
-			var cidx, tok int
-			var mURI, mMime *string
-			var locRaw, provRaw []byte
-			var isCenter bool
-			if err := rows.Scan(&wi, &cid, &cidx, &mod, &txt, &mURI, &mMime, &locRaw, &tok, &provRaw, &isCenter); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if tok <= 0 {
-				tok = max(1, len(txt)/4)
-			}
-			prov := map[string]string{}
-			_ = json.Unmarshal(provRaw, &prov)
-			var loc map[string]any
-			if len(locRaw) > 2 {
-				_ = json.Unmarshal(locRaw, &loc)
-			}
-			if wi >= 0 && wi < len(reqMap) {
-				ri := reqMap[wi]
-				chunksByReqIdx[ri] = append(chunksByReqIdx[ri], windowChunk{
-					item: ChunkItem{
-						ChunkID:    cid,
-						ChunkIndex: cidx,
-						Modality:   mod,
-						Text:       txt,
-						MediaURI:   mURI,
-						MediaMime:  mMime,
-						Locator:    loc,
-						TokenCount: tok,
-						Provenance: prov,
-						IsCenter:   isCenter,
-					},
-				})
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
-	}
-
 	// Pack in caller priority order with cross-hit chunk & ancestor deduplication.
 	seenChunks := map[chunkKey]struct{}{}
 	seenAncestors := map[string]struct{}{}
@@ -402,11 +453,46 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 	packed := make([]PackedItem, 0, len(resolved))
 
 	for ri, it := range resolved {
+		var reqChunkPtr, missChunkPtr *string
+		if it.chunkID != "" {
+			c := it.chunkID
+			reqChunkPtr = &c
+		}
+		if it.status != StatusResolved {
+			pi := PackedItem{
+				RecordExternalID:    strings.TrimSpace(it.input.RecordExternalID),
+				Status:              it.status,
+				ExpectedVersion:     it.input.ExpectedVersion,
+				ExpectedContentHash: it.input.ExpectedContentHash,
+				RequestedChunkID:    reqChunkPtr,
+				Ancestors:           []AncestorItem{},
+				Chunks:              []ChunkItem{},
+			}
+			if it.rec != nil {
+				pi.Version = it.rec.version
+				pi.ContentHash = it.rec.contentHash
+				pi.Title = it.rec.title
+			}
+			if it.status == StatusMissingPassage && it.chunkID != "" {
+				m := it.chunkID
+				missChunkPtr = &m
+				pi.MissingChunkID = missChunkPtr
+			}
+			packed = append(packed, pi)
+			continue
+		}
+
 		pi := PackedItem{
-			RecordExternalID: it.rec.extID,
-			Title:            it.rec.title,
-			Ancestors:        []AncestorItem{},
-			Chunks:           []ChunkItem{},
+			RecordExternalID:    it.rec.extID,
+			Status:              StatusResolved,
+			Version:             it.rec.version,
+			ContentHash:         it.rec.contentHash,
+			ExpectedVersion:     it.input.ExpectedVersion,
+			ExpectedContentHash: it.input.ExpectedContentHash,
+			RequestedChunkID:    reqChunkPtr,
+			Title:               it.rec.title,
+			Ancestors:           []AncestorItem{},
+			Chunks:              []ChunkItem{},
 		}
 
 		// 1. Walk cached ancestor chain (cycle-safe, nearest-first -> reversed to root-first).
@@ -426,7 +512,6 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 				}
 				curID = *ar.parentExt
 			}
-			// Reverse to root-first for readable hierarchy context.
 			for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
 				chain[i], chain[j] = chain[j], chain[i]
 			}
@@ -462,7 +547,6 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 			setIDVal = *it.rec.setID
 		}
 		rawChunks := chunksByReqIdx[ri]
-		// Order candidate indices: center chunk first, then ascending distance from center (ties favor earlier chunk).
 		centerIdx := 0
 		for _, wc := range rawChunks {
 			if wc.item.IsCenter {
@@ -498,8 +582,6 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 					continue
 				}
 			}
-			// Always admit the very first chunk in the entire pack even if slightly larger than budget,
-			// matching Assemble()'s contract so callers never get a blank response for a single large chunk.
 			if (usedTotal > 0 || len(selected) > 0) && usedTotal+ch.TokenCount > maxTokens {
 				pi.Truncated = true
 				globalTruncated = true
@@ -516,9 +598,6 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 			return selected[i].ChunkIndex < selected[j].ChunkIndex
 		})
 		pi.Chunks = selected
-
-		// Omit items that contributed zero new content only if globally truncated and already deduped.
-		// Keep item entries visible so callers see what was deduped or truncated deterministically.
 		packed = append(packed, pi)
 	}
 
@@ -529,6 +608,8 @@ func (a *Assembler) Pack(ctx context.Context, col *db.Collection, req PackReques
 		DedupedChunks:    dedupedChunks,
 		DedupedAncestors: dedupedAncestors,
 		SkippedRecords:   skippedRecords,
+		MissingPassages:  missingPassages,
+		StaleVersions:    staleVersions,
 		Truncated:        globalTruncated,
 		TimingMs:         int(time.Since(t0).Milliseconds()),
 	}, nil

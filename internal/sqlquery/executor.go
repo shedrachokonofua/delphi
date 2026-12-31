@@ -104,6 +104,13 @@ func (c Cell) ToAny() any {
 	}
 }
 
+// MacroCoverage pairs one semantic SQL macro identity with its honest processing coverage.
+type MacroCoverage struct {
+	Macro      string `json:"macro"`
+	Collection string `json:"collection"`
+	db.SemanticCoverage
+}
+
 // Result holds decoded analytical SQL rows and execution metadata.
 type Result struct {
 	Columns    []Column
@@ -111,6 +118,7 @@ type Result struct {
 	RowCount   int
 	Truncated  bool
 	Exhaustive bool
+	Coverage   []MacroCoverage
 	TimingMs   int
 }
 
@@ -215,8 +223,8 @@ func (e *Executor) execute(ctx context.Context, mode string, cat *Catalog, req Q
 		return nil, err
 	}
 
-	// Evaluate all extracted delphi_score(...) macros concurrently BEFORE opening the PG read-only tx.
-	macroResults, err := e.evalMacros(ctx, plan.Macros)
+	// Evaluate all extracted delphi_score(...) / semantic macros concurrently BEFORE opening the PG read-only tx.
+	macroResults, macroCoverages, err := e.evalMacros(ctx, plan.Macros)
 	if err != nil {
 		return nil, err
 	}
@@ -282,12 +290,20 @@ func (e *Executor) execute(ctx context.Context, mode string, cat *Catalog, req Q
 		return nil, mapPGError(err)
 	}
 
+	exhaustive := !truncated
+	for _, mc := range macroCoverages {
+		if !mc.Exhaustive {
+			exhaustive = false
+			break
+		}
+	}
 	return &Result{
 		Columns:    cols,
 		Rows:       decodedRows,
 		RowCount:   len(decodedRows),
 		Truncated:  truncated,
-		Exhaustive: true,
+		Exhaustive: exhaustive,
+		Coverage:   macroCoverages,
 		TimingMs:   int(time.Since(t0).Milliseconds()),
 	}, nil
 }
@@ -354,15 +370,16 @@ func shouldFallbackFromReadOnly(ctx context.Context, err error) bool {
 	return true
 }
 
-func (e *Executor) evalMacros(ctx context.Context, macros []SearchMacro) ([][]ScoredRecord, error) {
+func (e *Executor) evalMacros(ctx context.Context, macros []SearchMacro) ([][]ScoredRecord, []MacroCoverage, error) {
 	if len(macros) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	mCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	out := make([][]ScoredRecord, len(macros))
+	covs := make([]MacroCoverage, len(macros))
 	errs := make([]error, len(macros))
 	var wg sync.WaitGroup
 
@@ -370,51 +387,60 @@ func (e *Executor) evalMacros(ctx context.Context, macros []SearchMacro) ([][]Sc
 		wg.Add(1)
 		go func(idx int, macro SearchMacro) {
 			defer wg.Done()
+			covs[idx] = MacroCoverage{
+				Macro:      macro.Kind,
+				Collection: macro.Collection,
+			}
 			switch macro.Kind {
 			case "similar":
-				recs, err := e.evalSimilarMacro(mCtx, macro)
+				recs, cov, err := e.evalSimilarMacro(mCtx, macro)
 				if err != nil {
 					errs[idx] = err
 					cancel()
 					return
 				}
 				out[idx] = recs
+				covs[idx].SemanticCoverage = cov
 				return
 			case "neighbors":
-				recs, err := e.evalNeighborsMacro(mCtx, macro)
+				recs, cov, err := e.evalNeighborsMacro(mCtx, macro)
 				if err != nil {
 					errs[idx] = err
 					cancel()
 					return
 				}
 				out[idx] = recs
+				covs[idx].SemanticCoverage = cov
 				return
 			case "cluster":
-				recs, err := e.evalClusterMacro(mCtx, macro)
+				recs, cov, err := e.evalClusterMacro(mCtx, macro)
 				if err != nil {
 					errs[idx] = err
 					cancel()
 					return
 				}
 				out[idx] = recs
+				covs[idx].SemanticCoverage = cov
 				return
 			case "deduplicate":
-				recs, err := e.evalDeduplicateMacro(mCtx, macro)
+				recs, cov, err := e.evalDeduplicateMacro(mCtx, macro)
 				if err != nil {
 					errs[idx] = err
 					cancel()
 					return
 				}
 				out[idx] = recs
+				covs[idx].SemanticCoverage = cov
 				return
 			case "fuzzy":
-				recs, err := e.evalFuzzyMacro(mCtx, macro)
+				recs, cov, err := e.evalFuzzyMacro(mCtx, macro)
 				if err != nil {
 					errs[idx] = err
 					cancel()
 					return
 				}
 				out[idx] = recs
+				covs[idx].SemanticCoverage = cov
 				return
 			}
 
@@ -433,7 +459,7 @@ func (e *Executor) evalMacros(ctx context.Context, macros []SearchMacro) ([][]Sc
 
 			// Pillar 3: Lift 250-result cap using exhaustive full-collection scoring when backed by *search.Engine!
 			if eng, ok := e.Search.(*search.Engine); ok && eng != nil && e.Store != nil && e.Store.Pool != nil {
-				exScores, err := eng.ScoreExhaustive(mCtx, macro.AuthCol.Collection, macro.AuthCol.MandatoryFilter, macro.Query, macro.Profile, 25000)
+				exScores, cov, err := eng.ScoreExhaustive(mCtx, macro.AuthCol.Collection, macro.AuthCol.MandatoryFilter, macro.Query, macro.Profile, 25000)
 				if err != nil {
 					if errors.Is(err, search.ErrBadRequest) {
 						errs[idx] = fmt.Errorf("%w: %v", ErrInvalid, err)
@@ -448,6 +474,7 @@ func (e *Executor) evalMacros(ctx context.Context, macros []SearchMacro) ([][]Sc
 					recs[j] = ScoredRecord{ExternalID: s.ExternalID, Score: s.Score}
 				}
 				out[idx] = recs
+				covs[idx].SemanticCoverage = cov
 				return
 			}
 
@@ -492,16 +519,27 @@ func (e *Executor) evalMacros(ctx context.Context, macros []SearchMacro) ([][]Sc
 				recs = append(recs, ScoredRecord{ExternalID: id, Score: byID[id]})
 			}
 			out[idx] = recs
+			cov := db.SemanticCoverage{
+				Eligible:  int64(len(order)),
+				Processed: int64(len(order)),
+				Limit:     250,
+				Capped:    len(resp.Hits) >= 250,
+			}
+			if resp.Execution.Degraded {
+				cov.AddDegradedLeg("search_degraded")
+			}
+			cov.Finalize()
+			covs[idx].SemanticCoverage = cov
 		}(i, m)
 	}
 	wg.Wait()
 
 	for _, err := range errs {
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return out, nil
+	return out, covs, nil
 }
 
 func mapPGError(err error) error {

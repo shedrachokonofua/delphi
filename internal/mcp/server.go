@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/shedrachokonofua/delphi/internal/auth"
@@ -327,17 +328,19 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 	})
 
 	type getContextInput struct {
-		Collection      string `json:"collection" jsonschema:"Collection name."`
-		ExternalID      string `json:"external_id" jsonschema:"Record external_id to expand."`
-		ChunkID         string `json:"chunk_id,omitempty" jsonschema:"Optional center chunk_id."`
-		SearchID        string `json:"search_id,omitempty" jsonschema:"Optional search_id from prior search call (records agent context_open utility signal for LTR)."`
-		ExpandNeighbors int    `json:"expand_neighbors,omitempty" jsonschema:"Adjacent chunks ±k to include (0-5, default 1)."`
-		IncludeParent   bool   `json:"include_parent,omitempty" jsonschema:"Walk parent_external_id hierarchy (default true)."`
-		MaxTokens       int    `json:"max_tokens,omitempty" jsonschema:"Max token budget (default 2000)."`
+		Collection          string `json:"collection" jsonschema:"Collection name."`
+		ExternalID          string `json:"external_id" jsonschema:"Record external_id to expand."`
+		ChunkID             string `json:"chunk_id,omitempty" jsonschema:"Optional center chunk_id. Omit for document-level context; supplied missing IDs return status=missing_passage."`
+		ExpectedVersion     string `json:"expected_version,omitempty" jsonschema:"Optional decimal record version fence; mismatch returns status=stale_version."`
+		ExpectedContentHash string `json:"expected_content_hash,omitempty" jsonschema:"Optional record content_hash fence; mismatch returns status=stale_version."`
+		SearchID            string `json:"search_id,omitempty" jsonschema:"Optional search_id from prior search call (records agent context_open relevance signal)."`
+		ExpandNeighbors     int    `json:"expand_neighbors,omitempty" jsonschema:"Adjacent chunks ±k to include (0-5, default 1)."`
+		IncludeParent       bool   `json:"include_parent,omitempty" jsonschema:"Walk parent_external_id hierarchy (default true)."`
+		MaxTokens           int    `json:"max_tokens,omitempty" jsonschema:"Max token budget (default 2000)."`
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_context",
-		Description: "Assemble tree-aware surrounding chunks and parent document headers fitted to max_tokens.",
+		Description: "Assemble tree-aware surrounding chunks and parent document headers fitted to max_tokens with strict passage resolution and optional version/hash fences.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getContextInput) (*mcp.CallToolResult, any, error) {
 		col, err := store.GetCollection(ctx, in.Collection)
 		if err != nil {
@@ -352,18 +355,35 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 			c := in.ChunkID
 			cid = &c
 		}
+		var expVer *int64
+		if in.ExpectedVersion != "" {
+			v, perr := strconv.ParseInt(in.ExpectedVersion, 10, 64)
+			if perr != nil {
+				return nil, nil, fmt.Errorf("invalid expected_version %q: %w", in.ExpectedVersion, perr)
+			}
+			expVer = &v
+		}
+		var expHash *string
+		if in.ExpectedContentHash != "" {
+			h := in.ExpectedContentHash
+			expHash = &h
+		}
 		res, err := ctxAsm.Assemble(ctx, col, contextasm.Request{
-			RecordExternalID: in.ExternalID,
-			ChunkID:          cid,
-			ExpandNeighbors:  max(1, in.ExpandNeighbors),
-			IncludeParent:    in.IncludeParent,
-			MaxTokens:        in.MaxTokens,
-			MandatoryFilter:  dec.MandatoryFilter,
+			RecordExternalID:    in.ExternalID,
+			ChunkID:             cid,
+			ExpectedVersion:     expVer,
+			ExpectedContentHash: expHash,
+			ExpandNeighbors:     max(1, in.ExpandNeighbors),
+			IncludeParent:       in.IncludeParent,
+			MaxTokens:           in.MaxTokens,
+			MandatoryFilter:     dec.MandatoryFilter,
 		})
 		if err != nil {
 			return nil, nil, err
 		}
-		recordContextOpen(ctx, col.ID, in.SearchID, in.ExternalID)
+		if res.Status == contextasm.StatusResolved {
+			recordContextOpen(ctx, col.ID, in.SearchID, in.ExternalID)
+		}
 		b, _ := json.MarshalIndent(res, "", "  ")
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
@@ -371,16 +391,18 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 	})
 
 	type packContextItem struct {
-		ExternalID      string `json:"external_id" jsonschema:"Record external_id to pack."`
-		ChunkID         string `json:"chunk_id,omitempty" jsonschema:"Optional center chunk_id."`
-		ExpandNeighbors *int   `json:"expand_neighbors,omitempty" jsonschema:"Optional per-item ±k neighbor override (0-5)."`
-		IncludeParent   *bool  `json:"include_parent,omitempty" jsonschema:"Optional per-item parent walk override."`
-		MaxParentDepth  *int   `json:"max_parent_depth,omitempty" jsonschema:"Optional per-item parent depth override (1-4)."`
+		ExternalID          string `json:"external_id" jsonschema:"Record external_id to pack."`
+		ChunkID             string `json:"chunk_id,omitempty" jsonschema:"Optional center chunk_id (strict exact match when supplied)."`
+		ExpectedVersion     string `json:"expected_version,omitempty" jsonschema:"Optional decimal record version fence."`
+		ExpectedContentHash string `json:"expected_content_hash,omitempty" jsonschema:"Optional record content_hash fence."`
+		ExpandNeighbors     *int   `json:"expand_neighbors,omitempty" jsonschema:"Optional per-item ±k neighbor override (0-5)."`
+		IncludeParent       *bool  `json:"include_parent,omitempty" jsonschema:"Optional per-item parent walk override."`
+		MaxParentDepth      *int   `json:"max_parent_depth,omitempty" jsonschema:"Optional per-item parent depth override (1-4)."`
 	}
 	type packContextInput struct {
 		Collection      string            `json:"collection" jsonschema:"Collection name."`
 		Items           []packContextItem `json:"items" jsonschema:"Ordered list of hits (record external_id + optional chunk_id) to pack (1-50)."`
-		SearchID        string            `json:"search_id,omitempty" jsonschema:"Optional search_id from prior search call (records agent context_open utility signal for LTR)."`
+		SearchID        string            `json:"search_id,omitempty" jsonschema:"Optional search_id from prior search call (records agent context_open relevance signal)."`
 		ExpandNeighbors int               `json:"expand_neighbors,omitempty" jsonschema:"Default adjacent chunks ±k to include (0-5, default 1)."`
 		IncludeParent   bool              `json:"include_parent,omitempty" jsonschema:"Default parent_external_id hierarchy walk (default false)."`
 		MaxParentDepth  int               `json:"max_parent_depth,omitempty" jsonschema:"Default max parent depth (1-4, default 2)."`
@@ -389,7 +411,7 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "pack_context",
-		Description: "Batch-assemble and deduplicate surrounding chunks and parent context for multiple ranked search hits in one roundtrip within a strict token budget.",
+		Description: "Batch-assemble and deduplicate surrounding chunks and parent context for multiple ranked search hits in one roundtrip with strict passage resolution and version fences.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in packContextInput) (*mcp.CallToolResult, any, error) {
 		col, err := store.GetCollection(ctx, in.Collection)
 		if err != nil {
@@ -406,12 +428,27 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 				c := it.ChunkID
 				cid = &c
 			}
+			var expVer *int64
+			if it.ExpectedVersion != "" {
+				v, perr := strconv.ParseInt(it.ExpectedVersion, 10, 64)
+				if perr != nil {
+					return nil, nil, fmt.Errorf("invalid expected_version %q: %w", it.ExpectedVersion, perr)
+				}
+				expVer = &v
+			}
+			var expHash *string
+			if it.ExpectedContentHash != "" {
+				h := it.ExpectedContentHash
+				expHash = &h
+			}
 			items = append(items, contextasm.PackItemInput{
-				RecordExternalID: it.ExternalID,
-				ChunkID:          cid,
-				ExpandNeighbors:  it.ExpandNeighbors,
-				IncludeParent:    it.IncludeParent,
-				MaxParentDepth:   it.MaxParentDepth,
+				RecordExternalID:    it.ExternalID,
+				ChunkID:             cid,
+				ExpectedVersion:     expVer,
+				ExpectedContentHash: expHash,
+				ExpandNeighbors:     it.ExpandNeighbors,
+				IncludeParent:       it.IncludeParent,
+				MaxParentDepth:      it.MaxParentDepth,
 			})
 		}
 		res, err := ctxAsm.Pack(ctx, col, contextasm.PackRequest{
@@ -427,7 +464,9 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 			return nil, nil, err
 		}
 		for _, it := range res.Items {
-			recordContextOpen(ctx, col.ID, in.SearchID, it.RecordExternalID)
+			if it.Status == contextasm.StatusResolved {
+				recordContextOpen(ctx, col.ID, in.SearchID, it.RecordExternalID)
+			}
 		}
 		b, _ := json.MarshalIndent(res, "", "  ")
 		return &mcp.CallToolResult{
@@ -516,11 +555,13 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 			}
 		}
 		payload := map[string]any{
-			"columns":   res.Columns,
-			"rows":      res.ToMapRows(),
-			"row_count": res.RowCount,
-			"truncated": res.Truncated,
-			"timing_ms": res.TimingMs,
+			"columns":    res.Columns,
+			"rows":       res.ToMapRows(),
+			"row_count":  res.RowCount,
+			"truncated":  res.Truncated,
+			"exhaustive": res.Exhaustive,
+			"coverage":   res.Coverage,
+			"timing_ms":  res.TimingMs,
 		}
 		b, _ := json.MarshalIndent(payload, "", "  ")
 		return &mcp.CallToolResult{

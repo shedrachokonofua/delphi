@@ -593,11 +593,16 @@ func (s *Service) upsertRecordTx(
 	needsEnrich := false
 	if hasPassages && (!in.SkipEmbedding || len(in.Chunks) > 0 || len(in.Media) > 0) {
 		if in.Chunking == "explicit" || len(in.Chunks) > 0 {
+			seenChunkIDs := make(map[string]struct{}, len(in.Chunks))
 			for idx, c := range in.Chunks {
-				cid := c.ChunkID
+				cid := strings.TrimSpace(c.ChunkID)
 				if cid == "" {
 					cid = fmt.Sprintf("c%d", idx)
 				}
+				if _, dup := seenChunkIDs[cid]; dup {
+					return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("%w: duplicate chunk_id %q in explicit chunks", ErrBadRequest, cid)
+				}
+				seenChunkIDs[cid] = struct{}{}
 				prov := c.Provenance
 				if prov == nil {
 					prov = map[string]string{}
@@ -618,6 +623,11 @@ func (s *Service) upsertRecordTx(
 				chunks[i].Modality = "text"
 			}
 		}
+		// Reject media_id collisions with existing chunk_id values so block identities stay unique.
+		existingChunkIDs := make(map[string]struct{}, len(chunks)+len(in.Media))
+		for _, ch := range chunks {
+			existingChunkIDs[ch.ChunkID] = struct{}{}
+		}
 		// Append modality-typed media passages (caller caption/transcript is BM25-searchable on commit!)
 		for mi, m := range in.Media {
 			mod := media.InferModality(m.MimeType, m.Modality)
@@ -633,6 +643,10 @@ func (s *Service) upsertRecordTx(
 			if cid == "" {
 				cid = fmt.Sprintf("m%d", mi)
 			}
+			if _, dup := existingChunkIDs[cid]; dup {
+				return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("%w: duplicate passage/media id %q", ErrBadRequest, cid)
+			}
+			existingChunkIDs[cid] = struct{}{}
 			loc := m.Locator
 			if loc == nil {
 				loc = map[string]any{}

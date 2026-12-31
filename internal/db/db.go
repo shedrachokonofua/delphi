@@ -407,6 +407,18 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	var m13 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0013_passage_chunk_id_unique')`).Scan(&m13); err != nil {
+		return err
+	}
+	if !m13 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0013SQL); err != nil {
+			return fmt.Errorf("0013_passage_chunk_id_unique.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0013_passage_chunk_id_unique') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
 	if err := ensureReadOnlyRoleGrants(ctx, conn); err != nil {
 		return fmt.Errorf("ensure delphi_readonly grants: %w", err)
 	}

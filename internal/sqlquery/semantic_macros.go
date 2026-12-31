@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	pgvector "github.com/pgvector/pgvector-go"
+	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/fuzzy"
 )
@@ -436,9 +437,10 @@ func (c *compiler) compileDelphiFuzzyMacro(fc *FuncCallExpr, scope *selectScope)
 	return fmt.Sprintf(`COALESCE(((SELECT scores FROM %s) ->> %s)::double precision, 0.0)`, semMapCTE, idSQL), nil
 }
 
-func (e *Executor) evalFuzzyMacro(ctx context.Context, m SearchMacro) ([]ScoredRecord, error) {
+func (e *Executor) evalFuzzyMacro(ctx context.Context, m SearchMacro) ([]ScoredRecord, db.SemanticCoverage, error) {
+	cov := db.SemanticCoverage{Exhaustive: true}
 	if e.Store == nil || e.Store.Pool == nil {
-		return nil, nil
+		return nil, cov, nil
 	}
 	fe := fuzzy.NewEngine(e.Store, e.Metrics)
 	res, err := fe.ResolveFilter(ctx, m.AuthCol.Collection, fuzzy.FilterSpec{
@@ -449,7 +451,7 @@ func (e *Executor) evalFuzzyMacro(ctx context.Context, m SearchMacro) ([]ScoredR
 		MetricOp:  "sql",
 	}, m.AuthCol.MandatoryFilter)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+		return nil, cov, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	out := make([]ScoredRecord, 0, len(res.MatchByExternalID))
 	for ext, fm := range res.MatchByExternalID {
@@ -461,25 +463,72 @@ func (e *Executor) evalFuzzyMacro(ctx context.Context, m SearchMacro) ([]ScoredR
 		}
 		return out[i].ExternalID < out[j].ExternalID
 	})
-	return out, nil
+	cov.Eligible = int64(res.CandidateCount)
+	cov.Processed = int64(len(out))
+	if res.FallbackUsed != "" {
+		cov.AddDegradedLeg("fuzzy_fallback:" + res.FallbackUsed)
+	}
+	cov.Finalize()
+	return out, cov, nil
 }
 
 // --- Evaluators for Semantic SQL Macros ---
 
-func (e *Executor) evalSimilarMacro(ctx context.Context, m SearchMacro) ([]ScoredRecord, error) {
+func (e *Executor) countAuthorizedRecordCoverage(ctx context.Context, ac *AuthorizedCollection) (eligible int64, embedded int64, err error) {
+	if e.Store == nil || e.Store.Pool == nil || ac == nil || ac.Collection == nil {
+		return 0, 0, nil
+	}
+	col := ac.Collection
+	compiled, err := filter.CompilePredicateOnly(col, ac.MandatoryFilter, "r", "r", 1)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT count(*) FROM %s r WHERE NOT r.deleted AND (%s)`,
+		col.RecordsTable(), compiled.SQL), compiled.Args...,
+	).Scan(&eligible); err != nil {
+		return 0, 0, err
+	}
+	if !col.HasManagedVectors() || col.ActiveGeneration == 0 || !col.HasPassages() {
+		return eligible, 0, nil
+	}
+	embCompiled, err := filter.CompilePredicateOnly(col, ac.MandatoryFilter, "r", "r", 2)
+	if err != nil {
+		return eligible, 0, err
+	}
+	embArgs := append([]any{col.ActiveGeneration}, embCompiled.Args...)
+	if err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT count(DISTINCT b.record_id)
+		FROM %s b
+		JOIN %s r ON r.id = b.record_id
+		WHERE b.generation_id = $1 AND NOT r.deleted AND (%s)`,
+		col.BitsTable(), col.RecordsTable(), embCompiled.SQL), embArgs...,
+	).Scan(&embedded); err != nil {
+		return eligible, 0, err
+	}
+	return eligible, embedded, nil
+}
+
+func (e *Executor) evalSimilarMacro(ctx context.Context, m SearchMacro) ([]ScoredRecord, db.SemanticCoverage, error) {
+	const similarCap = 25000
+	cov := db.SemanticCoverage{Limit: similarCap}
 	if e.Store == nil || e.Store.Pool == nil {
-		return nil, nil
+		cov.Finalize()
+		return nil, cov, nil
 	}
 	col := m.AuthCol.Collection
-	if col.ActiveGeneration == 0 {
-		return nil, nil
-	}
+	eligible, embedded, _ := e.countAuthorizedRecordCoverage(ctx, m.AuthCol)
+	cov.Eligible = eligible
+	cov.Unembedded = max(0, eligible-embedded)
 	if !col.HasManagedVectors() || col.ActiveGeneration == 0 {
-		return nil, nil
+		cov.AddDegradedLeg("vector_unavailable")
+		cov.Excluded = eligible
+		cov.Finalize()
+		return nil, cov, nil
 	}
 	compiled, err := filter.CompilePredicateOnly(col, m.AuthCol.MandatoryFilter, "r", "r", 3)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
+		return nil, cov, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 	// Load seed vector enforcing MandatoryFilter
 	seedArgs := append([]any{m.TargetExternalID, col.ActiveGeneration}, compiled.Args...)
@@ -494,13 +543,16 @@ func (e *Executor) evalSimilarMacro(ctx context.Context, m SearchMacro) ([]Score
 		LIMIT 1`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable(), compiled.SQL), seedArgs...,
 	).Scan(&seedHV)
 	if err != nil {
-		return nil, nil
+		cov.AddDegradedLeg("seed_missing_or_unembedded")
+		cov.Excluded = eligible
+		cov.Finalize()
+		return nil, cov, nil
 	}
 
-	// Score all authorized records by exact FP16 cosine similarity
+	// Score authorized records by exact FP16 cosine similarity (fetch cap+1 to detect truncation honestly)
 	compiled2, err := filter.CompilePredicateOnly(col, m.AuthCol.MandatoryFilter, "r", "r", 3)
 	if err != nil {
-		return nil, err
+		return nil, cov, err
 	}
 	args := append([]any{seedHV, col.ActiveGeneration}, compiled2.Args...)
 	rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
@@ -511,25 +563,41 @@ func (e *Executor) evalSimilarMacro(ctx context.Context, m SearchMacro) ([]Score
 		WHERE NOT r.deleted AND (%s)
 		GROUP BY r.external_id
 		ORDER BY cosine DESC
-		LIMIT 25000`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable(), compiled2.SQL), args...)
+		LIMIT %d`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable(), compiled2.SQL, similarCap+1), args...)
 	if err != nil {
-		return nil, err
+		return nil, cov, err
 	}
 	defer rows.Close()
 	var out []ScoredRecord
+	seen := 0
 	for rows.Next() {
 		var ext string
 		var cos float64
-		if rows.Scan(&ext, &cos) == nil && cos > 0 {
-			out = append(out, ScoredRecord{ExternalID: ext, Score: cos})
+		if rows.Scan(&ext, &cos) == nil {
+			seen++
+			if seen > similarCap {
+				cov.Capped = true
+				break
+			}
+			if cos > 0 {
+				out = append(out, ScoredRecord{ExternalID: ext, Score: cos})
+			}
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, cov, err
+	}
+	cov.Processed = int64(min(seen, similarCap))
+	cov.Excluded = max(0, embedded-cov.Processed)
+	cov.Finalize()
+	return out, cov, nil
 }
 
-func (e *Executor) evalNeighborsMacro(ctx context.Context, m SearchMacro) ([]ScoredRecord, error) {
+func (e *Executor) evalNeighborsMacro(ctx context.Context, m SearchMacro) ([]ScoredRecord, db.SemanticCoverage, error) {
+	cov := db.SemanticCoverage{}
 	if e.Store == nil || e.Store.Pool == nil {
-		return nil, nil
+		cov.Finalize()
+		return nil, cov, nil
 	}
 	col := m.AuthCol.Collection
 	hops := m.Hops
@@ -543,11 +611,11 @@ func (e *Executor) evalNeighborsMacro(ctx context.Context, m SearchMacro) ([]Sco
 	// Compile MandatoryFilter once so every traversed hop enforces NOT deleted + MandatoryFilter.
 	srcScope, err := filter.CompilePredicateOnly(col, m.AuthCol.MandatoryFilter, "sr", "sr", 3)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
+		return nil, cov, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 	dstScope, err := filter.CompilePredicateOnly(col, m.AuthCol.MandatoryFilter, "dr", "dr", 3)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
+		return nil, cov, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 
 	// Verify seed node itself is authorized before traversing out from it.
@@ -558,7 +626,12 @@ func (e *Executor) evalNeighborsMacro(ctx context.Context, m SearchMacro) ([]Sco
 			SELECT 1 FROM %s sr
 			WHERE sr.collection_id = $1 AND sr.external_id = ANY($2) AND NOT sr.deleted AND (%s)
 		)`, col.RecordsTable(), srcScope.SQL), seedCheckArgs...).Scan(&seedOK); err != nil || !seedOK {
-		return nil, err
+		if err != nil {
+			return nil, cov, err
+		}
+		cov.AddDegradedLeg("seed_not_found")
+		cov.Finalize()
+		return nil, cov, nil
 	}
 
 	type edge struct {
@@ -584,7 +657,7 @@ func (e *Executor) evalNeighborsMacro(ctx context.Context, m SearchMacro) ([]Sco
 			col.RecordsTable(), srcScope.SQL, col.RecordsTable(), dstScope.SQL,
 		), args...)
 		if err != nil {
-			return nil, err
+			return nil, cov, err
 		}
 		nextSet := map[string]bool{}
 		for rows.Next() {
@@ -627,7 +700,10 @@ func (e *Executor) evalNeighborsMacro(ctx context.Context, m SearchMacro) ([]Sco
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
-	return out, nil
+	cov.Eligible = int64(len(out))
+	cov.Processed = int64(len(out))
+	cov.Finalize()
+	return out, cov, nil
 }
 
 type recordVec struct {
@@ -635,14 +711,14 @@ type recordVec struct {
 	vec   []float32
 }
 
-func (e *Executor) loadAuthorizedRecordVectors(ctx context.Context, ac *AuthorizedCollection, maxRows int) ([]recordVec, error) {
+func (e *Executor) loadAuthorizedRecordVectors(ctx context.Context, ac *AuthorizedCollection, maxRows int) ([]recordVec, bool, error) {
 	if e.Store == nil || e.Store.Pool == nil || !ac.Collection.HasManagedVectors() || ac.Collection.ActiveGeneration == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	col := ac.Collection
 	compiled, err := filter.CompilePredicateOnly(col, ac.MandatoryFilter, "r", "r", 2)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	args := append([]any{col.ActiveGeneration}, compiled.Args...)
 	rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
@@ -652,28 +728,56 @@ func (e *Executor) loadAuthorizedRecordVectors(ctx context.Context, ac *Authoriz
 		JOIN %s v ON v.generation_id = $1 AND v.passage_id = p.id
 		WHERE NOT r.deleted AND (%s)
 		ORDER BY r.external_id ASC, p.chunk_index ASC
-		LIMIT %d`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable(), compiled.SQL, maxRows), args...)
+		LIMIT %d`, col.RecordsTable(), col.PassagesTable(), col.VectorsTable(), compiled.SQL, maxRows+1), args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	var out []recordVec
+	capped := false
 	for rows.Next() {
 		var ext string
 		var hv pgvector.HalfVector
 		if rows.Scan(&ext, &hv) == nil {
+			if len(out) >= maxRows {
+				capped = true
+				break
+			}
 			out = append(out, recordVec{extID: ext, vec: normalizeF32(hv.Slice())})
 		}
 	}
-	return out, rows.Err()
+	return out, capped, rows.Err()
 }
 
-// evalClusterMacro runs deterministic farthest-point spherical k-means over FP16 embeddings.
-func (e *Executor) evalClusterMacro(ctx context.Context, m SearchMacro) ([]ScoredRecord, error) {
-	vecs, err := e.loadAuthorizedRecordVectors(ctx, m.AuthCol, 5000)
-	if err != nil || len(vecs) == 0 {
-		return nil, err
+// evalClusterMacro runs deterministic farthest-point spherical k-means over FP16 embeddings,
+// honestly disclosing eligible, processed, excluded, unembedded, capped, and limit counts.
+func (e *Executor) evalClusterMacro(ctx context.Context, m SearchMacro) ([]ScoredRecord, db.SemanticCoverage, error) {
+	const clusterCap = 5000
+	cov := db.SemanticCoverage{Limit: clusterCap}
+	eligible, embedded, err := e.countAuthorizedRecordCoverage(ctx, m.AuthCol)
+	if err != nil {
+		return nil, cov, err
 	}
+	cov.Eligible = eligible
+	cov.Unembedded = max(0, eligible-embedded)
+
+	vecs, capped, err := e.loadAuthorizedRecordVectors(ctx, m.AuthCol, clusterCap)
+	if err != nil {
+		return nil, cov, err
+	}
+	if len(vecs) == 0 {
+		if !m.AuthCol.Collection.HasManagedVectors() || m.AuthCol.Collection.ActiveGeneration == 0 {
+			cov.AddDegradedLeg("vector_unavailable")
+		}
+		cov.Excluded = eligible
+		cov.Finalize()
+		return nil, cov, nil
+	}
+	cov.Processed = int64(len(vecs))
+	cov.Capped = capped || embedded > int64(clusterCap)
+	cov.Excluded = max(0, eligible-cov.Processed-cov.Unembedded)
+	cov.Finalize()
+
 	k := m.K
 	if k > len(vecs) {
 		k = len(vecs)
@@ -747,15 +851,38 @@ func (e *Executor) evalClusterMacro(ctx context.Context, m SearchMacro) ([]Score
 	for i, rv := range vecs {
 		out[i] = ScoredRecord{ExternalID: rv.extID, Score: float64(assign[i])}
 	}
-	return out, nil
+	return out, cov, nil
 }
 
-// evalDeduplicateMacro marks canonical representatives as 1.0 and near-duplicates (>= threshold) as 0.0.
-func (e *Executor) evalDeduplicateMacro(ctx context.Context, m SearchMacro) ([]ScoredRecord, error) {
-	vecs, err := e.loadAuthorizedRecordVectors(ctx, m.AuthCol, 5000)
-	if err != nil || len(vecs) == 0 {
-		return nil, err
+// evalDeduplicateMacro marks canonical representatives as 1.0 and near-duplicates (>= threshold) as 0.0,
+// honestly disclosing eligible, processed, excluded, unembedded, capped, and limit counts.
+func (e *Executor) evalDeduplicateMacro(ctx context.Context, m SearchMacro) ([]ScoredRecord, db.SemanticCoverage, error) {
+	const dedupCap = 5000
+	cov := db.SemanticCoverage{Limit: dedupCap}
+	eligible, embedded, err := e.countAuthorizedRecordCoverage(ctx, m.AuthCol)
+	if err != nil {
+		return nil, cov, err
 	}
+	cov.Eligible = eligible
+	cov.Unembedded = max(0, eligible-embedded)
+
+	vecs, capped, err := e.loadAuthorizedRecordVectors(ctx, m.AuthCol, dedupCap)
+	if err != nil {
+		return nil, cov, err
+	}
+	if len(vecs) == 0 {
+		if !m.AuthCol.Collection.HasManagedVectors() || m.AuthCol.Collection.ActiveGeneration == 0 {
+			cov.AddDegradedLeg("vector_unavailable")
+		}
+		cov.Excluded = eligible
+		cov.Finalize()
+		return nil, cov, nil
+	}
+	cov.Processed = int64(len(vecs))
+	cov.Capped = capped || embedded > int64(dedupCap)
+	cov.Excluded = max(0, eligible-cov.Processed-cov.Unembedded)
+	cov.Finalize()
+
 	thresh := m.Threshold
 	if thresh <= 0 {
 		thresh = 0.92
@@ -777,7 +904,7 @@ func (e *Executor) evalDeduplicateMacro(ctx context.Context, m SearchMacro) ([]S
 			out = append(out, ScoredRecord{ExternalID: rv.extID, Score: 1.0})
 		}
 	}
-	return out, nil
+	return out, cov, nil
 }
 
 func normalizeF32(v []float32) []float32 {

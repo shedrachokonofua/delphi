@@ -37,3 +37,6 @@ var Migration0011SQL string
 
 //go:embed 0012_record_vectors.sql
 var Migration0012SQL string
+
+//go:embed 0013_passage_chunk_id_unique.sql
+var Migration0013SQL string

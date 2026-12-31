@@ -51,12 +51,13 @@ type Item struct {
 }
 
 type RecommendResult struct {
-	Collection    string `json:"collection"`
-	Items         []Item `json:"items" nullable:"false"`
-	PositiveSeeds int    `json:"positive_seeds"`
-	NegativeSeeds int    `json:"negative_seeds"`
-	RubricApplied bool   `json:"rubric_applied"`
-	TimingTotalMs int    `json:"timing_total_ms"`
+	Collection    string              `json:"collection"`
+	Items         []Item              `json:"items" nullable:"false"`
+	PositiveSeeds int                 `json:"positive_seeds"`
+	NegativeSeeds int                 `json:"negative_seeds"`
+	RubricApplied bool                `json:"rubric_applied"`
+	Coverage      db.SemanticCoverage `json:"coverage"`
+	TimingTotalMs int                 `json:"timing_total_ms"`
 }
 
 type Engine struct {
@@ -181,6 +182,7 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 	if err != nil {
 		return nil, err
 	}
+	nearCapped := len(near) >= 480
 	// Keep each record's closest passage.
 	near = near[:min(poolSize*2, len(near))]
 	cosines := make(map[int64]float64, len(near)) // by record
@@ -338,12 +340,33 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		})
 	}
 
+	cov := db.SemanticCoverage{
+		Limit:     poolSize,
+		Processed: int64(len(cands)),
+		Capped:    nearCapped || len(cands) >= poolSize,
+	}
+	if eligCompiled, cerr := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 1); cerr == nil {
+		_ = e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s r WHERE NOT r.deleted AND (%s)`, col.RecordsTable(), eligCompiled.SQL), eligCompiled.Args...).Scan(&cov.Eligible)
+		if embCompiled, ecerr := filter.CompilePredicateOnly(col, req.MandatoryFilter, "r", "r", 2); ecerr == nil {
+			var embCount int64
+			embArgs := append([]any{col.ActiveGeneration}, embCompiled.Args...)
+			if err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+				SELECT count(DISTINCT b.record_id) FROM %s b JOIN %s r ON r.id = b.record_id
+				WHERE b.generation_id = $1 AND NOT r.deleted AND (%s)`, col.BitsTable(), col.RecordsTable(), embCompiled.SQL), embArgs...).Scan(&embCount); err == nil {
+				cov.Unembedded = max(0, cov.Eligible-embCount)
+			}
+		}
+		cov.Excluded = max(0, cov.Eligible-cov.Processed-cov.Unembedded)
+	}
+	cov.Finalize()
+
 	return &RecommendResult{
 		Collection:    col.Name,
 		Items:         items,
 		PositiveSeeds: len(posVecs),
 		NegativeSeeds: len(negVecs),
 		RubricApplied: rubricApplied,
+		Coverage:      cov,
 		TimingTotalMs: int(time.Since(t0).Milliseconds()),
 	}, nil
 }
