@@ -24,7 +24,10 @@ var ErrBadRequest = errors.New("bad request")
 type Request struct {
 	PositiveExternalIDs []string
 	NegativeExternalIDs []string
-	UseFeedbackProfile  bool // pull caller's durable positive/negative signals from feedback_events
+	UseFeedbackProfile  bool // pull caller's durable active taste signals from feedback_events (never context_open / relevance)
+	Dimensions          []string // feedback dimensions to consume when UseFeedbackProfile=true (default: ["taste"])
+	ContextTags         []string // optional filter to matching feedback context_tags
+	ContextKey          string   // optional exact feedback context_key filter
 	Issuer              string
 	Subject             string
 	FilterExpr          *string
@@ -95,15 +98,44 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 	posIDs := append([]string{}, req.PositiveExternalIDs...)
 	negIDs := append([]string{}, req.NegativeExternalIDs...)
 
-	// Optionally merge durable user feedback signals (save/thumbs_up/read vs dismiss/thumbs_down)
+	// Optionally merge durable user preference signals strictly filtered by dimension
+	// (default: "taste" only; NEVER retrieval activity like context_open/cite/click/read),
+	// active non-retracted status, expiration, and optional context tags/key.
 	if req.UseFeedbackProfile && req.Issuer != "" && req.Subject != "" {
-		rows, err := e.Store.Pool.Query(ctx, `
+		dims := req.Dimensions
+		if len(dims) == 0 {
+			dims = []string{"taste"}
+		}
+		allowRelevance := false
+		for _, d := range dims {
+			if d == "relevance" {
+				allowRelevance = true
+			}
+		}
+		fbArgs := []any{req.Issuer, req.Subject, col.ID, dims}
+		fbWhere := `
+			issuer = $1 AND subject = $2 AND collection_id = $3
+			AND retracted_at IS NULL
+			AND (expires_at IS NULL OR expires_at > now())
+			AND dimension = ANY($4)`
+		if !allowRelevance {
+			fbWhere += ` AND action <> 'context_open'`
+		}
+		if len(req.ContextTags) > 0 {
+			fbArgs = append(fbArgs, req.ContextTags)
+			fbWhere += fmt.Sprintf(` AND context_tags && $%d::text[]`, len(fbArgs))
+		}
+		if req.ContextKey != "" {
+			fbArgs = append(fbArgs, req.ContextKey)
+			fbWhere += fmt.Sprintf(` AND context_key = $%d`, len(fbArgs))
+		}
+		rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
 			SELECT record_external_id, sum(weight) AS w
 			FROM feedback_events
-			WHERE issuer = $1 AND subject = $2 AND collection_id = $3
+			WHERE %s
 			GROUP BY record_external_id
 			ORDER BY max(created_at) DESC
-			LIMIT 50`, req.Issuer, req.Subject, col.ID)
+			LIMIT 50`, fbWhere), fbArgs...)
 		if err == nil {
 			for rows.Next() {
 				var ext string

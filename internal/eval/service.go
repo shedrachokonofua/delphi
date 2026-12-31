@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,9 +17,19 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/search"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound   = errors.New("not found")
+	ErrBadRequest = errors.New("bad request")
+)
 
-// FeedbackInput records one durable user/agent relevance or impression signal.
+const (
+	DimensionRelevance = "relevance"
+	DimensionTaste     = "taste"
+	DimensionIntent    = "intent"
+	DimensionOutcome   = "outcome"
+)
+
+// FeedbackInput records one durable, dimensional user/agent feedback signal.
 type FeedbackInput struct {
 	InteractionID    string
 	SearchID         *string
@@ -25,10 +37,94 @@ type FeedbackInput struct {
 	RecordExternalID string
 	Issuer           string
 	Subject          string
-	Action           string // impression | click | save | read | skip | dismiss | thumbs_up | thumbs_down
+	Dimension        string // relevance | taste | intent | outcome
+	Action           string // impression | click | save | read | skip | dismiss | thumbs_up | thumbs_down | cite | context_open | like | dislike | consider | buy | return | wear | abandon
+	Polarity         *int   // optional explicit -1 | 0 | 1
 	Position         *int
 	Weight           float64
+	ContextTags      []string
+	ContextKey       string
+	ExpiresAt        *time.Time
+	SupersedesID     string
 	Metadata         map[string]string
+}
+
+// NormalizeFeedback validates and fills default dimension, polarity, and weight for a FeedbackInput.
+func NormalizeFeedback(in *FeedbackInput) error {
+	act := strings.ToLower(strings.TrimSpace(in.Action))
+	if act == "" {
+		return fmt.Errorf("%w: action is required", ErrBadRequest)
+	}
+	in.Action = act
+	dim := strings.ToLower(strings.TrimSpace(in.Dimension))
+	if dim == "" {
+		switch act {
+		case "like", "dislike", "save", "dismiss", "thumbs_up", "thumbs_down":
+			dim = DimensionTaste
+		case "consider":
+			dim = DimensionIntent
+		case "buy", "return", "wear", "abandon":
+			dim = DimensionOutcome
+		default:
+			dim = DimensionRelevance
+		}
+	}
+	switch dim {
+	case DimensionRelevance, DimensionTaste, DimensionIntent, DimensionOutcome:
+	default:
+		return fmt.Errorf("%w: invalid feedback dimension %q", ErrBadRequest, dim)
+	}
+	in.Dimension = dim
+
+	if in.Weight == 0 {
+		switch act {
+		case "save", "thumbs_up", "like", "buy", "wear":
+			in.Weight = 2.0
+		case "consider":
+			in.Weight = 1.0
+		case "read", "click", "cite", "context_open":
+			in.Weight = 1.0
+		case "dismiss", "thumbs_down", "dislike", "return":
+			in.Weight = -2.0
+		case "abandon":
+			in.Weight = -1.0
+		case "skip":
+			in.Weight = -0.3
+		default:
+			in.Weight = 0.0
+		}
+	}
+	pol := 0
+	if in.Polarity != nil {
+		pol = *in.Polarity
+		if pol < -1 || pol > 1 {
+			return fmt.Errorf("%w: polarity must be -1, 0, or 1", ErrBadRequest)
+		}
+	} else {
+		if in.Weight > 0 {
+			pol = 1
+		} else if in.Weight < 0 {
+			pol = -1
+		}
+	}
+	in.Polarity = &pol
+	in.ContextKey = strings.TrimSpace(in.ContextKey)
+	if in.ContextTags == nil {
+		in.ContextTags = []string{}
+	} else {
+		clean := make([]string, 0, len(in.ContextTags))
+		seen := map[string]bool{}
+		for _, tg := range in.ContextTags {
+			tg = strings.TrimSpace(tg)
+			if tg != "" && !seen[tg] {
+				seen[tg] = true
+				clean = append(clean, tg)
+			}
+		}
+		in.ContextTags = clean
+	}
+	in.SupersedesID = strings.TrimSpace(in.SupersedesID)
+	return nil
 }
 
 type GoldenQuery struct {
@@ -75,36 +171,85 @@ func NewService(store *db.Store, eng *search.Engine) *Service {
 	return &Service{Store: store, Search: eng}
 }
 
-// RecordFeedback persists a deduplicated feedback event in PostgreSQL (durable, immune to ClickHouse TTL).
+// RecordFeedback persists a deduplicated, dimensional feedback event in PostgreSQL.
+// When SupersedesID is set, it atomically marks the caller's prior matching event retracted_at = now().
 func (s *Service) RecordFeedback(ctx context.Context, in FeedbackInput) (bool, error) {
+	if err := NormalizeFeedback(&in); err != nil {
+		return false, err
+	}
 	if in.InteractionID == "" {
 		in.InteractionID = uuid.NewString()
-	}
-	w := in.Weight
-	if w == 0 {
-		switch in.Action {
-		case "save", "thumbs_up":
-			w = 2.0
-		case "read", "click":
-			w = 1.0
-		case "dismiss", "thumbs_down":
-			w = -2.0
-		case "skip":
-			w = -0.3
-		default:
-			w = 0.0
-		}
 	}
 	metaJSON, _ := json.Marshal(in.Metadata)
 	if in.Metadata == nil {
 		metaJSON = []byte("{}")
 	}
+	var supersedes any
+	if in.SupersedesID != "" {
+		supersedes = in.SupersedesID
+	}
+	pol := 0
+	if in.Polarity != nil {
+		pol = *in.Polarity
+	}
+
+	if in.SupersedesID != "" {
+		tx, err := s.Store.Pool.Begin(ctx)
+		if err != nil {
+			return false, err
+		}
+		defer tx.Rollback(ctx)
+		// Retract prior event owned by the same principal & collection (never silently overwrite audit trail).
+		if _, err := tx.Exec(ctx, `
+			UPDATE feedback_events
+			SET retracted_at = now()
+			WHERE interaction_id = $1 AND collection_id = $2 AND issuer = $3 AND subject = $4 AND retracted_at IS NULL`,
+			in.SupersedesID, in.CollectionID, in.Issuer, in.Subject,
+		); err != nil {
+			return false, err
+		}
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO feedback_events (
+				interaction_id, search_id, collection_id, record_external_id, issuer, subject,
+				dimension, action, polarity, position, weight, context_tags, context_key, expires_at, supersedes_id, metadata
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+			ON CONFLICT (interaction_id) DO NOTHING`,
+			in.InteractionID, in.SearchID, in.CollectionID, in.RecordExternalID, in.Issuer, in.Subject,
+			in.Dimension, in.Action, pol, in.Position, in.Weight, in.ContextTags, in.ContextKey, in.ExpiresAt, supersedes, metaJSON)
+		if err != nil {
+			return false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, err
+		}
+		return tag.RowsAffected() > 0, nil
+	}
+
 	tag, err := s.Store.Pool.Exec(ctx, `
-		INSERT INTO feedback_events (interaction_id, search_id, collection_id, record_external_id, issuer, subject, action, position, weight, metadata)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO feedback_events (
+			interaction_id, search_id, collection_id, record_external_id, issuer, subject,
+			dimension, action, polarity, position, weight, context_tags, context_key, expires_at, supersedes_id, metadata
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 		ON CONFLICT (interaction_id) DO NOTHING`,
-		in.InteractionID, in.SearchID, in.CollectionID, in.RecordExternalID,
-		in.Issuer, in.Subject, in.Action, in.Position, w, metaJSON)
+		in.InteractionID, in.SearchID, in.CollectionID, in.RecordExternalID, in.Issuer, in.Subject,
+		in.Dimension, in.Action, pol, in.Position, in.Weight, in.ContextTags, in.ContextKey, in.ExpiresAt, supersedes, metaJSON)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// RetractFeedback marks a caller's own active feedback event as retracted (undo), preserving history.
+func (s *Service) RetractFeedback(ctx context.Context, issuer, subject, interactionID string) (bool, error) {
+	if strings.TrimSpace(interactionID) == "" {
+		return false, fmt.Errorf("%w: interaction_id is required", ErrBadRequest)
+	}
+	tag, err := s.Store.Pool.Exec(ctx, `
+		UPDATE feedback_events
+		SET retracted_at = now()
+		WHERE interaction_id = $1 AND issuer = $2 AND subject = $3 AND retracted_at IS NULL`,
+		interactionID, issuer, subject,
+	)
 	if err != nil {
 		return false, err
 	}

@@ -96,6 +96,8 @@ type Request struct {
 	Filters               []FieldFilter // Mandatory field-scoped fuzzy/exact/prefix/substring filters (ANDed independently of ranking)
 	MandatoryFilter       *filter.Node  // Authz row-level scope filter; unconditionally ANDed with user filter
 	ScopeHash             string        // Deterministic SHA-256 hex digest of MandatoryFilter for cache isolation
+	CallerIssuer          string        // Verified caller issuer for scoping personal LTR click priors
+	CallerSubject         string        // Verified caller subject for scoping personal LTR click priors
 	Refinements           map[string][]string
 	AsOf                  *time.Time
 	Sort                  []SortSpec
@@ -1229,7 +1231,7 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 			for _, c := range ordered[:topN] {
 				extIDs = append(extIDs, c.externalID)
 			}
-			clickPriors = e.LTR.LoadClickPriors(ctx, col.ID, extIDs)
+			clickPriors = e.LTR.LoadClickPriorsForCaller(ctx, col.ID, req.CallerIssuer, req.CallerSubject, extIDs)
 		}
 		now := time.Now().UTC()
 		logEntries := make([]ltr.LoggedCandidate, 0, min(len(ordered), 20))

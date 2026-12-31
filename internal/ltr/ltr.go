@@ -330,19 +330,45 @@ func (s *Service) FlushFeatureLogs() {
 	}
 }
 
-// LoadClickPriors returns smoothed net feedback scores per external_id for a collection.
+// LoadClickPriors returns smoothed net active relevance feedback scores per external_id for a collection.
+// Retracted, expired, and non-relevance (taste/intent/outcome) signals are excluded structurally.
 func (s *Service) LoadClickPriors(ctx context.Context, colID int, externalIDs []string) map[string]float64 {
+	return s.LoadClickPriorsForCaller(ctx, colID, "", "", externalIDs)
+}
+
+// LoadClickPriorsForCaller scopes relevance click priors to a specific authenticated principal when provided,
+// preventing cross-user feedback leakage inside shared collections.
+func (s *Service) LoadClickPriorsForCaller(ctx context.Context, colID int, issuer, subject string, externalIDs []string) map[string]float64 {
 	out := map[string]float64{}
 	if s == nil || s.Store == nil || len(externalIDs) == 0 {
 		return out
 	}
-	rows, err := s.Store.Pool.Query(ctx, `
-		SELECT record_external_id, SUM(weight)
-		FROM feedback_events
-		WHERE collection_id = $1 AND record_external_id = ANY($2)
-		GROUP BY record_external_id`,
-		colID, externalIDs,
-	)
+	var rows pgx.Rows
+	var err error
+	if issuer != "" && subject != "" {
+		rows, err = s.Store.Pool.Query(ctx, `
+			SELECT record_external_id, SUM(weight)
+			FROM feedback_events
+			WHERE collection_id = $1 AND record_external_id = ANY($2)
+			  AND issuer = $3 AND subject = $4
+			  AND dimension = 'relevance'
+			  AND retracted_at IS NULL
+			  AND (expires_at IS NULL OR expires_at > now())
+			GROUP BY record_external_id`,
+			colID, externalIDs, issuer, subject,
+		)
+	} else {
+		rows, err = s.Store.Pool.Query(ctx, `
+			SELECT record_external_id, SUM(weight)
+			FROM feedback_events
+			WHERE collection_id = $1 AND record_external_id = ANY($2)
+			  AND dimension = 'relevance'
+			  AND retracted_at IS NULL
+			  AND (expires_at IS NULL OR expires_at > now())
+			GROUP BY record_external_id`,
+			colID, externalIDs,
+		)
+	}
 	if err != nil {
 		return out
 	}
@@ -444,11 +470,14 @@ func (s *Service) TrainAndGate(ctx context.Context, colID int, profileName strin
 	}
 	rows.Close()
 
-	// Load correlated feedback events (human clicks/saves + agent cite/context_open)
+	// Load correlated active relevance feedback events only (retracted, expired, and taste/intent/outcome excluded).
 	fbRows, err := s.Store.Pool.Query(ctx, `
 		SELECT COALESCE(search_id,''), record_external_id, action, weight
 		FROM feedback_events
 		WHERE collection_id = $1
+		  AND dimension = 'relevance'
+		  AND retracted_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > now())
 		ORDER BY created_at DESC
 		LIMIT 4000`, colID)
 	if err != nil {

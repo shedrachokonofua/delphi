@@ -132,14 +132,25 @@ type FeedbackRequest struct {
 	SearchID         *string           `json:"search_id,omitempty"`
 	Collection       string            `json:"collection" minLength:"1"`
 	RecordExternalID string            `json:"record_external_id" minLength:"1"`
-	Action           string            `json:"action" enum:"impression,click,save,read,skip,dismiss,thumbs_up,thumbs_down,cite,context_open"`
+	Dimension        string            `json:"dimension,omitempty" enum:"relevance,taste,intent,outcome" required:"false" doc:"Feedback dimension separating retrieval activity (relevance) from personal preference (taste/intent/outcome)."`
+	Action           string            `json:"action" enum:"impression,click,save,read,skip,dismiss,thumbs_up,thumbs_down,cite,context_open,like,dislike,consider,buy,return,wear,abandon"`
+	Polarity         *int              `json:"polarity,omitempty" minimum:"-1" maximum:"1"`
 	Position         *int              `json:"position,omitempty"`
 	Weight           float64           `json:"weight,omitempty" required:"false"`
+	ContextTags      []string          `json:"context_tags,omitempty" maxItems:"16" doc:"Optional context labels (e.g. winter_footwear, japan_trip)."`
+	ContextKey       string            `json:"context_key,omitempty" maxLength:"128" required:"false"`
+	ExpiresAt        *time.Time        `json:"expires_at,omitempty" doc:"Optional expiration timestamp after which the signal is excluded."`
+	SupersedesID     string            `json:"supersedes_id,omitempty" required:"false" doc:"Prior interaction_id replaced/corrected atomically by this event."`
 	Metadata         map[string]string `json:"metadata,omitempty"`
 }
 
 type FeedbackResult struct {
 	Recorded bool `json:"recorded"`
+}
+
+type RetractFeedbackResult struct {
+	InteractionID string `json:"interaction_id"`
+	Retracted     bool   `json:"retracted"`
 }
 
 type UpsertGoldenSetRequest struct {
@@ -275,6 +286,9 @@ type RecommendRequest struct {
 	PositiveExternalIDs []string    `json:"positive_external_ids,omitempty"`
 	NegativeExternalIDs []string    `json:"negative_external_ids,omitempty"`
 	UseFeedbackProfile  bool        `json:"use_feedback_profile,omitempty" required:"false"`
+	Dimensions          []string    `json:"dimensions,omitempty" maxItems:"4" doc:"Feedback dimensions to consume (defaults to ['taste']; excludes retrieval context_open/relevance by default)."`
+	ContextTags         []string    `json:"context_tags,omitempty" maxItems:"16"`
+	ContextKey          string      `json:"context_key,omitempty" maxLength:"128" required:"false"`
 	Filter              *string     `json:"filter,omitempty"`
 	Where               *FilterNode `json:"where,omitempty"`
 	Limit               int         `json:"limit,omitempty" minimum:"1" maximum:"50" required:"false"`
@@ -647,11 +661,100 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			RecordExternalID: in.Body.RecordExternalID,
 			Issuer:           iss,
 			Subject:          sub,
+			Dimension:        in.Body.Dimension,
 			Action:           in.Body.Action,
+			Polarity:         in.Body.Polarity,
 			Position:         in.Body.Position,
 			Weight:           in.Body.Weight,
+			ContextTags:      in.Body.ContextTags,
+			ContextKey:       in.Body.ContextKey,
+			ExpiresAt:        in.Body.ExpiresAt,
+			SupersedesID:     in.Body.SupersedesID,
 			Metadata:         in.Body.Metadata,
 		})
+		if errors.Is(err, eval.ErrBadRequest) {
+			return nil, huma.Error422UnprocessableEntity(err.Error())
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body FeedbackResult }{Body: FeedbackResult{Recorded: ok}}, nil
+	})
+
+	// 2b. Undo / Retract Feedback
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "retractFeedback",
+		Method:      http.MethodPost,
+		Path:        "/v1/feedback/{interaction_id}/retract",
+		Summary:     "Retract feedback",
+		Description: "Undo a previously recorded feedback event owned by the authenticated caller while preserving audit history.",
+		Tags:        []string{"Eval & Feedback"},
+	}, func(ctx context.Context, in *struct {
+		InteractionID string `path:"interaction_id" minLength:"1" maxLength:"256"`
+	}) (*struct{ Body RetractFeedbackResult }, error) {
+		iss, sub := "anonymous", "anonymous"
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			iss, sub = p.Issuer, p.Subject
+		}
+		retracted, err := s.Eval.RetractFeedback(ctx, iss, sub, in.InteractionID)
+		if errors.Is(err, eval.ErrBadRequest) {
+			return nil, huma.Error422UnprocessableEntity(err.Error())
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body RetractFeedbackResult }{Body: RetractFeedbackResult{InteractionID: in.InteractionID, Retracted: retracted}}, nil
+	})
+
+	// 2c. Correct / Supersede Feedback
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "correctFeedback",
+		Method:      http.MethodPut,
+		Path:        "/v1/feedback/{interaction_id}",
+		Summary:     "Correct feedback",
+		Description: "Atomically retract a prior feedback event and record a replacement event with supersedes_id set.",
+		Tags:        []string{"Eval & Feedback"},
+	}, func(ctx context.Context, in *struct {
+		InteractionID string          `path:"interaction_id" minLength:"1" maxLength:"256"`
+		Body          FeedbackRequest `json:"body"`
+	}) (*struct{ Body FeedbackResult }, error) {
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Body.Collection, "read")
+		if err != nil {
+			return nil, err
+		}
+		if dec.MandatoryFilter != nil {
+			if _, gerr := s.Ingest.GetRecordScoped(ctx, col, in.Body.RecordExternalID, dec.MandatoryFilter); gerr != nil {
+				if errors.Is(gerr, ingest.ErrNotFound) {
+					return nil, huma.Error404NotFound("record not found")
+				}
+				return nil, huma.Error500InternalServerError(gerr.Error())
+			}
+		}
+		iss, sub := "anonymous", "anonymous"
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			iss, sub = p.Issuer, p.Subject
+		}
+		ok, err := s.Eval.RecordFeedback(ctx, eval.FeedbackInput{
+			InteractionID:    in.Body.InteractionID,
+			SearchID:         in.Body.SearchID,
+			CollectionID:     col.ID,
+			RecordExternalID: in.Body.RecordExternalID,
+			Issuer:           iss,
+			Subject:          sub,
+			Dimension:        in.Body.Dimension,
+			Action:           in.Body.Action,
+			Polarity:         in.Body.Polarity,
+			Position:         in.Body.Position,
+			Weight:           in.Body.Weight,
+			ContextTags:      in.Body.ContextTags,
+			ContextKey:       in.Body.ContextKey,
+			ExpiresAt:        in.Body.ExpiresAt,
+			SupersedesID:     in.InteractionID,
+			Metadata:         in.Body.Metadata,
+		})
+		if errors.Is(err, eval.ErrBadRequest) {
+			return nil, huma.Error422UnprocessableEntity(err.Error())
+		}
 		if err != nil {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
@@ -1021,6 +1124,9 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			PositiveExternalIDs: in.Body.PositiveExternalIDs,
 			NegativeExternalIDs: in.Body.NegativeExternalIDs,
 			UseFeedbackProfile:  in.Body.UseFeedbackProfile,
+			Dimensions:          in.Body.Dimensions,
+			ContextTags:         in.Body.ContextTags,
+			ContextKey:          in.Body.ContextKey,
 			Issuer:              iss,
 			Subject:             sub,
 			FilterExpr:          in.Body.Filter,

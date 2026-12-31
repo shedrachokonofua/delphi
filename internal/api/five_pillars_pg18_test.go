@@ -164,9 +164,16 @@ CREATE TABLE feedback_events (
   record_external_id TEXT NOT NULL,
   issuer             TEXT NOT NULL,
   subject            TEXT NOT NULL,
-  action             TEXT NOT NULL CHECK (action IN ('impression','click','save','read','skip','dismiss','thumbs_up','thumbs_down','cite','context_open')),
+  dimension          TEXT NOT NULL DEFAULT 'relevance' CHECK (dimension IN ('relevance','taste','intent','outcome')),
+  action             TEXT NOT NULL CHECK (action IN ('impression','click','save','read','skip','dismiss','thumbs_up','thumbs_down','cite','context_open','like','dislike','consider','buy','return','wear','abandon','retract','correct')),
+  polarity           SMALLINT NOT NULL DEFAULT 0 CHECK (polarity IN (-1, 0, 1)),
   position           INT,
   weight             DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+  context_tags       TEXT[] NOT NULL DEFAULT '{}',
+  context_key        TEXT NOT NULL DEFAULT '',
+  expires_at         TIMESTAMPTZ,
+  supersedes_id      TEXT,
+  retracted_at       TIMESTAMPTZ,
   metadata           JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -346,12 +353,29 @@ CREATE TABLE ltr_models (
 	})
 	for _, fb := range []map[string]any{
 		{"interaction_id": "fb-cite-1", "search_id": "search-ltr-1", "collection": "lab.alpha", "record_external_id": "doc-1", "action": "cite", "weight": 2.0},
-		{"interaction_id": "fb-down-1", "search_id": "search-ltr-1", "collection": "lab.alpha", "record_external_id": "doc-2", "action": "thumbs_down", "weight": -1.5},
+		{"interaction_id": "fb-down-1", "search_id": "search-ltr-1", "collection": "lab.alpha", "record_external_id": "doc-2", "action": "thumbs_down", "dimension": "relevance", "weight": -1.5},
+		{"interaction_id": "fb-taste-1", "collection": "lab.alpha", "record_external_id": "doc-2", "action": "dislike", "context_tags": []string{"winter_footwear"}},
 	} {
 		resp, fbr := doReq(t, ts, http.MethodPost, "/v1/feedback", acmeTok, fb)
 		if resp.StatusCode != 200 || fbr["recorded"] != true {
 			t.Fatalf("feedback %v failed: %d %v", fb["action"], resp.StatusCode, fbr)
 		}
+	}
+	// Undo (retract) & atomic correction (supersedes_id)
+	resp, retRes := doReq(t, ts, http.MethodPost, "/v1/feedback/fb-taste-1/retract", acmeTok, nil)
+	if resp.StatusCode != 200 || retRes["retracted"] != true {
+		t.Fatalf("retract feedback failed: %d %v", resp.StatusCode, retRes)
+	}
+	resp, corrRes := doReq(t, ts, http.MethodPut, "/v1/feedback/fb-cite-1", acmeTok, map[string]any{
+		"interaction_id": "fb-cite-2", "search_id": "search-ltr-1", "collection": "lab.alpha", "record_external_id": "doc-1", "action": "cite", "weight": 2.5,
+	})
+	if resp.StatusCode != 200 || corrRes["recorded"] != true {
+		t.Fatalf("correct feedback failed: %d %v", resp.StatusCode, corrRes)
+	}
+	var retractedCnt int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM feedback_events WHERE interaction_id IN ('fb-taste-1','fb-cite-1') AND retracted_at IS NOT NULL`).Scan(&retractedCnt)
+	if retractedCnt != 2 {
+		t.Fatalf("expected 2 retracted feedback rows, got %d", retractedCnt)
 	}
 
 	resp, m1 := doReq(t, ts, http.MethodPost, "/v1/collections/lab.alpha/ltr/train", adminTok, map[string]any{

@@ -419,6 +419,18 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	var m14 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0014_feedback_dimensions')`).Scan(&m14); err != nil {
+		return err
+	}
+	if !m14 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0014SQL); err != nil {
+			return fmt.Errorf("0014_feedback_dimensions.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0014_feedback_dimensions') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
 	if err := ensureReadOnlyRoleGrants(ctx, conn); err != nil {
 		return fmt.Errorf("ensure delphi_readonly grants: %w", err)
 	}

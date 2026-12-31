@@ -40,3 +40,6 @@ var Migration0012SQL string
 
 //go:embed 0013_passage_chunk_id_unique.sql
 var Migration0013SQL string
+
+//go:embed 0014_feedback_dimensions.sql
+var Migration0014SQL string

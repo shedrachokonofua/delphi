@@ -1021,6 +1021,10 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		}
 		sreq.MandatoryFilter = dec.MandatoryFilter
 		sreq.ScopeHash = dec.ScopeHash
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			sreq.CallerIssuer = p.Issuer
+			sreq.CallerSubject = p.Subject
+		}
 		if sreq.Graph != nil && sreq.Graph.CrossCollection {
 			if readable, lerr := s.listAuthorizedCollections(ctx); lerr == nil {
 				authMap := make(map[int]search.AuthorizedCollection, len(readable))

@@ -107,8 +107,10 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		}
 		iid := fmt.Sprintf("mcp-ctx:%s:%s", searchID, externalID)
 		_, _ = store.Pool.Exec(ctx, `
-			INSERT INTO feedback_events (interaction_id, search_id, collection_id, record_external_id, issuer, subject, action, weight, metadata)
-			VALUES ($1, $2, $3, $4, $5, $6, 'context_open', 1.5, '{"source":"mcp"}'::jsonb)
+			INSERT INTO feedback_events (
+				interaction_id, search_id, collection_id, record_external_id, issuer, subject,
+				dimension, action, polarity, weight, metadata
+			) VALUES ($1, $2, $3, $4, $5, $6, 'relevance', 'context_open', 0, 0.5, '{"source":"mcp"}'::jsonb)
 			ON CONFLICT (interaction_id) DO NOTHING`,
 			iid, searchID, colID, externalID, iss, sub,
 		)
@@ -223,6 +225,10 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 			TypoTolerance:   in.TypoTolerance,
 			Prefix:          in.Prefix,
 			Stance:          in.Stance,
+		}
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			sreq.CallerIssuer = p.Issuer
+			sreq.CallerSubject = p.Subject
 		}
 		if q != "" {
 			sreq.Query = &q
