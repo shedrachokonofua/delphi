@@ -33,6 +33,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
+	"github.com/shedrachokonofua/delphi/internal/tagger"
 	"github.com/shedrachokonofua/delphi/internal/telemetry"
 	"github.com/shedrachokonofua/delphi/internal/worker"
 )
@@ -165,6 +166,7 @@ func main() {
 	analyticsSvc := analytics.NewService(store)
 	changesSvc := changes.NewService(store)
 	graphSvc := graph.NewService(store)
+	taggerSvc := tagger.NewService(store)
 
 	eng := search.NewEngine(store, sched, localJudge, decisionJudge, geminiJudge, jevJudge)
 	eng.Metrics = reg
@@ -219,6 +221,7 @@ func main() {
 		w.EvalExec = evalSvc
 		w.LTRExec = ltrSvc
 		w.FieldReindexExec = fuzzyEng
+		w.TaggerBackfillExec = taggerSvc
 		w.Enricher = enricher
 		w.MediaFetcher = mediaFetcher
 		if cfg.EnrichConcurrency > 0 {
@@ -252,6 +255,7 @@ func main() {
 		Analytics:   analyticsSvc,
 		Changes:     changesSvc,
 		Graph:       graphSvc,
+		Tagger:      taggerSvc,
 		Recommend:   recEng,
 		Rank:        rankEng,
 		SQL:         sqlExec,

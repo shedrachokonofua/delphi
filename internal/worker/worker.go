@@ -48,6 +48,11 @@ type FieldReindexExecutor interface {
 	RunFieldReindex(ctx context.Context, colID int, runID uuid.UUID, fields []string, batchSize int) error
 }
 
+// TaggerBackfillExecutor runs a selective, resumable, cancellable tagger backfill run (wired from internal/tagger).
+type TaggerBackfillExecutor interface {
+	RunTaggerBackfill(ctx context.Context, colID int, runID uuid.UUID, batchSize int) error
+}
+
 // EmbedInput represents one text or multimodal item submitted to /v1/embeddings.
 type EmbedInput struct {
 	Text         string
@@ -449,8 +454,9 @@ type Worker struct {
 	Judges         map[string]judge.Judge
 	EvalExec         EvalExecutor
 	LTRExec          LTRExecutor
-	FieldReindexExec FieldReindexExecutor
-	Enricher       Enricher
+	FieldReindexExec   FieldReindexExecutor
+	TaggerBackfillExec TaggerBackfillExecutor
+	Enricher           Enricher
 	MediaFetcher   *media.Fetcher
 	EnrichSem      chan struct{}
 	Publisher      events.Publisher
@@ -588,6 +594,9 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	}
 	if job.jobKind == "reindex_fields" {
 		return true, w.processReindexFieldsJob(ctx, job)
+	}
+	if job.jobKind == "tagger_backfill" {
+		return true, w.processTaggerBackfillJob(ctx, job)
 	}
 
 	leasedCount := 1
@@ -1248,8 +1257,36 @@ func (w *Worker) processReindexFieldsJob(ctx context.Context, job leasedJob) err
 	return nil
 }
 
+func (w *Worker) processTaggerBackfillJob(ctx context.Context, job leasedJob) error {
+	if w.TaggerBackfillExec == nil {
+		w.failJob(ctx, job.id, job.leaseToken, "tagger backfill executor not configured")
+		w.Metrics.IncWorkerJob("tagger_backfill", "error")
+		return nil
+	}
+	var p struct {
+		RunID     string `json:"run_id"`
+		BatchSize int    `json:"batch_size"`
+	}
+	_ = json.Unmarshal(job.payloadRaw, &p)
+	runID, err := uuid.Parse(p.RunID)
+	if err != nil {
+		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		w.Metrics.IncWorkerJob("tagger_backfill", "error")
+		return err
+	}
+	if err := w.TaggerBackfillExec.RunTaggerBackfill(ctx, job.collectionID, runID, p.BatchSize); err != nil {
+		w.failJob(ctx, job.id, job.leaseToken, err.Error())
+		w.Metrics.IncWorkerJob("tagger_backfill", "error")
+		return err
+	}
+	_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+	w.Metrics.IncWorkerJob("tagger_backfill", "ok")
+	return nil
+}
+
 // processTagJob executes a declarative derived.* classifier (Choice/Noul) via an authorized Judge
-// and stores provenance strictly inside records.derived[name] without mutating authoritative source fields.
+// and stores provenance strictly inside records.derived[name] without mutating authoritative source fields
+// or overwriting manual judgments (source == 'manual').
 func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error) {
 	failed := false
 	defer func() {
@@ -1268,6 +1305,22 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
 		return err
 	}
+	var meta struct {
+		BackfillRunID string `json:"backfill_run_id"`
+	}
+	_ = json.Unmarshal(job.payloadRaw, &meta)
+	var backfillID *uuid.UUID
+	if meta.BackfillRunID != "" {
+		if parsed, perr := uuid.Parse(meta.BackfillRunID); perr == nil {
+			backfillID = &parsed
+		}
+	}
+	bumpBackfill := func(col string) {
+		if backfillID == nil {
+			return
+		}
+		_, _ = w.Store.Pool.Exec(ctx, fmt.Sprintf(`UPDATE public.tagger_backfill_runs SET %s = %s + 1 WHERE id = $1`, col, col), *backfillID)
+	}
 	var egressAllowed bool
 	if err := w.Store.Pool.QueryRow(ctx, `SELECT egress_allowed FROM collections WHERE id = $1`, job.collectionID).Scan(&egressAllowed); err != nil {
 		return err
@@ -1275,17 +1328,20 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 	j := w.Judges[tg.Provider]
 	if j == nil {
 		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("unknown tagger provider %q", tg.Provider))
+		bumpBackfill("records_failed")
 		failed = true
 		return nil
 	}
 	if j.RequiresEgress() && !egressAllowed {
 		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("provider %q blocked by egress_allowed=false", tg.Provider))
+		bumpBackfill("records_failed")
 		failed = true
 		return nil
 	}
 	cls, ok := j.(judge.Classifier)
 	if !ok {
 		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("provider %q does not implement Classifier", tg.Provider))
+		bumpBackfill("records_failed")
 		failed = true
 		return nil
 	}
@@ -1294,12 +1350,21 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 	var title, body *string
 	var deleted bool
 	var recVer int64
-	if err := w.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT title, body, deleted, version FROM %s WHERE id = $1`, recTable), *job.recordID).
-		Scan(&title, &body, &deleted, &recVer); err != nil {
+	var existingSource string
+	if err := w.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT title, body, deleted, version, COALESCE(derived->$2->>'source', 'auto')
+		FROM %s WHERE id = $1`, recTable), *job.recordID, tg.Name).
+		Scan(&title, &body, &deleted, &recVer, &existingSource); err != nil {
 		return err
 	}
 	if deleted {
 		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		return nil
+	}
+	// Preserve manual human judgments without wasting model inference.
+	if existingSource == "manual" {
+		_, _ = w.Store.Pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken)
+		bumpBackfill("records_skipped_manual")
 		return nil
 	}
 	txt := ""
@@ -1312,6 +1377,7 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 	res, err := cls.Classify(ctx, judge.ClassifyRequest{Text: txt, Question: tg.Question, Options: tg.Options})
 	if err != nil {
 		w.failJob(ctx, job.id, job.leaseToken, err.Error())
+		bumpBackfill("records_failed")
 		return err
 	}
 
@@ -1322,6 +1388,7 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 			"model_rev":      res.ModelRev,
 			"rubric_rev":     tg.RubricRev,
 			"source_version": recVer,
+			"source":         "auto",
 		},
 	})
 	pubTx, err := w.Store.Pool.Begin(ctx)
@@ -1343,14 +1410,26 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 	}
 	var colName, extID string
 	var writeSeq int64
-	if err := pubTx.QueryRow(ctx, fmt.Sprintf(`
+	updateErr := pubTx.QueryRow(ctx, fmt.Sprintf(`
 		UPDATE %s r
 		SET derived = derived || $2::jsonb, updated_at = now()
 		FROM collections c
 		WHERE r.id = $1 AND c.id = r.collection_id
-		RETURNING c.name, r.external_id, r.write_seq`, recTable), *job.recordID, derivedEntry).
-		Scan(&colName, &extID, &writeSeq); err != nil {
-		return err
+		  AND COALESCE(r.derived->$3->>'source', 'auto') <> 'manual'
+		RETURNING c.name, r.external_id, r.write_seq`, recTable), *job.recordID, derivedEntry, tg.Name).
+		Scan(&colName, &extID, &writeSeq)
+	if errors.Is(updateErr, pgx.ErrNoRows) {
+		// Race guard: manual override landed while model call was in flight -> preserve it!
+		if _, err := pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken); err != nil {
+			return err
+		}
+		if backfillID != nil {
+			_, _ = pubTx.Exec(ctx, `UPDATE public.tagger_backfill_runs SET records_skipped_manual = records_skipped_manual + 1 WHERE id = $1`, *backfillID)
+		}
+		return pubTx.Commit(ctx)
+	}
+	if updateErr != nil {
+		return updateErr
 	}
 	if _, err := db.AppendChangeEventTx(ctx, pubTx, db.ChangeEvent{
 		CollectionID:   job.collectionID,
@@ -1362,6 +1441,9 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 		RubricRev:      tg.RubricRev,
 	}); err != nil {
 		return fmt.Errorf("append derived_updated change event: %w", err)
+	}
+	if backfillID != nil {
+		_, _ = pubTx.Exec(ctx, `UPDATE public.tagger_backfill_runs SET records_completed = records_completed + 1 WHERE id = $1`, *backfillID)
 	}
 	if _, err := pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken); err != nil {
 		return err

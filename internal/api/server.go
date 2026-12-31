@@ -27,6 +27,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
+	"github.com/shedrachokonofua/delphi/internal/tagger"
 	"github.com/shedrachokonofua/delphi/internal/telemetry"
 	"github.com/shedrachokonofua/delphi/internal/ui"
 )
@@ -156,6 +157,7 @@ type Server struct {
 	Analytics   *analytics.Service
 	Changes     *changes.Service
 	Graph       *graph.Service
+	Tagger      *tagger.Service
 	Recommend   *recommend.Engine
 	Rank        *rank.Engine
 	SQL         *sqlquery.Executor
@@ -184,6 +186,9 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 	}
 	if s.Graph == nil && s.Store != nil {
 		s.Graph = graph.NewService(s.Store)
+	}
+	if s.Tagger == nil && s.Store != nil {
+		s.Tagger = tagger.NewService(s.Store)
 	}
 	if s.batchSem == nil {
 		n := s.BatchConc

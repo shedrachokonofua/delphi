@@ -27,6 +27,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
 	"github.com/shedrachokonofua/delphi/internal/sqlquery"
+	"github.com/shedrachokonofua/delphi/internal/tagger"
 )
 
 // --- Context Assembly DTOs ---
@@ -1968,6 +1969,221 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		}
 		return &struct{ Body graph.SubgraphResult }{Body: *res}, nil
 	})
+
+	// 17. Tagger Backfill Lifecycle, Stale Detection, Cancellation & Manual Override Protection
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "detectStaleTaggers",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/taggers/stale",
+		Summary:     "Detect stale auto-tagger classifications",
+		Description: "Inspect live records for missing or stale derived.* entries (rubric_rev, model_rev, source_version) while preserving manual judgments.",
+		Tags:        []string{"Taggers"},
+	}, func(ctx context.Context, in *struct {
+		Col  string                    `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body DetectStaleTaggersRequest `json:"body"`
+	}) (*struct{ Body tagger.StaleReport }, error) {
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		var userFilter *filter.Node
+		if in.Body.Where != nil {
+			userFilter, err = convertFilterNode(in.Body.Where)
+			if err != nil {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+		}
+		svc := s.Tagger
+		if svc == nil {
+			svc = tagger.NewService(s.Store)
+		}
+		rep, err := svc.DetectStale(ctx, col, dec.MandatoryFilter, userFilter, in.Body.Taggers, in.Body.ExpectedModelRevs, in.Body.Limit)
+		if err != nil {
+			if errors.Is(err, tagger.ErrBadRequest) || errors.Is(err, filter.ErrInvalidFilter) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body tagger.StaleReport }{Body: *rep}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "startTaggerBackfill",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/taggers/backfills",
+		Summary:     "Start selective tagger backfill",
+		Description: "Reclassify matching/stale records when a rubric or model changes. Preserves manual judgments (source='manual'), supports cancellation, and emits rubric_invalidated events.",
+		Tags:        []string{"Taggers"},
+	}, func(ctx context.Context, in *struct {
+		Col  string                     `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body StartTaggerBackfillRequest `json:"body"`
+	}) (*struct{ Body TaggerBackfillRunDTO }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		if err != nil {
+			return nil, err
+		}
+		var userFilter *filter.Node
+		if in.Body.Where != nil {
+			userFilter, err = convertFilterNode(in.Body.Where)
+			if err != nil {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+		}
+		svc := s.Tagger
+		if svc == nil {
+			svc = tagger.NewService(s.Store)
+		}
+		run, err := svc.StartBackfill(ctx, col, tagger.StartRequest{
+			Taggers:           in.Body.Taggers,
+			Filter:            userFilter,
+			StaleOnly:         in.Body.StaleOnly,
+			ExpectedModelRevs: in.Body.ExpectedModelRevs,
+			BatchSize:         in.Body.BatchSize,
+			Sync:              in.Body.Sync,
+		})
+		if err != nil {
+			if errors.Is(err, tagger.ErrBadRequest) || errors.Is(err, filter.ErrInvalidFilter) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body TaggerBackfillRunDTO }{Body: toTaggerBackfillRunDTO(run)}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "listTaggerBackfills",
+		Method:      http.MethodGet,
+		Path:        "/v1/collections/{col}/taggers/backfills",
+		Summary:     "List tagger backfill runs",
+		Description: "List recent selective tagger backfill runs and live counters for a collection.",
+		Tags:        []string{"Taggers"},
+	}, func(ctx context.Context, in *struct {
+		Col   string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Limit int    `query:"limit" minimum:"1" maximum:"100" required:"false"`
+	}) (*struct{ Body ListTaggerBackfillsResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		if err != nil {
+			return nil, err
+		}
+		svc := s.Tagger
+		if svc == nil {
+			svc = tagger.NewService(s.Store)
+		}
+		runs, err := svc.ListRuns(ctx, col, in.Limit)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		out := make([]TaggerBackfillRunDTO, 0, len(runs))
+		for i := range runs {
+			out = append(out, toTaggerBackfillRunDTO(&runs[i]))
+		}
+		return &struct{ Body ListTaggerBackfillsResult }{Body: ListTaggerBackfillsResult{Runs: out}}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "getTaggerBackfill",
+		Method:      http.MethodGet,
+		Path:        "/v1/collections/{col}/taggers/backfills/{run_id}",
+		Summary:     "Get tagger backfill run",
+		Description: "Fetch live checkpoint progress and counters for one tagger backfill run.",
+		Tags:        []string{"Taggers"},
+	}, func(ctx context.Context, in *struct {
+		Col   string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		RunID string `path:"run_id"`
+	}) (*struct{ Body TaggerBackfillRunDTO }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		if err != nil {
+			return nil, err
+		}
+		rid, err := uuid.Parse(in.RunID)
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity("invalid run_id UUID")
+		}
+		svc := s.Tagger
+		if svc == nil {
+			svc = tagger.NewService(s.Store)
+		}
+		run, err := svc.GetRun(ctx, col, rid)
+		if errors.Is(err, tagger.ErrRunNotFound) {
+			return nil, huma.Error404NotFound("tagger backfill run not found")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body TaggerBackfillRunDTO }{Body: toTaggerBackfillRunDTO(run)}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "cancelTaggerBackfill",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/taggers/backfills/{run_id}/cancel",
+		Summary:     "Cancel tagger backfill run",
+		Description: "Request cancellation of a pending or running tagger backfill run.",
+		Tags:        []string{"Taggers"},
+	}, func(ctx context.Context, in *struct {
+		Col   string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		RunID string `path:"run_id"`
+	}) (*struct{ Body TaggerBackfillRunDTO }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		if err != nil {
+			return nil, err
+		}
+		rid, err := uuid.Parse(in.RunID)
+		if err != nil {
+			return nil, huma.Error422UnprocessableEntity("invalid run_id UUID")
+		}
+		svc := s.Tagger
+		if svc == nil {
+			svc = tagger.NewService(s.Store)
+		}
+		run, err := svc.CancelBackfill(ctx, col, rid)
+		if errors.Is(err, tagger.ErrRunNotFound) {
+			return nil, huma.Error404NotFound("tagger backfill run not found")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body TaggerBackfillRunDTO }{Body: toTaggerBackfillRunDTO(run)}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "setManualDerivedOverride",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/derived/override",
+		Summary:     "Set manual derived classification override",
+		Description: "Record a manual classification override at derived[key] with source='manual' so future auto-taggers and rubric backfills preserve it.",
+		Tags:        []string{"Taggers"},
+	}, func(ctx context.Context, in *struct {
+		Col  string                       `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body ManualDerivedOverrideRequest `json:"body"`
+	}) (*struct{ Body ManualDerivedOverrideResult }, error) {
+		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		if err != nil {
+			return nil, err
+		}
+		svc := s.Tagger
+		if svc == nil {
+			svc = tagger.NewService(s.Store)
+		}
+		if err := svc.SetManualDerived(ctx, col, in.Body.ExternalID, in.Body.Key, in.Body.Label, in.Body.Note); err != nil {
+			if errors.Is(err, tagger.ErrBadRequest) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+			if errors.Is(err, tagger.ErrNotFound) {
+				return nil, huma.Error404NotFound(err.Error())
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body ManualDerivedOverrideResult }{
+			Body: ManualDerivedOverrideResult{
+				Collection: col.Name,
+				ExternalID: in.Body.ExternalID,
+				Key:        in.Body.Key,
+				Source:     "manual",
+				Saved:      true,
+			},
+		}, nil
+	})
 }
 
 func (s *Server) graphAuthorizedCollections(ctx context.Context) (map[int]graph.AuthorizedCollection, error) {
@@ -1993,6 +2209,87 @@ func mapGraphErr(err error) error {
 		return huma.Error404NotFound(err.Error())
 	default:
 		return huma.Error500InternalServerError(err.Error())
+	}
+}
+
+// --- Tagger Backfill & Manual Override DTOs (OpenAPI 3.0.3-safe) ---
+
+type TaggerBackfillRunDTO struct {
+	RunID                string     `json:"run_id"`
+	Collection           string     `json:"collection"`
+	Taggers              []string   `json:"taggers" nullable:"false"`
+	StaleOnly            bool       `json:"stale_only"`
+	Status               string     `json:"status" enum:"pending,running,completed,failed,cancelled"`
+	CancelRequested      bool       `json:"cancel_requested"`
+	LastRecordID         string     `json:"last_record_id"`
+	RecordsEligible      string     `json:"records_eligible"`
+	RecordsScanned       string     `json:"records_scanned"`
+	RecordsEnqueued      string     `json:"records_enqueued"`
+	RecordsSkippedManual string     `json:"records_skipped_manual"`
+	RecordsCompleted     string     `json:"records_completed"`
+	RecordsFailed        string     `json:"records_failed"`
+	Error                string     `json:"error,omitempty"`
+	CreatedAt            time.Time  `json:"created_at"`
+	CompletedAt          *time.Time `json:"completed_at,omitempty"`
+}
+
+type ListTaggerBackfillsResult struct {
+	Runs []TaggerBackfillRunDTO `json:"runs" nullable:"false"`
+}
+
+type StartTaggerBackfillRequest struct {
+	Taggers           []string          `json:"taggers,omitempty" maxItems:"32"`
+	Where             *FilterNode       `json:"where,omitempty"`
+	StaleOnly         *bool             `json:"stale_only,omitempty"`
+	ExpectedModelRevs map[string]string `json:"expected_model_revs,omitempty"`
+	BatchSize         int               `json:"batch_size,omitempty" minimum:"10" maximum:"1000" required:"false"`
+	Sync              bool              `json:"sync,omitempty" required:"false"`
+}
+
+type DetectStaleTaggersRequest struct {
+	Taggers           []string          `json:"taggers,omitempty" maxItems:"32"`
+	Where             *FilterNode       `json:"where,omitempty"`
+	ExpectedModelRevs map[string]string `json:"expected_model_revs,omitempty"`
+	Limit             int               `json:"limit,omitempty" minimum:"1" maximum:"1000" required:"false"`
+}
+
+type ManualDerivedOverrideRequest struct {
+	ExternalID string `json:"external_id" minLength:"1"`
+	Key        string `json:"key" minLength:"1" maxLength:"64"`
+	Label      string `json:"label" minLength:"1" maxLength:"256"`
+	Note       string `json:"note,omitempty" maxLength:"512"`
+}
+
+type ManualDerivedOverrideResult struct {
+	Collection string `json:"collection"`
+	ExternalID string `json:"external_id"`
+	Key        string `json:"key"`
+	Source     string `json:"source"`
+	Saved      bool   `json:"saved"`
+}
+
+func toTaggerBackfillRunDTO(r *tagger.BackfillRun) TaggerBackfillRunDTO {
+	tgs := r.Taggers
+	if tgs == nil {
+		tgs = []string{}
+	}
+	return TaggerBackfillRunDTO{
+		RunID:                r.ID.String(),
+		Collection:           r.Collection,
+		Taggers:              tgs,
+		StaleOnly:            r.StaleOnly,
+		Status:               r.Status,
+		CancelRequested:      r.CancelRequested,
+		LastRecordID:         strconv.FormatInt(r.LastRecordID, 10),
+		RecordsEligible:      strconv.FormatInt(r.RecordsEligible, 10),
+		RecordsScanned:       strconv.FormatInt(r.RecordsScanned, 10),
+		RecordsEnqueued:      strconv.FormatInt(r.RecordsEnqueued, 10),
+		RecordsSkippedManual: strconv.FormatInt(r.RecordsSkippedManual, 10),
+		RecordsCompleted:     strconv.FormatInt(r.RecordsCompleted, 10),
+		RecordsFailed:        strconv.FormatInt(r.RecordsFailed, 10),
+		Error:                r.Error,
+		CreatedAt:            r.CreatedAt,
+		CompletedAt:          r.CompletedAt,
 	}
 }
 

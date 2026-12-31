@@ -1,0 +1,700 @@
+package tagger
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/filter"
+)
+
+var (
+	ErrBadRequest  = errors.New("bad tagger backfill request")
+	ErrRunNotFound = errors.New("tagger backfill run not found")
+	ErrNotFound    = errors.New("record not found")
+)
+
+const (
+	DefaultBatchSize = 200
+	MinBatchSize     = 10
+	MaxBatchSize     = 1000
+)
+
+// BackfillRun tracks progress, cancellation, and manual-override skips for one selective reclassification run.
+type BackfillRun struct {
+	ID                   uuid.UUID `json:"run_id"`
+	Collection           string    `json:"collection"`
+	Taggers              []string  `json:"taggers"`
+	StaleOnly            bool      `json:"stale_only"`
+	Status               string    `json:"status"`
+	CancelRequested      bool      `json:"cancel_requested"`
+	LastRecordID         int64     `json:"last_record_id"`
+	RecordsEligible      int64     `json:"records_eligible"`
+	RecordsScanned       int64     `json:"records_scanned"`
+	RecordsEnqueued      int64     `json:"records_enqueued"`
+	RecordsSkippedManual int64     `json:"records_skipped_manual"`
+	RecordsCompleted     int64     `json:"records_completed"`
+	RecordsFailed        int64     `json:"records_failed"`
+	Error                string    `json:"error,omitempty"`
+	CreatedAt            time.Time `json:"created_at"`
+	CompletedAt          *time.Time `json:"completed_at,omitempty"`
+}
+
+// StartRequest configures a selective tagger backfill run.
+type StartRequest struct {
+	Taggers           []string          `json:"taggers,omitempty"`
+	Filter            *filter.Node      `json:"-"`
+	StaleOnly         *bool             `json:"stale_only,omitempty"`
+	ExpectedModelRevs map[string]string `json:"expected_model_revs,omitempty"`
+	BatchSize         int               `json:"batch_size,omitempty"`
+	Sync              bool              `json:"sync,omitempty"`
+}
+
+// StaleRecordItem describes one record whose derived classification is missing or outdated.
+type StaleRecordItem struct {
+	ExternalID     string `json:"external_id"`
+	RecordVersion  string `json:"record_version"`
+	Tagger         string `json:"tagger"`
+	Reason         string `json:"reason"`
+	CurrentRubric  string `json:"current_rubric,omitempty"`
+	ExpectedRubric string `json:"expected_rubric"`
+	CurrentModel   string `json:"current_model,omitempty"`
+	ExpectedModel  string `json:"expected_model,omitempty"`
+}
+
+// StaleReport discloses detected stale classifications alongside honest coverage counts.
+type StaleReport struct {
+	Collection string              `json:"collection"`
+	Items      []StaleRecordItem   `json:"items" nullable:"false"`
+	Coverage   db.SemanticCoverage `json:"coverage"`
+}
+
+// Service manages stale-result detection, selective backfill lifecycles, cancellation, and manual overrides.
+type Service struct {
+	Store *db.Store
+}
+
+func NewService(store *db.Store) *Service {
+	return &Service{Store: store}
+}
+
+// IsEntryStale reports whether a record's derived[tg.Name] entry requires reclassification.
+// Manual human overrides (source == "manual") are NEVER considered stale and are never overwritten.
+func IsEntryStale(entry map[string]any, tg db.AutoTaggerConfig, recVersion int64, expectedModelRev string) (bool, string) {
+	if entry == nil {
+		return true, "missing"
+	}
+	if src, _ := entry["source"].(string); src == "manual" {
+		return false, "manual_preserved"
+	}
+	if curRubric, _ := entry["rubric_rev"].(string); curRubric != tg.RubricRev {
+		return true, "rubric_rev_mismatch"
+	}
+	if sv, ok := asInt64(entry["source_version"]); !ok || sv < recVersion {
+		return true, "source_version_stale"
+	}
+	if expectedModelRev != "" {
+		if curModel, _ := entry["model_rev"].(string); curModel != expectedModelRev {
+			return true, "model_rev_mismatch"
+		}
+	}
+	return false, "fresh"
+}
+
+func asInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	case float64:
+		return int64(x), true
+	case json.Number:
+		n, err := x.Int64()
+		return n, err == nil
+	case string:
+		n, err := strconv.ParseInt(x, 10, 64)
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func resolveTaggers(configured []db.AutoTaggerConfig, requested []string) ([]db.AutoTaggerConfig, []string, error) {
+	if len(configured) == 0 {
+		return nil, nil, fmt.Errorf("%w: collection has no configured auto_taggers", ErrBadRequest)
+	}
+	byName := make(map[string]db.AutoTaggerConfig, len(configured))
+	for _, tg := range configured {
+		if strings.TrimSpace(tg.Name) != "" {
+			byName[tg.Name] = tg
+		}
+	}
+	var names []string
+	if len(requested) == 0 {
+		for name := range byName {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+	} else {
+		seen := map[string]bool{}
+		for _, r := range requested {
+			r = strings.TrimSpace(r)
+			if r == "" {
+				continue
+			}
+			if _, ok := byName[r]; !ok {
+				return nil, nil, fmt.Errorf("%w: unknown tagger %q", ErrBadRequest, r)
+			}
+			if !seen[r] {
+				seen[r] = true
+				names = append(names, r)
+			}
+		}
+		sort.Strings(names)
+	}
+	if len(names) == 0 {
+		return nil, nil, fmt.Errorf("%w: no valid taggers selected", ErrBadRequest)
+	}
+	selected := make([]db.AutoTaggerConfig, len(names))
+	for i, n := range names {
+		selected[i] = byName[n]
+	}
+	return selected, names, nil
+}
+
+// DetectStale scans live authorized records and reports stale derived classifications with honest coverage.
+func (s *Service) DetectStale(ctx context.Context, col *db.Collection, mandatory, userFilter *filter.Node, taggerNames []string, expectedModelRevs map[string]string, limit int) (*StaleReport, error) {
+	configured, err := s.Store.GetAutoTaggers(ctx, col.ID)
+	if err != nil {
+		return nil, err
+	}
+	selected, _, err := resolveTaggers(configured, taggerNames)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	combined := filter.Intersect(mandatory, userFilter)
+	compiled, err := filter.CompilePredicateOnly(col, combined, "r", "r", 1)
+	if err != nil {
+		return nil, err
+	}
+
+	var totalEligible int64
+	if err := s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT count(*) FROM %s r WHERE NOT r.deleted%s`, col.RecordsTable(), compiled.SQL),
+		compiled.Args...,
+	).Scan(&totalEligible); err != nil {
+		return nil, err
+	}
+
+	args := append([]any(nil), compiled.Args...)
+	args = append(args, limit)
+	rows, err := s.Store.Pool.Query(ctx, fmt.Sprintf(`
+		SELECT r.external_id, r.version, r.derived
+		FROM %s r
+		WHERE NOT r.deleted%s
+		ORDER BY r.id ASC
+		LIMIT $%d`, col.RecordsTable(), compiled.SQL, len(args)),
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]StaleRecordItem, 0)
+	var scanned int64
+	for rows.Next() {
+		var ext string
+		var ver int64
+		var derivedRaw []byte
+		if err := rows.Scan(&ext, &ver, &derivedRaw); err != nil {
+			return nil, err
+		}
+		scanned++
+		var derived map[string]map[string]any
+		if len(derivedRaw) > 0 {
+			_ = json.Unmarshal(derivedRaw, &derived)
+		}
+		for _, tg := range selected {
+			var entry map[string]any
+			if derived != nil {
+				entry = derived[tg.Name]
+			}
+			expMod := expectedModelRevs[tg.Name]
+			stale, reason := IsEntryStale(entry, tg, ver, expMod)
+			if !stale {
+				continue
+			}
+			curRub, _ := entry["rubric_rev"].(string)
+			curMod, _ := entry["model_rev"].(string)
+			items = append(items, StaleRecordItem{
+				ExternalID:     ext,
+				RecordVersion:  strconv.FormatInt(ver, 10),
+				Tagger:         tg.Name,
+				Reason:         reason,
+				CurrentRubric:  curRub,
+				ExpectedRubric: tg.RubricRev,
+				CurrentModel:   curMod,
+				ExpectedModel:  expMod,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	cov := db.SemanticCoverage{
+		Eligible:  totalEligible,
+		Processed: scanned,
+		Limit:     limit,
+		Capped:    totalEligible > scanned,
+	}
+	cov.Finalize()
+	return &StaleReport{
+		Collection: col.Name,
+		Items:      items,
+		Coverage:   cov,
+	}, nil
+}
+
+// StartBackfill creates a tracked tagger_backfill_runs record and either runs inline (Sync=true)
+// or enqueues a CAS-leased 'tagger_backfill' worker job.
+func (s *Service) StartBackfill(ctx context.Context, col *db.Collection, req StartRequest) (*BackfillRun, error) {
+	configured, err := s.Store.GetAutoTaggers(ctx, col.ID)
+	if err != nil {
+		return nil, err
+	}
+	_, names, err := resolveTaggers(configured, req.Taggers)
+	if err != nil {
+		return nil, err
+	}
+	staleOnly := true
+	if req.StaleOnly != nil {
+		staleOnly = *req.StaleOnly
+	}
+	batchSize := req.BatchSize
+	if batchSize <= 0 {
+		batchSize = DefaultBatchSize
+	}
+	if batchSize < MinBatchSize {
+		batchSize = MinBatchSize
+	}
+	if batchSize > MaxBatchSize {
+		batchSize = MaxBatchSize
+	}
+	var filterJSON []byte
+	if req.Filter != nil {
+		filterJSON, err = filter.MarshalNodeJSON(req.Filter)
+		if err != nil {
+			return nil, fmt.Errorf("%w: marshal filter: %v", ErrBadRequest, err)
+		}
+	}
+	expRevsJSON := "{}"
+	if len(req.ExpectedModelRevs) > 0 {
+		if b, err := json.Marshal(req.ExpectedModelRevs); err == nil {
+			expRevsJSON = string(b)
+		}
+	}
+
+	runID := uuid.New()
+	if _, err := s.Store.Pool.Exec(ctx, `
+		INSERT INTO public.tagger_backfill_runs (
+			id, collection_id, taggers, filter_json, stale_only, expected_model_revs, status
+		) VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'pending')`,
+		runID, col.ID, names, filterJSON, staleOnly, expRevsJSON,
+	); err != nil {
+		return nil, fmt.Errorf("create tagger_backfill_run: %w", err)
+	}
+
+	if req.Sync {
+		_ = s.RunTaggerBackfill(ctx, col.ID, runID, batchSize)
+		return s.GetRun(ctx, col, runID)
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"run_id":     runID.String(),
+		"batch_size": batchSize,
+	})
+	dedupeKey := fmt.Sprintf("tagger_backfill:%d:%s", col.ID, runID.String())
+	if _, err := s.Store.Pool.Exec(ctx, `
+		INSERT INTO public.jobs (priority, job_kind, dedupe_key, collection_id, payload, status)
+		VALUES (2, 'tagger_backfill', $1, $2, $3::jsonb, 'pending')
+		ON CONFLICT (dedupe_key) DO NOTHING`,
+		dedupeKey, col.ID, payload,
+	); err != nil {
+		return nil, fmt.Errorf("enqueue tagger_backfill job: %w", err)
+	}
+	return s.GetRun(ctx, col, runID)
+}
+
+// RunTaggerBackfill executes a selective, keyset-checkpointed, cancellable backfill run.
+// Manual judgments (source == 'manual') are never enqueued and increment records_skipped_manual.
+func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.UUID, batchSize int) error {
+	if batchSize <= 0 {
+		batchSize = DefaultBatchSize
+	}
+	if batchSize > MaxBatchSize {
+		batchSize = MaxBatchSize
+	}
+	failRun := func(runErr error) error {
+		msg := runErr.Error()
+		if len(msg) > 1024 {
+			msg = msg[:1024]
+		}
+		_, _ = s.Store.Pool.Exec(context.WithoutCancel(ctx), `
+			UPDATE public.tagger_backfill_runs
+			SET status = 'failed', error = $2, completed_at = now()
+			WHERE id = $1 AND status <> 'cancelled'`,
+			runID, msg,
+		)
+		return runErr
+	}
+
+	col, err := s.Store.GetCollectionByID(ctx, colID)
+	if err != nil {
+		return failRun(fmt.Errorf("load collection %d: %w", colID, err))
+	}
+	configured, err := s.Store.GetAutoTaggers(ctx, colID)
+	if err != nil {
+		return failRun(err)
+	}
+
+	var taggerNames []string
+	var filterRaw, expRevsRaw []byte
+	var staleOnly, cancelReq bool
+	var lastID int64
+	if err := s.Store.Pool.QueryRow(ctx, `
+		UPDATE public.tagger_backfill_runs
+		SET status = CASE WHEN cancel_requested THEN 'cancelled' ELSE 'running' END,
+		    completed_at = CASE WHEN cancel_requested THEN now() ELSE completed_at END,
+		    error = ''
+		WHERE id = $1 AND collection_id = $2
+		RETURNING taggers, filter_json, stale_only, expected_model_revs, cancel_requested, last_record_id`,
+		runID, col.ID,
+	).Scan(&taggerNames, &filterRaw, &staleOnly, &expRevsRaw, &cancelReq, &lastID); err != nil {
+		return failRun(fmt.Errorf("mark tagger backfill running: %w", err))
+	}
+	if cancelReq {
+		return nil
+	}
+
+	selected, _, err := resolveTaggers(configured, taggerNames)
+	if err != nil {
+		return failRun(err)
+	}
+	var userFilter *filter.Node
+	if len(filterRaw) > 0 && string(filterRaw) != "null" {
+		userFilter, err = filter.UnmarshalNodeJSON(filterRaw)
+		if err != nil {
+			return failRun(fmt.Errorf("decode backfill filter_json: %w", err))
+		}
+	}
+	expRevs := map[string]string{}
+	if len(expRevsRaw) > 0 {
+		_ = json.Unmarshal(expRevsRaw, &expRevs)
+	}
+	compiled, err := filter.CompilePredicateOnly(col, userFilter, "r", "r", 3)
+	if err != nil {
+		return failRun(err)
+	}
+
+	// Snapshot initial eligible count once for progress reporting.
+	cntCompiled, err := filter.CompilePredicateOnly(col, userFilter, "r", "r", 1)
+	if err != nil {
+		return failRun(err)
+	}
+	var eligible int64
+	_ = s.Store.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s r WHERE NOT r.deleted%s`, col.RecordsTable(), cntCompiled.SQL), cntCompiled.Args...).Scan(&eligible)
+	_, _ = s.Store.Pool.Exec(ctx, `UPDATE public.tagger_backfill_runs SET records_eligible = $2 WHERE id = $1`, runID, eligible)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return failRun(err)
+		}
+		var shouldCancel bool
+		if err := s.Store.Pool.QueryRow(ctx, `SELECT cancel_requested FROM public.tagger_backfill_runs WHERE id = $1`, runID).Scan(&shouldCancel); err != nil {
+			return failRun(err)
+		}
+		if shouldCancel {
+			_, _ = s.Store.Pool.Exec(ctx, `
+				UPDATE public.tagger_backfill_runs SET status = 'cancelled', completed_at = now() WHERE id = $1`, runID)
+			return nil
+		}
+
+		tx, err := s.Store.Pool.Begin(ctx)
+		if err != nil {
+			return failRun(err)
+		}
+		args := append([]any{lastID, batchSize}, compiled.Args...)
+		rows, err := tx.Query(ctx, fmt.Sprintf(`
+			SELECT r.id, r.external_id, r.epoch_seq, r.version, r.write_seq, r.derived
+			FROM %s r
+			WHERE r.id > $1 AND NOT r.deleted%s
+			ORDER BY r.id ASC
+			LIMIT $2`, col.RecordsTable(), compiled.SQL), args...)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return failRun(err)
+		}
+		type recRow struct {
+			id       int64
+			extID    string
+			epochSeq int64
+			version  int64
+			writeSeq int64
+			derived  map[string]map[string]any
+		}
+		batch := make([]recRow, 0, batchSize)
+		for rows.Next() {
+			var rr recRow
+			var dRaw []byte
+			if err := rows.Scan(&rr.id, &rr.extID, &rr.epochSeq, &rr.version, &rr.writeSeq, &dRaw); err != nil {
+				rows.Close()
+				_ = tx.Rollback(ctx)
+				return failRun(err)
+			}
+			if len(dRaw) > 0 {
+				_ = json.Unmarshal(dRaw, &rr.derived)
+			}
+			batch = append(batch, rr)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			_ = tx.Rollback(ctx)
+			return failRun(err)
+		}
+		if len(batch) == 0 {
+			_ = tx.Commit(ctx)
+			break
+		}
+
+		var scanned, enqueued, skippedManual int64
+		for _, rr := range batch {
+			scanned++
+			lastID = rr.id
+			for _, tg := range selected {
+				var entry map[string]any
+				if rr.derived != nil {
+					entry = rr.derived[tg.Name]
+				}
+				if src, _ := entry["source"].(string); src == "manual" {
+					skippedManual++
+					continue
+				}
+				if staleOnly {
+					stale, _ := IsEntryStale(entry, tg, rr.version, expRevs[tg.Name])
+					if !stale {
+						continue
+					}
+				}
+				tPayload, _ := json.Marshal(struct {
+					db.AutoTaggerConfig
+					BackfillRunID string `json:"backfill_run_id"`
+				}{
+					AutoTaggerConfig: tg,
+					BackfillRunID:    runID.String(),
+				})
+				tKey := fmt.Sprintf("tag:%s:c%d:r%d", tg.Name, col.ID, rr.id)
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO public.jobs (priority, job_kind, dedupe_key, collection_id, generation_id, record_id, epoch_seq, record_version, payload, status, lease_token, lease_until, attempts, last_error, available_at)
+					VALUES (2, 'tag', $1, $2, NULL, $3, $4, $5, $6::jsonb, 'pending', NULL, NULL, 0, '', now())
+					ON CONFLICT (dedupe_key) DO UPDATE SET
+						epoch_seq = EXCLUDED.epoch_seq,
+						record_version = EXCLUDED.record_version,
+						payload = EXCLUDED.payload,
+						status = 'pending',
+						lease_token = NULL,
+						lease_until = NULL,
+						attempts = 0,
+						last_error = '',
+						available_at = now()`,
+					tKey, col.ID, rr.id, rr.epochSeq, rr.version, tPayload,
+				); err != nil {
+					_ = tx.Rollback(ctx)
+					return failRun(err)
+				}
+				if _, err := db.AppendChangeEventTx(ctx, tx, db.ChangeEvent{
+					CollectionID:   col.ID,
+					ExternalID:     rr.extID,
+					EventKind:      db.ChangeEventRubricInvalidated,
+					RecordVersion:  rr.version,
+					RecordWriteSeq: rr.writeSeq,
+					DerivedKey:     tg.Name,
+					RubricRev:      tg.RubricRev,
+				}); err != nil {
+					_ = tx.Rollback(ctx)
+					return failRun(err)
+				}
+				enqueued++
+			}
+		}
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE public.tagger_backfill_runs
+			SET last_record_id = $2,
+			    records_scanned = records_scanned + $3,
+			    records_enqueued = records_enqueued + $4,
+			    records_skipped_manual = records_skipped_manual + $5
+			WHERE id = $1`,
+			runID, lastID, scanned, enqueued, skippedManual,
+		); err != nil {
+			_ = tx.Rollback(ctx)
+			return failRun(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return failRun(err)
+		}
+	}
+
+	_, err = s.Store.Pool.Exec(ctx, `
+		UPDATE public.tagger_backfill_runs
+		SET status = CASE WHEN cancel_requested THEN 'cancelled' ELSE 'completed' END,
+		    completed_at = now()
+		WHERE id = $1`, runID)
+	return err
+}
+
+// CancelBackfill marks a pending or running backfill run for cancellation.
+func (s *Service) CancelBackfill(ctx context.Context, col *db.Collection, runID uuid.UUID) (*BackfillRun, error) {
+	tag, err := s.Store.Pool.Exec(ctx, `
+		UPDATE public.tagger_backfill_runs
+		SET cancel_requested = true,
+		    status = CASE WHEN status = 'pending' THEN 'cancelled' ELSE status END,
+		    completed_at = CASE WHEN status = 'pending' THEN now() ELSE completed_at END
+		WHERE id = $1 AND collection_id = $2 AND status IN ('pending', 'running')`,
+		runID, col.ID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		// Verify existence before returning current terminal run state.
+		return s.GetRun(ctx, col, runID)
+	}
+	return s.GetRun(ctx, col, runID)
+}
+
+// SetManualDerived records a human-verified override at records.derived[key] with source="manual",
+// protecting it permanently from future auto-taggers and rubric backfills.
+func (s *Service) SetManualDerived(ctx context.Context, col *db.Collection, externalID, key, label, note string) error {
+	key = strings.TrimSpace(key)
+	label = strings.TrimSpace(label)
+	if key == "" || label == "" {
+		return fmt.Errorf("%w: derived key and label are required", ErrBadRequest)
+	}
+	tx, err := s.Store.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	payload, _ := json.Marshal(map[string]any{
+		key: map[string]any{
+			"label":      label,
+			"confidence": 1.0,
+			"source":     "manual",
+			"note":       note,
+			"updated_at": time.Now().UTC().Format(time.RFC3339),
+		},
+	})
+	var recVer, writeSeq int64
+	err = tx.QueryRow(ctx, fmt.Sprintf(`
+		UPDATE %s
+		SET derived = derived || $2::jsonb, updated_at = now()
+		WHERE external_id = $1 AND NOT deleted
+		RETURNING version, write_seq`, col.RecordsTable()),
+		externalID, payload,
+	).Scan(&recVer, &writeSeq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := db.AppendChangeEventTx(ctx, tx, db.ChangeEvent{
+		CollectionID:   col.ID,
+		ExternalID:     externalID,
+		EventKind:      db.ChangeEventDerivedUpdated,
+		RecordVersion:  recVer,
+		RecordWriteSeq: writeSeq,
+		DerivedKey:     key,
+		RubricRev:      "manual",
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Service) GetRun(ctx context.Context, col *db.Collection, runID uuid.UUID) (*BackfillRun, error) {
+	var r BackfillRun
+	r.Collection = col.Name
+	err := s.Store.Pool.QueryRow(ctx, `
+		SELECT id, taggers, stale_only, status, cancel_requested, last_record_id,
+		       records_eligible, records_scanned, records_enqueued, records_skipped_manual,
+		       records_completed, records_failed, error, created_at, completed_at
+		FROM public.tagger_backfill_runs
+		WHERE id = $1 AND collection_id = $2`,
+		runID, col.ID,
+	).Scan(&r.ID, &r.Taggers, &r.StaleOnly, &r.Status, &r.CancelRequested, &r.LastRecordID,
+		&r.RecordsEligible, &r.RecordsScanned, &r.RecordsEnqueued, &r.RecordsSkippedManual,
+		&r.RecordsCompleted, &r.RecordsFailed, &r.Error, &r.CreatedAt, &r.CompletedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrRunNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if r.Taggers == nil {
+		r.Taggers = []string{}
+	}
+	return &r, nil
+}
+
+func (s *Service) ListRuns(ctx context.Context, col *db.Collection, limit int) ([]BackfillRun, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := s.Store.Pool.Query(ctx, `
+		SELECT id, taggers, stale_only, status, cancel_requested, last_record_id,
+		       records_eligible, records_scanned, records_enqueued, records_skipped_manual,
+		       records_completed, records_failed, error, created_at, completed_at
+		FROM public.tagger_backfill_runs
+		WHERE collection_id = $1
+		ORDER BY created_at DESC
+		LIMIT $2`,
+		col.ID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []BackfillRun{}
+	for rows.Next() {
+		var r BackfillRun
+		r.Collection = col.Name
+		if err := rows.Scan(&r.ID, &r.Taggers, &r.StaleOnly, &r.Status, &r.CancelRequested, &r.LastRecordID,
+			&r.RecordsEligible, &r.RecordsScanned, &r.RecordsEnqueued, &r.RecordsSkippedManual,
+			&r.RecordsCompleted, &r.RecordsFailed, &r.Error, &r.CreatedAt, &r.CompletedAt); err != nil {
+			return nil, err
+		}
+		if r.Taggers == nil {
+			r.Taggers = []string{}
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

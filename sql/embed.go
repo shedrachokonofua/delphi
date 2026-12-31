@@ -49,3 +49,6 @@ var Migration0015SQL string
 
 //go:embed 0016_graph_evidence.sql
 var Migration0016SQL string
+
+//go:embed 0017_tagger_backfill.sql
+var Migration0017SQL string
