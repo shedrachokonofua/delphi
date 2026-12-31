@@ -22,6 +22,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/eval"
 	"github.com/shedrachokonofua/delphi/internal/events"
 	"github.com/shedrachokonofua/delphi/internal/fuzzy"
+	"github.com/shedrachokonofua/delphi/internal/graph"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
 	"github.com/shedrachokonofua/delphi/internal/ltr"
@@ -163,6 +164,7 @@ func main() {
 	defer ltrSvc.FlushFeatureLogs()
 	analyticsSvc := analytics.NewService(store)
 	changesSvc := changes.NewService(store)
+	graphSvc := graph.NewService(store)
 
 	eng := search.NewEngine(store, sched, localJudge, decisionJudge, geminiJudge, jevJudge)
 	eng.Metrics = reg
@@ -249,6 +251,7 @@ func main() {
 		Fuzzy:       fuzzyEng,
 		Analytics:   analyticsSvc,
 		Changes:     changesSvc,
+		Graph:       graphSvc,
 		Recommend:   recEng,
 		Rank:        rankEng,
 		SQL:         sqlExec,

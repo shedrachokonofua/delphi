@@ -204,7 +204,7 @@ CREATE TABLE jobs (
 	if err != nil {
 		t.Fatalf("bootstrap fuzzy schema: %v", err)
 	}
-	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL+"\n"+sqlschema.Migration0012SQL+"\n"+sqlschema.Migration0015SQL); err != nil {
+	if _, err := pool.Exec(ctx, sqlschema.Migration0010SQL+"\n"+sqlschema.Migration0012SQL+"\n"+sqlschema.Migration0015SQL+"\n"+sqlschema.Migration0016SQL); err != nil {
 		t.Fatalf("apply collection migrations: %v", err)
 	}
 

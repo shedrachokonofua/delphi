@@ -20,6 +20,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/eval"
 	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/fuzzy"
+	"github.com/shedrachokonofua/delphi/internal/graph"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/ltr"
 	"github.com/shedrachokonofua/delphi/internal/rank"
@@ -1891,6 +1892,108 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		}
 		return &struct{ Body changes.FeedResult }{Body: *res}, nil
 	})
+
+	// 16. First-Class Permission-Aware Graph Exploration (per-hop MandatoryFilter + edge evidence)
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "graphNeighbors",
+		Method:      http.MethodPost,
+		Path:        "/v1/graph/neighbors",
+		Summary:     "Traverse graph neighbors",
+		Description: "Return direct incoming/outgoing/both edges with provenance evidence and authorized neighbor nodes.",
+		Tags:        []string{"Graph"},
+	}, func(ctx context.Context, in *struct {
+		Body graph.NeighborsRequest `json:"body"`
+	}) (*struct{ Body graph.NeighborsResult }, error) {
+		authCols, err := s.graphAuthorizedCollections(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		svc := s.Graph
+		if svc == nil {
+			svc = graph.NewService(s.Store)
+		}
+		res, err := svc.Neighbors(ctx, authCols, in.Body)
+		if err != nil {
+			return nil, mapGraphErr(err)
+		}
+		return &struct{ Body graph.NeighborsResult }{Body: *res}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "graphPath",
+		Method:      http.MethodPost,
+		Path:        "/v1/graph/path",
+		Summary:     "Find shortest graph path",
+		Description: "Find the shortest bounded BFS path between two records while enforcing permissions and scope filters at every hop.",
+		Tags:        []string{"Graph"},
+	}, func(ctx context.Context, in *struct {
+		Body graph.PathRequest `json:"body"`
+	}) (*struct{ Body graph.PathResult }, error) {
+		authCols, err := s.graphAuthorizedCollections(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		svc := s.Graph
+		if svc == nil {
+			svc = graph.NewService(s.Store)
+		}
+		res, err := svc.Path(ctx, authCols, in.Body)
+		if err != nil {
+			return nil, mapGraphErr(err)
+		}
+		return &struct{ Body graph.PathResult }{Body: *res}, nil
+	})
+
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "graphSubgraph",
+		Method:      http.MethodPost,
+		Path:        "/v1/graph/subgraph",
+		Summary:     "Extract bounded subgraph",
+		Description: "Extract a visualization-ready bounded subgraph around seed records with edge provenance evidence and honest truncation coverage.",
+		Tags:        []string{"Graph"},
+	}, func(ctx context.Context, in *struct {
+		Body graph.SubgraphRequest `json:"body"`
+	}) (*struct{ Body graph.SubgraphResult }, error) {
+		authCols, err := s.graphAuthorizedCollections(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		svc := s.Graph
+		if svc == nil {
+			svc = graph.NewService(s.Store)
+		}
+		res, err := svc.Subgraph(ctx, authCols, in.Body)
+		if err != nil {
+			return nil, mapGraphErr(err)
+		}
+		return &struct{ Body graph.SubgraphResult }{Body: *res}, nil
+	})
+}
+
+func (s *Server) graphAuthorizedCollections(ctx context.Context) (map[int]graph.AuthorizedCollection, error) {
+	readable, err := s.listAuthorizedCollections(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int]graph.AuthorizedCollection, len(readable))
+	for _, ac := range readable {
+		out[ac.Collection.ID] = graph.AuthorizedCollection{
+			Collection:      ac.Collection,
+			MandatoryFilter: ac.MandatoryFilter,
+		}
+	}
+	return out, nil
+}
+
+func mapGraphErr(err error) error {
+	switch {
+	case errors.Is(err, graph.ErrBadRequest):
+		return huma.Error422UnprocessableEntity(err.Error())
+	case errors.Is(err, graph.ErrNotFound):
+		return huma.Error404NotFound(err.Error())
+	default:
+		return huma.Error500InternalServerError(err.Error())
+	}
 }
 
 func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {

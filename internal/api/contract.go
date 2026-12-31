@@ -52,10 +52,11 @@ type SortSpec struct {
 
 // RecordLink represents a typed associative graph edge (HippoRAG 2 style).
 type RecordLink struct {
-	TargetCollection string  `json:"target_collection" minLength:"1"`
-	TargetExternalID string  `json:"target_external_id" minLength:"1"`
-	Relation         string  `json:"relation" minLength:"1" doc:"Edge label e.g. wikilink, reply_to, cites, mentions, entity."`
-	Weight           float64 `json:"weight,omitempty" required:"false"`
+	TargetCollection string            `json:"target_collection" minLength:"1"`
+	TargetExternalID string            `json:"target_external_id" minLength:"1"`
+	Relation         string            `json:"relation" minLength:"1" doc:"Edge label e.g. wikilink, reply_to, cites, mentions, entity."`
+	Weight           float64           `json:"weight,omitempty" required:"false"`
+	Evidence         map[string]string `json:"evidence,omitempty" doc:"Optional provenance evidence key-value pairs stored with the edge."`
 }
 
 // MediaAttachment references an external media object (SeaweedFS/S3 URI) for multimodal enrichment/indexing.

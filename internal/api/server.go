@@ -19,6 +19,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/eval"
 	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/fuzzy"
+	"github.com/shedrachokonofua/delphi/internal/graph"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/ltr"
 	"github.com/shedrachokonofua/delphi/internal/metrics"
@@ -154,6 +155,7 @@ type Server struct {
 	Fuzzy       *fuzzy.Engine
 	Analytics   *analytics.Service
 	Changes     *changes.Service
+	Graph       *graph.Service
 	Recommend   *recommend.Engine
 	Rank        *rank.Engine
 	SQL         *sqlquery.Executor
@@ -179,6 +181,9 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 	}
 	if s.Changes == nil && s.Store != nil {
 		s.Changes = changes.NewService(s.Store)
+	}
+	if s.Graph == nil && s.Store != nil {
+		s.Graph = graph.NewService(s.Store)
 	}
 	if s.batchSem == nil {
 		n := s.BatchConc
@@ -1090,6 +1095,7 @@ func toUpsertInput(body RecordPayload) (ingest.UpsertInput, error) {
 			TargetExternalID: l.TargetExternalID,
 			Relation:         l.Relation,
 			Weight:           l.Weight,
+			Evidence:         l.Evidence,
 		})
 	}
 	media := make([]ingest.MediaInput, 0, len(body.Media))

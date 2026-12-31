@@ -443,6 +443,18 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	var m16 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0016_graph_evidence')`).Scan(&m16); err != nil {
+		return err
+	}
+	if !m16 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0016SQL); err != nil {
+			return fmt.Errorf("0016_graph_evidence.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0016_graph_evidence') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
 	if err := ensureReadOnlyRoleGrants(ctx, conn); err != nil {
 		return fmt.Errorf("ensure delphi_readonly grants: %w", err)
 	}

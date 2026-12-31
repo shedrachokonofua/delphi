@@ -46,3 +46,6 @@ var Migration0014SQL string
 
 //go:embed 0015_change_feed.sql
 var Migration0015SQL string
+
+//go:embed 0016_graph_evidence.sql
+var Migration0016SQL string

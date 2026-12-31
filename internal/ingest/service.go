@@ -32,10 +32,11 @@ var (
 // TargetExternalID (case folding does not drop underscores), every link decodes
 // empty, and replaceLinksTx deletes the record's links and writes none.
 type LinkInput struct {
-	TargetCollection string  `json:"target_collection,omitempty"`
-	TargetExternalID string  `json:"target_external_id"`
-	Relation         string  `json:"relation"`
-	Weight           float64 `json:"weight,omitempty"`
+	TargetCollection string            `json:"target_collection,omitempty"`
+	TargetExternalID string            `json:"target_external_id"`
+	Relation         string            `json:"relation"`
+	Weight           float64           `json:"weight,omitempty"`
+	Evidence         map[string]string `json:"evidence,omitempty"`
 }
 
 type MediaInput struct {
@@ -1011,12 +1012,18 @@ func (s *Service) replaceLinksTx(ctx context.Context, tx pgx.Tx, srcColID int, s
 		if w <= 0 {
 			w = 1.0
 		}
+		evJSON := "{}"
+		if len(ln.Evidence) > 0 {
+			if b, err := json.Marshal(ln.Evidence); err == nil {
+				evJSON = string(b)
+			}
+		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO record_links (src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation, weight, provenance)
-			VALUES ($1, $2, $3, $4, $5, $6, 'source')
+			INSERT INTO record_links (src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation, weight, provenance, evidence)
+			VALUES ($1, $2, $3, $4, $5, $6, 'source', $7::jsonb)
 			ON CONFLICT (src_collection_id, src_external_id, dst_collection_id, dst_external_id, relation)
-			DO UPDATE SET weight = EXCLUDED.weight`,
-			srcColID, srcExtID, dstColID, ln.TargetExternalID, ln.Relation, w,
+			DO UPDATE SET weight = EXCLUDED.weight, evidence = EXCLUDED.evidence`,
+			srcColID, srcExtID, dstColID, ln.TargetExternalID, ln.Relation, w, evJSON,
 		); err != nil {
 			return err
 		}
