@@ -1109,6 +1109,17 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 	if _, err := pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = ANY($1) AND lease_token = $2`, liveJobIDs, leaseToken); err != nil {
 		return true, err
 	}
+	for _, rm := range publishedRecs {
+		if _, err := db.AppendChangeEventTx(ctx, pubTx, db.ChangeEvent{
+			CollectionID:   colID,
+			ExternalID:     rm.externalID,
+			EventKind:      db.ChangeEventSemanticReady,
+			RecordVersion:  rm.version,
+			RecordWriteSeq: rm.writeSeq,
+		}); err != nil {
+			return true, fmt.Errorf("append semantic_ready change event: %w", err)
+		}
+	}
 	if err := pubTx.Commit(ctx); err != nil {
 		return true, err
 	}
@@ -1118,6 +1129,7 @@ func (w *Worker) ProcessOne(ctx context.Context) (worked bool, retErr error) {
 			w.Publisher.PublishRecordIndexed(events.RecordIndexedEvent{
 				Collection:    colName,
 				ExternalID:    rm.externalID,
+				EventKind:     db.ChangeEventSemanticReady,
 				Version:       rm.version,
 				WriteSeq:      rm.writeSeq,
 				Deleted:       false,
@@ -1329,13 +1341,48 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 		_ = pubTx.Commit(ctx)
 		return nil
 	}
-	if _, err := pubTx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET derived = derived || $2::jsonb, updated_at = now() WHERE id = $1`, recTable), *job.recordID, derivedEntry); err != nil {
+	var colName, extID string
+	var writeSeq int64
+	if err := pubTx.QueryRow(ctx, fmt.Sprintf(`
+		UPDATE %s r
+		SET derived = derived || $2::jsonb, updated_at = now()
+		FROM collections c
+		WHERE r.id = $1 AND c.id = r.collection_id
+		RETURNING c.name, r.external_id, r.write_seq`, recTable), *job.recordID, derivedEntry).
+		Scan(&colName, &extID, &writeSeq); err != nil {
 		return err
+	}
+	if _, err := db.AppendChangeEventTx(ctx, pubTx, db.ChangeEvent{
+		CollectionID:   job.collectionID,
+		ExternalID:     extID,
+		EventKind:      db.ChangeEventDerivedUpdated,
+		RecordVersion:  recVer,
+		RecordWriteSeq: writeSeq,
+		DerivedKey:     tg.Name,
+		RubricRev:      tg.RubricRev,
+	}); err != nil {
+		return fmt.Errorf("append derived_updated change event: %w", err)
 	}
 	if _, err := pubTx.Exec(ctx, `DELETE FROM jobs WHERE id = $1 AND lease_token = $2`, job.id, job.leaseToken); err != nil {
 		return err
 	}
-	return pubTx.Commit(ctx)
+	if err := pubTx.Commit(ctx); err != nil {
+		return err
+	}
+	if w.Publisher != nil {
+		w.Publisher.PublishRecordIndexed(events.RecordIndexedEvent{
+			Collection:    colName,
+			ExternalID:    extID,
+			EventKind:     db.ChangeEventDerivedUpdated,
+			Version:       recVer,
+			WriteSeq:      writeSeq,
+			Deleted:       false,
+			SemanticReady: true,
+			DerivedKey:    tg.Name,
+			RubricRev:     tg.RubricRev,
+		})
+	}
+	return nil
 }
 
 func (w *Worker) failJob(ctx context.Context, id int64, leaseToken uuid.UUID, msg string) {

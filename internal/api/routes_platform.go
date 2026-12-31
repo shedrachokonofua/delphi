@@ -2,15 +2,19 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
 	"github.com/shedrachokonofua/delphi/internal/analytics"
 	"github.com/shedrachokonofua/delphi/internal/auth"
+	"github.com/shedrachokonofua/delphi/internal/changes"
 	"github.com/shedrachokonofua/delphi/internal/contextasm"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/eval"
@@ -1840,6 +1844,159 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		}
 		return &struct{ Body rank.Result }{Body: *res}, nil
 	})
+
+	// 15. Permission-Aware, Cursor-Resumable Change Feed
+	type changesPullRequest struct {
+		AfterSeq   string   `json:"after_seq,omitempty" pattern:"^[0-9]+$" required:"false" doc:"Resume strictly after this decimal change sequence cursor (default 0)."`
+		EventKinds []string `json:"event_kinds,omitempty" maxItems:"5" doc:"Optional filter: upsert, delete, semantic_ready, derived_updated, rubric_invalidated."`
+		Limit      int      `json:"limit,omitempty" minimum:"1" maximum:"500" required:"false"`
+	}
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "listCollectionChanges",
+		Method:      http.MethodPost,
+		Path:        "/v1/collections/{col}/changes",
+		Summary:     "List collection changes",
+		Description: "Cursor-resumable, permission-aware change feed covering upsert, delete, semantic_ready, derived_updated, and rubric_invalidated events.",
+		Tags:        []string{"Changes"},
+	}, func(ctx context.Context, in *struct {
+		Col  string             `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
+		Body changesPullRequest `json:"body"`
+	}) (*struct{ Body changes.FeedResult }, error) {
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
+		if err != nil {
+			return nil, err
+		}
+		var afterSeq int64
+		if strings.TrimSpace(in.Body.AfterSeq) != "" {
+			afterSeq, err = strconv.ParseInt(strings.TrimSpace(in.Body.AfterSeq), 10, 64)
+			if err != nil || afterSeq < 0 {
+				return nil, huma.Error422UnprocessableEntity("invalid after_seq")
+			}
+		}
+		svc := s.Changes
+		if svc == nil {
+			svc = changes.NewService(s.Store)
+		}
+		res, err := svc.ListChanges(ctx, col, changes.Request{
+			AfterSeq:        afterSeq,
+			EventKinds:      in.Body.EventKinds,
+			Limit:           in.Body.Limit,
+			MandatoryFilter: dec.MandatoryFilter,
+		})
+		if err != nil {
+			if errors.Is(err, changes.ErrBadRequest) {
+				return nil, huma.Error422UnprocessableEntity(err.Error())
+			}
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body changes.FeedResult }{Body: *res}, nil
+	})
+}
+
+func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	colName := r.PathValue("col")
+	col, dec, err := s.resolveCollectionAccess(ctx, colName, "read")
+	if err != nil {
+		status := http.StatusForbidden
+		var se huma.StatusError
+		if errors.As(err, &se) {
+			status = se.GetStatus()
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	var afterSeq int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("after_seq")); raw != "" {
+		afterSeq, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || afterSeq < 0 {
+			http.Error(w, "invalid after_seq", http.StatusUnprocessableEntity)
+			return
+		}
+	}
+	var kinds []string
+	if raw := strings.TrimSpace(r.URL.Query().Get("kinds")); raw != "" {
+		kinds = strings.Split(raw, ",")
+		if _, verr := changes.ValidateEventKinds(kinds); verr != nil {
+			http.Error(w, verr.Error(), http.StatusUnprocessableEntity)
+			return
+		}
+	}
+	pollMs := 1000
+	if raw := strings.TrimSpace(r.URL.Query().Get("poll_ms")); raw != "" {
+		if v, perr := strconv.Atoi(raw); perr == nil && v >= 100 && v <= 10000 {
+			pollMs = v
+		}
+	}
+	maxEvents := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("max_events")); raw != "" {
+		if v, perr := strconv.Atoi(raw); perr == nil && v > 0 && v <= 1000 {
+			maxEvents = v
+		}
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	svc := s.Changes
+	if svc == nil {
+		svc = changes.NewService(s.Store)
+	}
+	emitted := 0
+	ticker := time.NewTicker(time.Duration(pollMs) * time.Millisecond)
+	defer ticker.Stop()
+
+	sendBatch := func() bool {
+		res, lerr := svc.ListChanges(ctx, col, changes.Request{
+			AfterSeq:        afterSeq,
+			EventKinds:      kinds,
+			Limit:           100,
+			MandatoryFilter: dec.MandatoryFilter,
+		})
+		if lerr != nil {
+			return false
+		}
+		if next, perr := strconv.ParseInt(res.NextCursor, 10, 64); perr == nil {
+			afterSeq = next
+		}
+		for _, ev := range res.Events {
+			b, _ := json.Marshal(ev)
+			_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.Seq, ev.EventKind, b)
+			emitted++
+			if maxEvents > 0 && emitted >= maxEvents {
+				flusher.Flush()
+				return false
+			}
+		}
+		if len(res.Events) == 0 {
+			_, _ = fmt.Fprintf(w, ": heartbeat %d\n\n", afterSeq)
+		}
+		flusher.Flush()
+		return true
+	}
+
+	if !sendBatch() {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !sendBatch() {
+				return
+			}
+		}
+	}
 }
 
 func toLTRModelDTO(m *ltr.Model) LTRModelDTO {

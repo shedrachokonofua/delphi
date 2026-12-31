@@ -43,3 +43,6 @@ var Migration0013SQL string
 
 //go:embed 0014_feedback_dimensions.sql
 var Migration0014SQL string
+
+//go:embed 0015_change_feed.sql
+var Migration0015SQL string

@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/shedrachokonofua/delphi/internal/analytics"
 	"github.com/shedrachokonofua/delphi/internal/auth"
+	"github.com/shedrachokonofua/delphi/internal/changes"
 	"github.com/shedrachokonofua/delphi/internal/contextasm"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/eval"
@@ -152,6 +153,7 @@ type Server struct {
 	LTR         *ltr.Service
 	Fuzzy       *fuzzy.Engine
 	Analytics   *analytics.Service
+	Changes     *changes.Service
 	Recommend   *recommend.Engine
 	Rank        *rank.Engine
 	SQL         *sqlquery.Executor
@@ -174,6 +176,9 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 	}
 	if s.Analytics == nil && s.Store != nil {
 		s.Analytics = analytics.NewService(s.Store)
+	}
+	if s.Changes == nil && s.Store != nil {
+		s.Changes = changes.NewService(s.Store)
 	}
 	if s.batchSem == nil {
 		n := s.BatchConc
@@ -208,6 +213,8 @@ func (s *Server) Handler() (http.Handler, huma.API) {
 
 	// Embedded Search Playground, Recommend Explorer & Eval/Generations UI
 	mux.Handle("GET /{$}", ui.Handler())
+	// SSE cursor-resumable permission-aware change stream (inherits OIDC Auth + CORS middleware).
+	mux.HandleFunc("GET /v1/collections/{col}/changes/stream", s.handleChangesStream)
 
 	// Health & readiness probes
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {

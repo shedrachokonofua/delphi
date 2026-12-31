@@ -17,10 +17,13 @@ import (
 type RecordIndexedEvent struct {
 	Collection    string    `json:"collection"`
 	ExternalID    string    `json:"external_id"`
+	EventKind     string    `json:"event_kind,omitempty"`
 	Version       int64     `json:"version"`
 	WriteSeq      int64     `json:"write_seq"`
 	Deleted       bool      `json:"deleted"`
 	SemanticReady bool      `json:"semantic_ready"`
+	DerivedKey    string    `json:"derived_key,omitempty"`
+	RubricRev     string    `json:"rubric_rev,omitempty"`
 	OccurredAt    time.Time `json:"occurred_at"`
 }
 

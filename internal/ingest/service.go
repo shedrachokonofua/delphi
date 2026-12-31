@@ -551,6 +551,15 @@ func (s *Service) upsertRecordTx(
 		if err := s.replaceRecordIndexesTx(ctx, tx, col, existingID, in); err != nil {
 			return nil, events.RecordIndexedEvent{}, false, err
 		}
+		if _, err := db.AppendChangeEventTx(ctx, tx, db.ChangeEvent{
+			CollectionID:   col.ID,
+			ExternalID:     in.ExternalID,
+			EventKind:      db.ChangeEventUpsert,
+			RecordVersion:  in.Version,
+			RecordWriteSeq: writeSeq,
+		}); err != nil {
+			return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("append change event: %w", err)
+		}
 		semStatus := "reused"
 		if col.Vector != nil {
 			semStatus = "ready"
@@ -938,6 +947,15 @@ func (s *Service) upsertRecordTx(
 	if col.Vector != nil {
 		semStatus = "ready"
 	}
+	if _, err := db.AppendChangeEventTx(ctx, tx, db.ChangeEvent{
+		CollectionID:   col.ID,
+		ExternalID:     in.ExternalID,
+		EventKind:      db.ChangeEventUpsert,
+		RecordVersion:  in.Version,
+		RecordWriteSeq: writeSeq,
+	}); err != nil {
+		return nil, events.RecordIndexedEvent{}, false, fmt.Errorf("append change event: %w", err)
+	}
 	return acceptedRecord(col, in, writeSeq, activeGen, semStatus, true)
 }
 
@@ -945,6 +963,7 @@ func acceptedRecord(col *db.Collection, in UpsertInput, writeSeq, activeGen int6
 	ev := events.RecordIndexedEvent{
 		Collection:    col.Name,
 		ExternalID:    in.ExternalID,
+		EventKind:     db.ChangeEventUpsert,
 		Version:       in.Version,
 		WriteSeq:      writeSeq,
 		Deleted:       false,
@@ -1261,7 +1280,19 @@ func (s *Service) tombstoneRecordTx(ctx context.Context, tx pgx.Tx, col *db.Coll
 		    slot_i1 = NULL, slot_i2 = NULL, updated_at = now()
 		WHERE id = $1`, col.RecordsTable()),
 		recID, epochSeq, newVer, writeSeq)
-	return err
+	if err != nil {
+		return err
+	}
+	if _, err := db.AppendChangeEventTx(ctx, tx, db.ChangeEvent{
+		CollectionID:   col.ID,
+		ExternalID:     externalID,
+		EventKind:      db.ChangeEventDelete,
+		RecordVersion:  newVer,
+		RecordWriteSeq: writeSeq,
+	}); err != nil {
+		return fmt.Errorf("append delete change event: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) GetRecord(ctx context.Context, col *db.Collection, externalID string) (*RecordDetails, error) {

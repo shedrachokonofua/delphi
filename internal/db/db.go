@@ -431,6 +431,18 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	var m15 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0015_change_feed')`).Scan(&m15); err != nil {
+		return err
+	}
+	if !m15 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0015SQL); err != nil {
+			return fmt.Errorf("0015_change_feed.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0015_change_feed') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
 	if err := ensureReadOnlyRoleGrants(ctx, conn); err != nil {
 		return fmt.Errorf("ensure delphi_readonly grants: %w", err)
 	}
@@ -462,12 +474,12 @@ BEGIN
     FROM pg_tables
     WHERE schemaname = 'public'
       AND tableowner = current_user
-      AND tablename NOT IN ('collection_grants', 'namespace_grants', 'jobs', 'search_feature_logs', 'collection_ingest_status', 'search_query_logs', 'field_reindex_runs')
+      AND tablename NOT IN ('collection_grants', 'namespace_grants', 'jobs', 'search_feature_logs', 'collection_ingest_status', 'search_query_logs', 'field_reindex_runs', 'change_events')
   LOOP
     EXECUTE format('GRANT SELECT ON TABLE public.%I TO delphi_readonly', r.tablename);
   END LOOP;
 END $$`,
-		`REVOKE SELECT ON collection_grants, namespace_grants, jobs, search_feature_logs, collection_ingest_status, search_query_logs, field_reindex_runs FROM delphi_readonly`,
+		`REVOKE SELECT ON collection_grants, namespace_grants, jobs, search_feature_logs, collection_ingest_status, search_query_logs, field_reindex_runs, change_events FROM delphi_readonly`,
 		fmt.Sprintf(`ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA public GRANT SELECT ON TABLES TO delphi_readonly`, pgx.Identifier{curUser}.Sanitize()),
 	}
 	for _, stmt := range stmts {

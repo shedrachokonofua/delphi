@@ -15,6 +15,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/analytics"
 	"github.com/shedrachokonofua/delphi/internal/api"
 	"github.com/shedrachokonofua/delphi/internal/auth"
+	"github.com/shedrachokonofua/delphi/internal/changes"
 	"github.com/shedrachokonofua/delphi/internal/config"
 	"github.com/shedrachokonofua/delphi/internal/contextasm"
 	"github.com/shedrachokonofua/delphi/internal/db"
@@ -161,6 +162,7 @@ func main() {
 	defer analyticsRec.Close()
 	defer ltrSvc.FlushFeatureLogs()
 	analyticsSvc := analytics.NewService(store)
+	changesSvc := changes.NewService(store)
 
 	eng := search.NewEngine(store, sched, localJudge, decisionJudge, geminiJudge, jevJudge)
 	eng.Metrics = reg
@@ -246,6 +248,7 @@ func main() {
 		LTR:         ltrSvc,
 		Fuzzy:       fuzzyEng,
 		Analytics:   analyticsSvc,
+		Changes:     changesSvc,
 		Recommend:   recEng,
 		Rank:        rankEng,
 		SQL:         sqlExec,
