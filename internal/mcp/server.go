@@ -14,6 +14,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/contextasm"
 	"github.com/shedrachokonofua/delphi/internal/db"
 	"github.com/shedrachokonofua/delphi/internal/eval"
+	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/fuzzy"
 	"github.com/shedrachokonofua/delphi/internal/graph"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
@@ -243,14 +244,18 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 					ScopeHash:       dec.ScopeHash,
 				})
 			}
-			resp, err := eng.SearchFederated(ctx, search.FederatedRequest{
+			freq := search.FederatedRequest{
 				Query:            in.Query,
 				Targets:          targets,
 				Limit:            lim,
 				MaxPerCollection: max(5, lim/2),
 				View:             "compact",
 				PartialFailure:   "allow",
-			})
+			}
+			if p, ok := auth.PrincipalFromContext(ctx); ok {
+				freq.CallerIssuer, freq.CallerSubject = p.Issuer, p.Subject
+			}
+			resp, err := eng.SearchFederated(ctx, freq)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -854,14 +859,24 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		if err != nil {
 			return nil, nil, fmt.Errorf("collection %q: %w", in.Collection, err)
 		}
-		if _, err := resolveRead(ctx, col); err != nil {
+		dec, err := resolveRead(ctx, col)
+		if err != nil {
 			return nil, nil, err
 		}
 		exact := true
 		if in.Exact != nil {
 			exact = *in.Exact
 		}
-		st, err := store.GetCoverage(ctx, col, exact)
+		var scopeSQL string
+		var scopeArgs []any
+		if dec.MandatoryFilter != nil {
+			compiled, cerr := filter.CompilePredicateOnly(col, dec.MandatoryFilter, "r", "r", 1)
+			if cerr != nil {
+				return nil, nil, cerr
+			}
+			scopeSQL, scopeArgs = compiled.SQL, compiled.Args
+		}
+		st, err := store.GetCoverageScoped(ctx, col, exact, scopeSQL, scopeArgs)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -923,7 +938,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 			}
 			exp = &t
 		}
-		ok, err := evalSvc.RecordFeedback(ctx, eval.FeedbackInput{
+		iid, ok, err := evalSvc.RecordFeedbackWithID(ctx, eval.FeedbackInput{
 			InteractionID:    in.InteractionID,
 			SearchID:         sid,
 			CollectionID:     col.ID,
@@ -943,7 +958,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		if err != nil {
 			return nil, nil, err
 		}
-		b, _ := json.MarshalIndent(map[string]any{"recorded": ok}, "", "  ")
+		b, _ := json.MarshalIndent(map[string]any{"interaction_id": iid, "recorded": ok}, "", "  ")
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
 		}, nil, nil
@@ -994,15 +1009,8 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		if err != nil {
 			return nil, nil, err
 		}
-		var afterSeq int64
-		if in.AfterSeq != "" {
-			afterSeq, err = strconv.ParseInt(in.AfterSeq, 10, 64)
-			if err != nil {
-				return nil, nil, fmt.Errorf("invalid after_seq %q: %w", in.AfterSeq, err)
-			}
-		}
 		res, err := changesSvc.ListChanges(ctx, col, changes.Request{
-			AfterSeq:        afterSeq,
+			AfterCursor:     in.AfterSeq,
 			EventKinds:      in.EventKinds,
 			Limit:           in.Limit,
 			MandatoryFilter: dec.MandatoryFilter,

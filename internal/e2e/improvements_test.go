@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/shedrachokonofua/delphi/internal/api"
 	"github.com/shedrachokonofua/delphi/internal/auth"
 	"github.com/shedrachokonofua/delphi/internal/changes"
@@ -540,5 +542,98 @@ func TestDelphiAllEightImprovementsPG18(t *testing.T) {
 	}
 	if out := callMCP("recommend", map[string]any{"collection": "notes", "positive_external_ids": []string{"pub-a"}}); !strings.Contains(out, "coverage") {
 		t.Fatalf("unexpected mcp recommend: %s", out)
+	}
+
+	// 10. Codex review regressions verified live against PG18:
+	// (a) Scoped coverage must report only alice's 2 visible records (NOT secret-mid!).
+	resp, body = doJSON(t, ts, http.MethodGet, "/v1/collections/notes/coverage?exact=true", aliceTok, nil)
+	if resp.StatusCode != http.StatusOK || body["total_records"] != float64(2) {
+		t.Fatalf("scoped coverage leaked foreign records: %d %v", resp.StatusCode, body)
+	}
+	// (b) Generated feedback interaction_id returned; colliding correction rolls back without retracting prior;
+	//     correcting nonexistent prior returns 404 without inserting.
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/feedback", aliceTok, map[string]any{
+		"collection": "notes", "record_external_id": "pub-a", "dimension": "taste", "action": "like",
+	})
+	genID, _ := body["interaction_id"].(string)
+	if resp.StatusCode != http.StatusOK || genID == "" || body["recorded"] != true {
+		t.Fatalf("expected generated interaction_id in feedback response: %d %v", resp.StatusCode, body)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/feedback/"+genID, aliceTok, map[string]any{
+		"interaction_id": "rel-1", "collection": "notes", "record_external_id": "pub-a", "dimension": "taste", "action": "dislike",
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on colliding replacement interaction_id, got %d", resp.StatusCode)
+	}
+	var stillActive bool
+	_ = store.Pool.QueryRow(ctx, `SELECT retracted_at IS NULL FROM feedback_events WHERE interaction_id = $1`, genID).Scan(&stillActive)
+	if !stillActive {
+		t.Fatalf("colliding correction must NOT retract prior valid feedback %q", genID)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPut, "/v1/feedback/does-not-exist", aliceTok, map[string]any{
+		"interaction_id": "ghost-replacement", "collection": "notes", "record_external_id": "pub-a", "dimension": "taste", "action": "like",
+	})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 correcting missing feedback, got %d", resp.StatusCode)
+	}
+	// (c) Scoped writer cannot manually override secret-mid.
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/grants", adminTok, map[string]any{
+		"issuer": "https://auth.example.com/realms/main", "principal_type": "subject", "principal_value": "alice",
+		"permission": "write", "scope_filter": map[string]any{"field": "tenant", "op": "eq", "string_value": "public"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("grant alice scoped write: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/derived/override", aliceTok, map[string]any{
+		"external_id": "secret-mid", "key": "silhouette", "label": "hacked",
+	})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("scoped writer must get 404 overriding foreign record, got %d", resp.StatusCode)
+	}
+	// (d) Graph neighbors for alice reports zero excluded leak count.
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/graph/neighbors", aliceTok, map[string]any{
+		"collection": "notes", "external_id": "pub-a", "direction": "out",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("alice graph neighbors: %d %v", resp.StatusCode, body)
+	}
+	covMap, _ := body["coverage"].(map[string]any)
+	if covMap["excluded"] != float64(0) || covMap["eligible"] != float64(0) {
+		t.Fatalf("graph neighbors leaked hidden edge counts: %v", covMap)
+	}
+	// (e) Parameterized SQL kind=null inside IS NULL prepares cleanly on PG18.
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/sql", aliceTok, map[string]any{
+		"sql":    `SELECT external_id FROM records WHERE :opt IS NULL ORDER BY external_id`,
+		"params": map[string]any{"opt": map[string]any{"kind": "null"}},
+	})
+	if resp.StatusCode != http.StatusOK || body["row_count"] != float64(2) {
+		t.Fatalf("expected 2 scoped rows for WHERE :opt IS NULL, got %d %v", resp.StatusCode, body)
+	}
+	// (f) Backfill RunTaggerBackfill fails cleanly with ErrLeaseLost on mismatched lease token.
+	colNotes, _ := store.GetCollection(ctx, "notes")
+	runUUID, _ := uuid.Parse(runID)
+	if err := taggerSvc.RunTaggerBackfill(ctx, colNotes.ID, runUUID, 10, 999999, uuid.New()); !errors.Is(err, tagger.ErrLeaseLost) {
+		t.Fatalf("expected ErrLeaseLost on bogus lease token, got %v", err)
+	}
+	// (g) Assemble reserves requested center chunk even when preceded by a huge neighbor chunk.
+	bigIntro := strings.Repeat("paddingword ", 600)
+	resp, _ = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/records/upsert", adminTok, map[string]any{
+		"external_id": "pub-big", "source_epoch": "e1", "version": "1", "content_hash": "hbig", "meta_hash": "mbig",
+		"title": "Big intro note", "text": "Center reservation test.",
+		"fields": map[string]string{"tenant": "public", "city": "tokyo", "price": "100"},
+		"chunks": []map[string]any{
+			{"chunk_id": "c-big-0", "text": bigIntro},
+			{"chunk_id": "c-center-1", "text": "Critical cited passage."},
+		},
+	})
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upsert pub-big: %d", resp.StatusCode)
+	}
+	resp, body = doJSON(t, ts, http.MethodPost, "/v1/collections/notes/context", aliceTok, map[string]any{
+		"record_external_id": "pub-big", "chunk_id": "c-center-1", "expand_neighbors": 1, "max_tokens": 128,
+	})
+	rawBigCtx, _ := json.Marshal(body)
+	if resp.StatusCode != http.StatusOK || body["status"] != "resolved" || !strings.Contains(string(rawBigCtx), "c-center-1") {
+		t.Fatalf("expected requested center chunk c-center-1 preserved under tight token budget, got %d %s", resp.StatusCode, string(rawBigCtx))
 	}
 }

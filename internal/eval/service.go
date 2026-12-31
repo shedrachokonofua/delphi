@@ -172,10 +172,18 @@ func NewService(store *db.Store, eng *search.Engine) *Service {
 }
 
 // RecordFeedback persists a deduplicated, dimensional feedback event in PostgreSQL.
-// When SupersedesID is set, it atomically marks the caller's prior matching event retracted_at = now().
+// When SupersedesID is set, it atomically retracts the caller's prior active event and inserts the
+// replacement (rolling back if either step fails).
 func (s *Service) RecordFeedback(ctx context.Context, in FeedbackInput) (bool, error) {
+	_, recorded, err := s.RecordFeedbackWithID(ctx, in)
+	return recorded, err
+}
+
+// RecordFeedbackWithID persists a feedback event and returns the effective interaction ID
+// (including server-generated UUIDs) so callers can later retract or correct it.
+func (s *Service) RecordFeedbackWithID(ctx context.Context, in FeedbackInput) (string, bool, error) {
 	if err := NormalizeFeedback(&in); err != nil {
-		return false, err
+		return "", false, err
 	}
 	if in.InteractionID == "" {
 		in.InteractionID = uuid.NewString()
@@ -196,19 +204,38 @@ func (s *Service) RecordFeedback(ctx context.Context, in FeedbackInput) (bool, e
 	if in.SupersedesID != "" {
 		tx, err := s.Store.Pool.Begin(ctx)
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
 		defer tx.Rollback(ctx)
-		// Retract prior event owned by the same principal & collection (never silently overwrite audit trail).
-		if _, err := tx.Exec(ctx, `
+
+		// Detect idempotent retry of the exact same correction before requiring an active prior row.
+		var retryMatch bool
+		_ = tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM feedback_events
+				WHERE interaction_id = $1 AND supersedes_id = $2
+				  AND collection_id = $3 AND issuer = $4 AND subject = $5
+			)`, in.InteractionID, in.SupersedesID, in.CollectionID, in.Issuer, in.Subject,
+		).Scan(&retryMatch)
+		if retryMatch {
+			return in.InteractionID, false, nil
+		}
+
+		// Retract prior event owned by the same principal & collection; fail if missing/foreign/already retracted.
+		updTag, err := tx.Exec(ctx, `
 			UPDATE feedback_events
 			SET retracted_at = now()
 			WHERE interaction_id = $1 AND collection_id = $2 AND issuer = $3 AND subject = $4 AND retracted_at IS NULL`,
 			in.SupersedesID, in.CollectionID, in.Issuer, in.Subject,
-		); err != nil {
-			return false, err
+		)
+		if err != nil {
+			return "", false, err
 		}
-		tag, err := tx.Exec(ctx, `
+		if updTag.RowsAffected() != 1 {
+			return "", false, fmt.Errorf("%w: prior feedback %q not found or already retracted", ErrNotFound, in.SupersedesID)
+		}
+
+		insTag, err := tx.Exec(ctx, `
 			INSERT INTO feedback_events (
 				interaction_id, search_id, collection_id, record_external_id, issuer, subject,
 				dimension, action, polarity, position, weight, context_tags, context_key, expires_at, supersedes_id, metadata
@@ -217,12 +244,15 @@ func (s *Service) RecordFeedback(ctx context.Context, in FeedbackInput) (bool, e
 			in.InteractionID, in.SearchID, in.CollectionID, in.RecordExternalID, in.Issuer, in.Subject,
 			in.Dimension, in.Action, pol, in.Position, in.Weight, in.ContextTags, in.ContextKey, in.ExpiresAt, supersedes, metaJSON)
 		if err != nil {
-			return false, err
+			return "", false, err
+		}
+		if insTag.RowsAffected() != 1 {
+			return "", false, fmt.Errorf("%w: replacement interaction_id %q already exists", ErrBadRequest, in.InteractionID)
 		}
 		if err := tx.Commit(ctx); err != nil {
-			return false, err
+			return "", false, err
 		}
-		return tag.RowsAffected() > 0, nil
+		return in.InteractionID, true, nil
 	}
 
 	tag, err := s.Store.Pool.Exec(ctx, `
@@ -234,9 +264,9 @@ func (s *Service) RecordFeedback(ctx context.Context, in FeedbackInput) (bool, e
 		in.InteractionID, in.SearchID, in.CollectionID, in.RecordExternalID, in.Issuer, in.Subject,
 		in.Dimension, in.Action, pol, in.Position, in.Weight, in.ContextTags, in.ContextKey, in.ExpiresAt, supersedes, metaJSON)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	return tag.RowsAffected() > 0, nil
+	return in.InteractionID, tag.RowsAffected() > 0, nil
 }
 
 // RetractFeedback marks a caller's own active feedback event as retracted (undo), preserving history.

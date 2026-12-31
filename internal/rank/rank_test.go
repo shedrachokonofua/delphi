@@ -122,8 +122,15 @@ func TestRankTransientNoCacheDealbreakersAndEgress(t *testing.T) {
 	if res.Items[0].ID != "boot-a" || res.Items[0].Rank != 1 || res.Items[0].Uncertainty >= res.Items[1].Uncertainty {
 		t.Fatalf("unexpected ranking order/uncertainty: %+v", res.Items)
 	}
-	if len(res.Items[0].CriterionScores) != 2 || !strings.Contains(res.Items[0].Explanation, "weatherproof=yes") {
-		t.Fatalf("expected criterion breakdown and explanation, got %+v", res.Items[0])
+	if len(res.Items[0].CriterionScores) != 0 || !strings.Contains(res.Items[0].Explanation, "weatherproof=yes") {
+		t.Fatalf("expected no fabricated criterion scores and grounded explanation, got %+v", res.Items[0])
+	}
+	if _, err := eng.Rank(context.Background(), Request{
+		Provider:   "local_rerank",
+		Candidates: []Candidate{{ID: "boot-a", Text: "leather boot"}},
+		Rubric:     &Rubric{Criteria: []Criterion{{Name: "waterproof", Required: true}}},
+	}); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("expected ErrBadRequest for unsupported Required criterion, got %v", err)
 	}
 	if res.Items[2].ID != "boot-c" || res.Items[2].Rank != 0 || len(res.Items[2].DealbreakersHit) != 1 {
 		t.Fatalf("expected eliminated dealbreaker item last with rank=0, got %+v", res.Items[2])

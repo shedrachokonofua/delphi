@@ -315,8 +315,8 @@ func TestHAMigrationsReadOnlyGrantsAndDDLConcurrency(t *testing.T) {
 	if err := adminPool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatal(err)
 	}
-	if migCount != 17 {
-		t.Fatalf("expected 17 schema_migrations rows, got %d", migCount)
+	if migCount != 18 {
+		t.Fatalf("expected 18 schema_migrations rows, got %d", migCount)
 	}
 
 	// Seed a collection + leaf partitions to verify delphi_readonly grants and concurrent DDL.

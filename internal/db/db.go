@@ -467,6 +467,18 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	var m18 bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0018_change_feed_txid')`).Scan(&m18); err != nil {
+		return err
+	}
+	if !m18 {
+		if _, err := conn.Exec(ctx, sqlschema.Migration0018SQL); err != nil {
+			return fmt.Errorf("0018_change_feed_txid.sql: %w", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ('0018_change_feed_txid') ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+	}
 	if err := ensureReadOnlyRoleGrants(ctx, conn); err != nil {
 		return fmt.Errorf("ensure delphi_readonly grants: %w", err)
 	}

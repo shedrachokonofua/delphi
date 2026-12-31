@@ -50,7 +50,7 @@ type FieldReindexExecutor interface {
 
 // TaggerBackfillExecutor runs a selective, resumable, cancellable tagger backfill run (wired from internal/tagger).
 type TaggerBackfillExecutor interface {
-	RunTaggerBackfill(ctx context.Context, colID int, runID uuid.UUID, batchSize int) error
+	RunTaggerBackfill(ctx context.Context, colID int, runID uuid.UUID, batchSize int, jobID int64, leaseToken uuid.UUID) error
 }
 
 // EmbedInput represents one text or multimodal item submitted to /v1/embeddings.
@@ -1274,7 +1274,7 @@ func (w *Worker) processTaggerBackfillJob(ctx context.Context, job leasedJob) er
 		w.Metrics.IncWorkerJob("tagger_backfill", "error")
 		return err
 	}
-	if err := w.TaggerBackfillExec.RunTaggerBackfill(ctx, job.collectionID, runID, p.BatchSize); err != nil {
+	if err := w.TaggerBackfillExec.RunTaggerBackfill(ctx, job.collectionID, runID, p.BatchSize, job.id, job.leaseToken); err != nil {
 		w.failJob(ctx, job.id, job.leaseToken, err.Error())
 		w.Metrics.IncWorkerJob("tagger_backfill", "error")
 		return err
@@ -1321,27 +1321,29 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 		}
 		_, _ = w.Store.Pool.Exec(ctx, fmt.Sprintf(`UPDATE public.tagger_backfill_runs SET %s = %s + 1 WHERE id = $1`, col, col), *backfillID)
 	}
+	failTagJob := func(msg string) {
+		if w.failJobTerminal(ctx, job.id, job.leaseToken, msg) {
+			bumpBackfill("records_failed")
+		}
+	}
 	var egressAllowed bool
 	if err := w.Store.Pool.QueryRow(ctx, `SELECT egress_allowed FROM collections WHERE id = $1`, job.collectionID).Scan(&egressAllowed); err != nil {
 		return err
 	}
 	j := w.Judges[tg.Provider]
 	if j == nil {
-		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("unknown tagger provider %q", tg.Provider))
-		bumpBackfill("records_failed")
+		failTagJob(fmt.Sprintf("unknown tagger provider %q", tg.Provider))
 		failed = true
 		return nil
 	}
 	if j.RequiresEgress() && !egressAllowed {
-		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("provider %q blocked by egress_allowed=false", tg.Provider))
-		bumpBackfill("records_failed")
+		failTagJob(fmt.Sprintf("provider %q blocked by egress_allowed=false", tg.Provider))
 		failed = true
 		return nil
 	}
 	cls, ok := j.(judge.Classifier)
 	if !ok {
-		w.failJob(ctx, job.id, job.leaseToken, fmt.Sprintf("provider %q does not implement Classifier", tg.Provider))
-		bumpBackfill("records_failed")
+		failTagJob(fmt.Sprintf("provider %q does not implement Classifier", tg.Provider))
 		failed = true
 		return nil
 	}
@@ -1376,8 +1378,7 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 	}
 	res, err := cls.Classify(ctx, judge.ClassifyRequest{Text: txt, Question: tg.Question, Options: tg.Options})
 	if err != nil {
-		w.failJob(ctx, job.id, job.leaseToken, err.Error())
-		bumpBackfill("records_failed")
+		failTagJob(err.Error())
 		return err
 	}
 
@@ -1469,6 +1470,22 @@ func (w *Worker) processTagJob(ctx context.Context, job leasedJob) (retErr error
 
 func (w *Worker) failJob(ctx context.Context, id int64, leaseToken uuid.UUID, msg string) {
 	w.failJobs(ctx, []int64{id}, leaseToken, msg)
+}
+
+// failJobTerminal updates the lease-fenced job and returns true ONLY if it transitioned to terminal 'failed'.
+func (w *Worker) failJobTerminal(ctx context.Context, id int64, leaseToken uuid.UUID, msg string) bool {
+	var newStatus string
+	err := w.Store.Pool.QueryRow(ctx, `
+		UPDATE jobs
+		SET status = CASE WHEN attempts >= 5 THEN 'failed' ELSE 'pending' END,
+		    last_error = $3,
+		    lease_token = NULL,
+		    lease_until = NULL,
+		    available_at = now() + (attempts * interval '5 seconds')
+		WHERE id = $1 AND lease_token = $2
+		RETURNING status`,
+		id, leaseToken, msg).Scan(&newStatus)
+	return err == nil && newStatus == "failed"
 }
 
 func (w *Worker) failJobs(ctx context.Context, ids []int64, leaseToken uuid.UUID, msg string) {

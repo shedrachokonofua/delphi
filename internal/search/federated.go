@@ -37,6 +37,8 @@ type FederatedRequest struct {
 	JudgeCriteria    string
 	PartialFailure   string // allow | error
 	Explain          bool
+	CallerIssuer     string
+	CallerSubject    string
 }
 
 type FederatedHit struct {
@@ -121,6 +123,8 @@ func (e *Engine) SearchFederated(ctx context.Context, req FederatedRequest) (*Fe
 				Where:           t.Where,
 				MandatoryFilter: t.MandatoryFilter,
 				ScopeHash:       t.ScopeHash,
+				CallerIssuer:    req.CallerIssuer,
+				CallerSubject:   req.CallerSubject,
 				Explain:         req.Explain,
 			})
 			lat := int(time.Since(tc).Milliseconds())

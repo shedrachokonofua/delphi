@@ -25,6 +25,15 @@ func TestValidateEventKinds(t *testing.T) {
 	if _, err := ValidateEventKinds([]string{"bogus"}); !errors.Is(err, ErrBadRequest) {
 		t.Fatalf("expected ErrBadRequest for unknown kind, got %v", err)
 	}
+	if tx, seq, leg, err := ParseCursor("42:105"); err != nil || tx != "42" || seq != 105 || leg {
+		t.Fatalf("unexpected composite cursor parse: tx=%q seq=%d leg=%v err=%v", tx, seq, leg, err)
+	}
+	if tx, seq, leg, err := ParseCursor("99"); err != nil || tx != "0" || seq != 99 || !leg {
+		t.Fatalf("unexpected legacy cursor parse: tx=%q seq=%d leg=%v err=%v", tx, seq, leg, err)
+	}
+	if _, _, _, err := ParseCursor("bad:cursor"); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("expected ErrBadRequest for invalid cursor, got %v", err)
+	}
 }
 
 func TestChangeFeedScopeAndCursorPG18(t *testing.T) {
@@ -113,7 +122,7 @@ func TestChangeFeedScopeAndCursorPG18(t *testing.T) {
 	}
 
 	svc := NewService(store)
-	scope, err := filter.ParseExpression(`tenant == "a"`, col.FieldSchema)
+	scope, err := filter.ParseExpression(`tenant = "a"`, col.FieldSchema)
 	if err != nil {
 		t.Fatal(err)
 	}

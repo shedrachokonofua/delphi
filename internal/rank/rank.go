@@ -248,6 +248,14 @@ func (e *Engine) Rank(ctx context.Context, req Request) (*Result, error) {
 		Limit:    limit,
 	}
 
+	if req.Rubric != nil {
+		for _, cr := range req.Rubric.Criteria {
+			if cr.Required {
+				return nil, fmt.Errorf("%w: rubric criterion %q has required=true which is not supported by single-score judges; use dealbreakers for mandatory constraints", ErrBadRequest, cr.Name)
+			}
+		}
+	}
+
 	// Phase 1: Deterministic structured-attribute dealbreaker checks (no model call required).
 	works := make([]candWork, len(req.Candidates))
 	var eligibleIdxs []int
@@ -383,7 +391,7 @@ func (e *Engine) Rank(ctx context.Context, req Request) (*Result, error) {
 	res.ModelRev = jResp.ModelRev
 	res.CalibrationState = jResp.CalibrationState
 
-	// Normalize rubric criteria weights for honest per-criterion breakdown.
+	// Collect rubric criterion names purely for grounded attribute explanations (never fabricate per-criterion model scores).
 	normCriteria := normalizeCriteria(req.Rubric)
 	var topScore, secondScore float64 = -1, -1
 	var scoredCount int64
@@ -414,27 +422,18 @@ func (e *Engine) Rank(ctx context.Context, req Request) (*Result, error) {
 			}
 		}
 
-		// Populate per-criterion score breakdown & concise grounded explanation.
+		// Record only aggregate-score grounded explanations; do NOT duplicate the aggregate score
+		// across criteria as fake Source="model" per-criterion scores.
 		var reasons []string
 		for _, cr := range normCriteria {
-			// Deterministic attribute presence boosts transparency when rubric criteria reference attribute keys.
-			cs := raw
-			src := "model"
 			if attrVal, hasAttr := w.cand.Attributes[cr.Name]; hasAttr && strings.TrimSpace(attrVal) != "" {
 				reasons = append(reasons, fmt.Sprintf("%s=%s", cr.Name, attrVal))
 			}
-			w.critScores = append(w.critScores, CriterionScore{
-				Name:         cr.Name,
-				Weight:       cr.Weight,
-				RawScore:     cs,
-				Contribution: cs * cr.Weight,
-				Source:       src,
-			})
 		}
 		if len(reasons) > 0 {
-			w.explanation = fmt.Sprintf("score=%.3f (%s, %s; %s)", w.score, activeJudge.Name(), sc.DecisionType, strings.Join(reasons, ", "))
+			w.explanation = fmt.Sprintf("aggregate score=%.3f (%s, %s; %s)", w.score, activeJudge.Name(), sc.DecisionType, strings.Join(reasons, ", "))
 		} else {
-			w.explanation = fmt.Sprintf("score=%.3f (%s, %s; calibration=%s)", w.score, activeJudge.Name(), sc.DecisionType, w.calState)
+			w.explanation = fmt.Sprintf("aggregate score=%.3f (%s, %s; calibration=%s)", w.score, activeJudge.Name(), sc.DecisionType, w.calState)
 		}
 
 		if w.score > topScore {

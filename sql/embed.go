@@ -52,3 +52,6 @@ var Migration0016SQL string
 
 //go:embed 0017_tagger_backfill.sql
 var Migration0017SQL string
+
+//go:embed 0018_change_feed_txid.sql
+var Migration0018SQL string

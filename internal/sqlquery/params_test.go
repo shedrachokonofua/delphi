@@ -150,3 +150,18 @@ func TestParameterizedSQLRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestParameterizedSQLNullEmitsTypedSafeNull(t *testing.T) {
+	col := testColNotes()
+	ac := AuthorizedCollection{Collection: col}
+	cat := BuildSingleCollectionCatalog(ac, []AuthorizedCollection{ac})
+	plan, err := CompileWithParams(cat, `SELECT external_id FROM records WHERE :opt IS NULL`, map[string]Param{
+		"opt": {Kind: "null"},
+	})
+	if err != nil {
+		t.Fatalf("expected kind=null param to compile cleanly, got %v", err)
+	}
+	if !strings.Contains(plan.compiledBody, "NULL IS NULL") {
+		t.Fatalf("expected literal NULL in IS NULL predicate (no bare untyped $N), got SQL: %s", plan.compiledBody)
+	}
+}

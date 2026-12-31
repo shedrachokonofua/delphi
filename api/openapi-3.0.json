@@ -229,8 +229,8 @@
             "type": "string"
           },
           "after_seq": {
-            "description": "Resume strictly after this decimal change sequence cursor (default 0).",
-            "pattern": "^[0-9]+$",
+            "description": "Resume strictly after this commit-safe cursor ('\u003ctxid\u003e:\u003cseq\u003e') or decimal sequence (default '0').",
+            "pattern": "^[0-9]+(:[0-9]+)?$",
             "type": "string"
           },
           "event_kinds": {
@@ -649,6 +649,9 @@
           "collection": {
             "type": "string"
           },
+          "coverage_known": {
+            "type": "boolean"
+          },
           "embedded_passages": {
             "format": "int64",
             "type": "integer"
@@ -704,6 +707,7 @@
           "pending_embed_jobs",
           "failed_embed_jobs",
           "generation_coverage",
+          "coverage_known",
           "exact",
           "measured_at"
         ],
@@ -1924,11 +1928,15 @@
             "readOnly": true,
             "type": "string"
           },
+          "interaction_id": {
+            "type": "string"
+          },
           "recorded": {
             "type": "boolean"
           }
         },
         "required": [
+          "interaction_id",
           "recorded"
         ],
         "type": "object"
@@ -7205,13 +7213,13 @@
             }
           },
           {
-            "description": "Compute exact counts (default true); pass false for instant reltuples estimates.",
+            "description": "Compute exact counts (default true); pass false for instant reltuples estimates (unscoped callers only; scoped callers always get exact tenant-filtered counts).",
             "explode": false,
             "in": "query",
             "name": "exact",
             "schema": {
               "default": true,
-              "description": "Compute exact counts (default true); pass false for instant reltuples estimates.",
+              "description": "Compute exact counts (default true); pass false for instant reltuples estimates (unscoped callers only; scoped callers always get exact tenant-filtered counts).",
               "type": "boolean"
             }
           }

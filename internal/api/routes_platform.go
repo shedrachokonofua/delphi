@@ -152,7 +152,8 @@ type FeedbackRequest struct {
 }
 
 type FeedbackResult struct {
-	Recorded bool `json:"recorded"`
+	InteractionID string `json:"interaction_id"`
+	Recorded      bool   `json:"recorded"`
 }
 
 type RetractFeedbackResult struct {
@@ -621,13 +622,22 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		Tags:        []string{"Collections"},
 	}, func(ctx context.Context, in *struct {
 		Col   string `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
-		Exact bool   `query:"exact" default:"true" doc:"Compute exact counts (default true); pass false for instant reltuples estimates."`
+		Exact bool   `query:"exact" default:"true" doc:"Compute exact counts (default true); pass false for instant reltuples estimates (unscoped callers only; scoped callers always get exact tenant-filtered counts)."`
 	}) (*struct{ Body db.CoverageStats }, error) {
-		col, err := s.requireCollectionPerm(ctx, in.Col, "read")
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "read")
 		if err != nil {
 			return nil, err
 		}
-		st, err := s.Store.GetCoverage(ctx, col, in.Exact)
+		var scopeSQL string
+		var scopeArgs []any
+		if dec.MandatoryFilter != nil {
+			compiled, cerr := filter.CompilePredicateOnly(col, dec.MandatoryFilter, "r", "r", 1)
+			if cerr != nil {
+				return nil, huma.Error500InternalServerError(cerr.Error())
+			}
+			scopeSQL, scopeArgs = compiled.SQL, compiled.Args
+		}
+		st, err := s.Store.GetCoverageScoped(ctx, col, in.Exact, scopeSQL, scopeArgs)
 		if err != nil {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
@@ -662,7 +672,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		if p, ok := auth.PrincipalFromContext(ctx); ok {
 			iss, sub = p.Issuer, p.Subject
 		}
-		ok, err := s.Eval.RecordFeedback(ctx, eval.FeedbackInput{
+		iid, ok, err := s.Eval.RecordFeedbackWithID(ctx, eval.FeedbackInput{
 			InteractionID:    in.Body.InteractionID,
 			SearchID:         in.Body.SearchID,
 			CollectionID:     col.ID,
@@ -680,13 +690,16 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			SupersedesID:     in.Body.SupersedesID,
 			Metadata:         in.Body.Metadata,
 		})
+		if errors.Is(err, eval.ErrNotFound) {
+			return nil, huma.Error404NotFound(err.Error())
+		}
 		if errors.Is(err, eval.ErrBadRequest) {
 			return nil, huma.Error422UnprocessableEntity(err.Error())
 		}
 		if err != nil {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
-		return &struct{ Body FeedbackResult }{Body: FeedbackResult{Recorded: ok}}, nil
+		return &struct{ Body FeedbackResult }{Body: FeedbackResult{InteractionID: iid, Recorded: ok}}, nil
 	})
 
 	// 2b. Undo / Retract Feedback
@@ -742,7 +755,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		if p, ok := auth.PrincipalFromContext(ctx); ok {
 			iss, sub = p.Issuer, p.Subject
 		}
-		ok, err := s.Eval.RecordFeedback(ctx, eval.FeedbackInput{
+		iid, ok, err := s.Eval.RecordFeedbackWithID(ctx, eval.FeedbackInput{
 			InteractionID:    in.Body.InteractionID,
 			SearchID:         in.Body.SearchID,
 			CollectionID:     col.ID,
@@ -760,13 +773,16 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			SupersedesID:     in.InteractionID,
 			Metadata:         in.Body.Metadata,
 		})
+		if errors.Is(err, eval.ErrNotFound) {
+			return nil, huma.Error404NotFound(err.Error())
+		}
 		if errors.Is(err, eval.ErrBadRequest) {
 			return nil, huma.Error422UnprocessableEntity(err.Error())
 		}
 		if err != nil {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
-		return &struct{ Body FeedbackResult }{Body: FeedbackResult{Recorded: ok}}, nil
+		return &struct{ Body FeedbackResult }{Body: FeedbackResult{InteractionID: iid, Recorded: ok}}, nil
 	})
 
 	// 3. Golden Sets & Async P2 Evaluation
@@ -1051,7 +1067,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 				ScopeHash:       dec.ScopeHash,
 			})
 		}
-		resp, err := s.Search.SearchFederated(ctx, search.FederatedRequest{
+		freq := search.FederatedRequest{
 			Query:            in.Body.Query,
 			Targets:          targets,
 			Limit:            in.Body.Limit,
@@ -1062,7 +1078,11 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			JudgeCriteria:    in.Body.JudgeCriteria,
 			PartialFailure:   in.Body.PartialFailure,
 			Explain:          in.Body.Explain,
-		})
+		}
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			freq.CallerIssuer, freq.CallerSubject = p.Issuer, p.Subject
+		}
+		resp, err := s.Search.SearchFederated(ctx, freq)
 		if failed := searchError(ctx, err); failed != nil {
 			return nil, failed
 		}
@@ -1849,7 +1869,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 
 	// 15. Permission-Aware, Cursor-Resumable Change Feed
 	type changesPullRequest struct {
-		AfterSeq   string   `json:"after_seq,omitempty" pattern:"^[0-9]+$" required:"false" doc:"Resume strictly after this decimal change sequence cursor (default 0)."`
+		AfterSeq   string   `json:"after_seq,omitempty" pattern:"^[0-9]+(:[0-9]+)?$" required:"false" doc:"Resume strictly after this commit-safe cursor ('<txid>:<seq>') or decimal sequence (default '0')."`
 		EventKinds []string `json:"event_kinds,omitempty" maxItems:"5" doc:"Optional filter: upsert, delete, semantic_ready, derived_updated, rubric_invalidated."`
 		Limit      int      `json:"limit,omitempty" minimum:"1" maximum:"500" required:"false"`
 	}
@@ -1868,19 +1888,12 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		if err != nil {
 			return nil, err
 		}
-		var afterSeq int64
-		if strings.TrimSpace(in.Body.AfterSeq) != "" {
-			afterSeq, err = strconv.ParseInt(strings.TrimSpace(in.Body.AfterSeq), 10, 64)
-			if err != nil || afterSeq < 0 {
-				return nil, huma.Error422UnprocessableEntity("invalid after_seq")
-			}
-		}
 		svc := s.Changes
 		if svc == nil {
 			svc = changes.NewService(s.Store)
 		}
 		res, err := svc.ListChanges(ctx, col, changes.Request{
-			AfterSeq:        afterSeq,
+			AfterCursor:     strings.TrimSpace(in.Body.AfterSeq),
 			EventKinds:      in.Body.EventKinds,
 			Limit:           in.Body.Limit,
 			MandatoryFilter: dec.MandatoryFilter,
@@ -2018,7 +2031,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		Col  string                     `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body StartTaggerBackfillRequest `json:"body"`
 	}) (*struct{ Body TaggerBackfillRunDTO }, error) {
-		col, err := s.requireCollectionPerm(ctx, in.Col, "admin")
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "admin")
 		if err != nil {
 			return nil, err
 		}
@@ -2035,7 +2048,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		}
 		run, err := svc.StartBackfill(ctx, col, tagger.StartRequest{
 			Taggers:           in.Body.Taggers,
-			Filter:            userFilter,
+			Filter:            filter.Intersect(dec.MandatoryFilter, userFilter),
 			StaleOnly:         in.Body.StaleOnly,
 			ExpectedModelRevs: in.Body.ExpectedModelRevs,
 			BatchSize:         in.Body.BatchSize,
@@ -2157,7 +2170,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		Col  string                       `path:"col" pattern:"^[a-z0-9][a-z0-9._-]{0,62}$"`
 		Body ManualDerivedOverrideRequest `json:"body"`
 	}) (*struct{ Body ManualDerivedOverrideResult }, error) {
-		col, err := s.requireCollectionPerm(ctx, in.Col, "write")
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Col, "write")
 		if err != nil {
 			return nil, err
 		}
@@ -2165,7 +2178,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		if svc == nil {
 			svc = tagger.NewService(s.Store)
 		}
-		if err := svc.SetManualDerived(ctx, col, in.Body.ExternalID, in.Body.Key, in.Body.Label, in.Body.Note); err != nil {
+		if err := svc.SetManualDerived(ctx, col, dec.MandatoryFilter, in.Body.ExternalID, in.Body.Key, in.Body.Label, in.Body.Note); err != nil {
 			if errors.Is(err, tagger.ErrBadRequest) {
 				return nil, huma.Error422UnprocessableEntity(err.Error())
 			}
@@ -2306,13 +2319,10 @@ func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	var afterSeq int64
-	if raw := strings.TrimSpace(r.URL.Query().Get("after_seq")); raw != "" {
-		afterSeq, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || afterSeq < 0 {
-			http.Error(w, "invalid after_seq", http.StatusUnprocessableEntity)
-			return
-		}
+	cursor := strings.TrimSpace(r.URL.Query().Get("after_seq"))
+	if _, _, _, verr := changes.ParseCursor(cursor); verr != nil {
+		http.Error(w, verr.Error(), http.StatusUnprocessableEntity)
+		return
 	}
 	var kinds []string
 	if raw := strings.TrimSpace(r.URL.Query().Get("kinds")); raw != "" {
@@ -2333,6 +2343,32 @@ func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
 		if v, perr := strconv.Atoi(raw); perr == nil && v > 0 && v <= 1000 {
 			maxEvents = v
 		}
+	}
+	maxDur := 5 * time.Minute
+	if raw := strings.TrimSpace(r.URL.Query().Get("max_duration_s")); raw != "" {
+		if v, perr := strconv.Atoi(raw); perr == nil && v >= 1 && v <= 300 {
+			maxDur = time.Duration(v) * time.Second
+		}
+	}
+	streamCtx, streamCancel := context.WithTimeout(ctx, maxDur)
+	defer streamCancel()
+
+	tokenExpired := func(c context.Context) bool {
+		p, ok := auth.PrincipalFromContext(c)
+		if !ok || p.Claims == nil {
+			return false
+		}
+		if rawExp, has := p.Claims["exp"]; has {
+			switch exp := rawExp.(type) {
+			case float64:
+				return time.Now().Unix() >= int64(exp)
+			case json.Number:
+				if v, e := exp.Int64(); e == nil {
+					return time.Now().Unix() >= v
+				}
+			}
+		}
+		return false
 	}
 
 	flusher, ok := w.(http.Flusher)
@@ -2356,8 +2392,21 @@ func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
 	defer ticker.Stop()
 
 	sendBatch := func() bool {
-		res, lerr := svc.ListChanges(ctx, col, changes.Request{
-			AfterSeq:        afterSeq,
+		// Revalidate token expiry, collection grants, and current row-level scope on every batch.
+		if tokenExpired(streamCtx) {
+			_, _ = fmt.Fprintf(w, "event: stream_closed\ndata: {\"reason\":\"token_expired\"}\n\n")
+			flusher.Flush()
+			return false
+		}
+		curCol, curDec, aerr := s.resolveCollectionAccess(streamCtx, colName, "read")
+		if aerr != nil {
+			_, _ = fmt.Fprintf(w, "event: stream_closed\ndata: {\"reason\":\"access_revoked\"}\n\n")
+			flusher.Flush()
+			return false
+		}
+		col, dec = curCol, curDec
+		res, lerr := svc.ListChanges(streamCtx, col, changes.Request{
+			AfterCursor:     cursor,
 			EventKinds:      kinds,
 			Limit:           100,
 			MandatoryFilter: dec.MandatoryFilter,
@@ -2365,9 +2414,7 @@ func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
 		if lerr != nil {
 			return false
 		}
-		if next, perr := strconv.ParseInt(res.NextCursor, 10, 64); perr == nil {
-			afterSeq = next
-		}
+		cursor = res.NextCursor
 		for _, ev := range res.Events {
 			b, _ := json.Marshal(ev)
 			_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.Seq, ev.EventKind, b)
@@ -2378,7 +2425,7 @@ func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if len(res.Events) == 0 {
-			_, _ = fmt.Fprintf(w, ": heartbeat %d\n\n", afterSeq)
+			_, _ = fmt.Fprintf(w, ": heartbeat %s\n\n", cursor)
 		}
 		flusher.Flush()
 		return true
@@ -2389,7 +2436,9 @@ func (s *Server) handleChangesStream(w http.ResponseWriter, r *http.Request) {
 	}
 	for {
 		select {
-		case <-ctx.Done():
+		case <-streamCtx.Done():
+			_, _ = fmt.Fprintf(w, "event: stream_closed\ndata: {\"reason\":\"deadline_or_disconnect\"}\n\n")
+			flusher.Flush()
 			return
 		case <-ticker.C:
 			if !sendBatch() {

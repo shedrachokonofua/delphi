@@ -59,6 +59,7 @@ func (e *Engine) ScoreExhaustive(
 	}
 
 	scores := map[string]float64{}
+	evaluated := map[string]struct{}{}
 	rrfK := float64(prof.RRFK)
 	if rrfK <= 0 {
 		rrfK = 60
@@ -110,6 +111,7 @@ func (e *Engine) ScoreExhaustive(
 						cov.Capped = true
 						break
 					}
+					evaluated[extID] = struct{}{}
 					scores[extID] += 1.0 / (rrfK + float64(rank))
 				}
 			}
@@ -163,6 +165,7 @@ func (e *Engine) ScoreExhaustive(
 							continue
 						}
 						seen[p.ExternalID] = true
+						evaluated[p.ExternalID] = struct{}{}
 						rank++
 						scores[p.ExternalID] += 1.0 / (rrfK + float64(rank))
 					}
@@ -171,9 +174,9 @@ func (e *Engine) ScoreExhaustive(
 		}
 	}
 
-	if cov.Capped {
-		cov.Processed = int64(maxRecords)
-		cov.Excluded = max(0, cov.Eligible-cov.Processed)
+	if cov.Capped || len(cov.DegradedLegs) > 0 {
+		cov.Processed = min(cov.Eligible, int64(len(evaluated)))
+		cov.Excluded = max(0, cov.Eligible-cov.Processed-cov.Unembedded)
 	} else {
 		cov.Processed = max(0, cov.Eligible-cov.Unembedded)
 		cov.Excluded = 0

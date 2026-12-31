@@ -20,6 +20,7 @@ var (
 	ErrBadRequest  = errors.New("bad tagger backfill request")
 	ErrRunNotFound = errors.New("tagger backfill run not found")
 	ErrNotFound    = errors.New("record not found")
+	ErrLeaseLost   = errors.New("tagger backfill worker lease lost")
 )
 
 const (
@@ -321,7 +322,7 @@ func (s *Service) StartBackfill(ctx context.Context, col *db.Collection, req Sta
 	}
 
 	if req.Sync {
-		_ = s.RunTaggerBackfill(ctx, col.ID, runID, batchSize)
+		_ = s.RunTaggerBackfill(ctx, col.ID, runID, batchSize, 0, uuid.Nil)
 		return s.GetRun(ctx, col, runID)
 	}
 
@@ -343,7 +344,9 @@ func (s *Service) StartBackfill(ctx context.Context, col *db.Collection, req Sta
 
 // RunTaggerBackfill executes a selective, keyset-checkpointed, cancellable backfill run.
 // Manual judgments (source == 'manual') are never enqueued and increment records_skipped_manual.
-func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.UUID, batchSize int) error {
+// When jobID > 0, each batch renews and fences writes against (jobID, leaseToken) so reclaimed
+// workers cannot overlap or overwrite checkpoints.
+func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.UUID, batchSize int, jobID int64, leaseToken uuid.UUID) error {
 	if batchSize <= 0 {
 		batchSize = DefaultBatchSize
 	}
@@ -351,6 +354,9 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 		batchSize = MaxBatchSize
 	}
 	failRun := func(runErr error) error {
+		if errors.Is(runErr, ErrLeaseLost) {
+			return runErr
+		}
 		msg := runErr.Error()
 		if len(msg) > 1024 {
 			msg = msg[:1024]
@@ -362,6 +368,27 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 			runID, msg,
 		)
 		return runErr
+	}
+	renewLease := func() error {
+		if jobID <= 0 {
+			return nil
+		}
+		tag, rerr := s.Store.Pool.Exec(ctx, `
+			UPDATE public.jobs
+			SET lease_until = now() + interval '2 minutes'
+			WHERE id = $1 AND lease_token = $2 AND status = 'processing'`,
+			jobID, leaseToken,
+		)
+		if rerr != nil {
+			return rerr
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrLeaseLost
+		}
+		return nil
+	}
+	if err := renewLease(); err != nil {
+		return err
 	}
 
 	col, err := s.Store.GetCollectionByID(ctx, colID)
@@ -425,6 +452,9 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 		if err := ctx.Err(); err != nil {
 			return failRun(err)
 		}
+		if err := renewLease(); err != nil {
+			return err
+		}
 		var shouldCancel bool
 		if err := s.Store.Pool.QueryRow(ctx, `SELECT cancel_requested FROM public.tagger_backfill_runs WHERE id = $1`, runID).Scan(&shouldCancel); err != nil {
 			return failRun(err)
@@ -438,6 +468,20 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 		tx, err := s.Store.Pool.Begin(ctx)
 		if err != nil {
 			return failRun(err)
+		}
+		if jobID > 0 {
+			var ownsLease bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS (SELECT 1 FROM public.jobs WHERE id = $1 AND lease_token = $2 AND status = 'processing')`,
+				jobID, leaseToken,
+			).Scan(&ownsLease); err != nil {
+				_ = tx.Rollback(ctx)
+				return failRun(err)
+			}
+			if !ownsLease {
+				_ = tx.Rollback(ctx)
+				return ErrLeaseLost
+			}
 		}
 		args := append([]any{lastID, batchSize}, compiled.Args...)
 		rows, err := tx.Query(ctx, fmt.Sprintf(`
@@ -509,7 +553,7 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 					BackfillRunID:    runID.String(),
 				})
 				tKey := fmt.Sprintf("tag:%s:c%d:r%d", tg.Name, col.ID, rr.id)
-				if _, err := tx.Exec(ctx, `
+				jtag, jerr := tx.Exec(ctx, `
 					INSERT INTO public.jobs (priority, job_kind, dedupe_key, collection_id, generation_id, record_id, epoch_seq, record_version, payload, status, lease_token, lease_until, attempts, last_error, available_at)
 					VALUES (2, 'tag', $1, $2, NULL, $3, $4, $5, $6::jsonb, 'pending', NULL, NULL, 0, '', now())
 					ON CONFLICT (dedupe_key) DO UPDATE SET
@@ -521,11 +565,18 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 						lease_until = NULL,
 						attempts = 0,
 						last_error = '',
-						available_at = now()`,
+						available_at = now()
+					WHERE (public.jobs.epoch_seq, public.jobs.record_version) < (EXCLUDED.epoch_seq, EXCLUDED.record_version)
+					   OR ((public.jobs.epoch_seq, public.jobs.record_version) = (EXCLUDED.epoch_seq, EXCLUDED.record_version)
+					       AND public.jobs.status <> 'processing')`,
 					tKey, col.ID, rr.id, rr.epochSeq, rr.version, tPayload,
-				); err != nil {
+				)
+				if jerr != nil {
 					_ = tx.Rollback(ctx)
-					return failRun(err)
+					return failRun(jerr)
+				}
+				if jtag.RowsAffected() == 0 {
+					continue
 				}
 				if _, err := db.AppendChangeEventTx(ctx, tx, db.ChangeEvent{
 					CollectionID:   col.ID,
@@ -560,6 +611,9 @@ func (s *Service) RunTaggerBackfill(ctx context.Context, colID int, runID uuid.U
 		}
 	}
 
+	if err := renewLease(); err != nil {
+		return err
+	}
 	_, err = s.Store.Pool.Exec(ctx, `
 		UPDATE public.tagger_backfill_runs
 		SET status = CASE WHEN cancel_requested THEN 'cancelled' ELSE 'completed' END,
@@ -589,12 +643,16 @@ func (s *Service) CancelBackfill(ctx context.Context, col *db.Collection, runID 
 }
 
 // SetManualDerived records a human-verified override at records.derived[key] with source="manual",
-// protecting it permanently from future auto-taggers and rubric backfills.
-func (s *Service) SetManualDerived(ctx context.Context, col *db.Collection, externalID, key, label, note string) error {
+// protecting it permanently from future auto-taggers and rubric backfills while enforcing mandatory write scope.
+func (s *Service) SetManualDerived(ctx context.Context, col *db.Collection, mandatory *filter.Node, externalID, key, label, note string) error {
 	key = strings.TrimSpace(key)
 	label = strings.TrimSpace(label)
 	if key == "" || label == "" {
 		return fmt.Errorf("%w: derived key and label are required", ErrBadRequest)
+	}
+	compiled, err := filter.CompilePredicateOnly(col, mandatory, "r", "r", 3)
+	if err != nil {
+		return err
 	}
 	tx, err := s.Store.Pool.Begin(ctx)
 	if err != nil {
@@ -611,13 +669,14 @@ func (s *Service) SetManualDerived(ctx context.Context, col *db.Collection, exte
 			"updated_at": time.Now().UTC().Format(time.RFC3339),
 		},
 	})
+	args := append([]any{externalID, payload}, compiled.Args...)
 	var recVer, writeSeq int64
 	err = tx.QueryRow(ctx, fmt.Sprintf(`
-		UPDATE %s
-		SET derived = derived || $2::jsonb, updated_at = now()
-		WHERE external_id = $1 AND NOT deleted
-		RETURNING version, write_seq`, col.RecordsTable()),
-		externalID, payload,
+		UPDATE %s r
+		SET derived = r.derived || $2::jsonb, updated_at = now()
+		WHERE r.external_id = $1 AND NOT r.deleted AND %s
+		RETURNING r.version, r.write_seq`, col.RecordsTable(), compiled.SQL),
+		args...,
 	).Scan(&recVer, &writeSeq)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound

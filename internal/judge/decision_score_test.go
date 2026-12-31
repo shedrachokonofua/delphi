@@ -238,3 +238,19 @@ func TestScoreReportsAMissedDeadline(t *testing.T) {
 		t.Fatalf("took %v", took)
 	}
 }
+
+func TestScoreRejectsMultimodalImageOnTextOnlyDecisions(t *testing.T) {
+	srv := newDecisionServer(t)
+	_, err := srv.judge().Score(context.Background(), ScoreRequest{
+		Query: "pick best boot",
+		Candidates: []Candidate{
+			{Key: "img-1", Text: "matte boot", ImageDataURI: "data:image/png;base64,AAAA"},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "multimodal image scoring is not supported") {
+		t.Fatalf("expected explicit unsupported multimodal error instead of fake marker, got %v", err)
+	}
+	if n, _ := srv.scored(); n != 0 {
+		t.Fatalf("expected 0 HTTP requests for unsupported image payload, got %d", n)
+	}
+}

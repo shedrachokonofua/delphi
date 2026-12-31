@@ -522,6 +522,11 @@ func (c *compiler) bindParamSlot(name string) (string, resolvedParam, error) {
 	if err != nil {
 		return "", rp, err
 	}
+	if rp.kind == "null" {
+		// Emit SQL NULL directly so type-independent predicates like `WHERE :opt IS NULL`
+		// prepare cleanly instead of failing with an indeterminate bare `$N` parameter type.
+		return "NULL", rp, nil
+	}
 	if slot, ok := c.paramSlots[name]; ok {
 		return slot, rp, nil
 	}

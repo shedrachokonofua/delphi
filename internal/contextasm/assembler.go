@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -300,8 +301,8 @@ func (a *Assembler) Assemble(ctx context.Context, col *db.Collection, req Reques
 }
 
 func scanContextChunks(rows pgx.Rows, maxTokens, usedTokens int) ([]ChunkItem, int, bool, error) {
-	chunks := []ChunkItem{}
-	truncated := false
+	var all []ChunkItem
+	centerIdx := -1
 	for rows.Next() {
 		var cid, mod, txt string
 		var cidx, tok int
@@ -309,20 +310,18 @@ func scanContextChunks(rows pgx.Rows, maxTokens, usedTokens int) ([]ChunkItem, i
 		var locRaw, provRaw []byte
 		var isCenter bool
 		if err := rows.Scan(&cid, &cidx, &mod, &txt, &mURI, &mMime, &locRaw, &tok, &provRaw, &isCenter); err != nil {
-			return nil, usedTokens, truncated, err
+			return nil, usedTokens, false, err
 		}
-		if len(chunks) > 0 && usedTokens+tok > maxTokens {
-			truncated = true
-			break
-		}
-		usedTokens += tok
 		prov := map[string]string{}
 		_ = json.Unmarshal(provRaw, &prov)
 		var loc map[string]any
 		if len(locRaw) > 2 {
 			_ = json.Unmarshal(locRaw, &loc)
 		}
-		chunks = append(chunks, ChunkItem{
+		if isCenter {
+			centerIdx = cidx
+		}
+		all = append(all, ChunkItem{
 			ChunkID:    cid,
 			ChunkIndex: cidx,
 			Modality:   mod,
@@ -336,7 +335,45 @@ func scanContextChunks(rows pgx.Rows, maxTokens, usedTokens int) ([]ChunkItem, i
 		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, usedTokens, truncated, err
+		return nil, usedTokens, false, err
 	}
+	if len(all) == 0 {
+		return []ChunkItem{}, usedTokens, false, nil
+	}
+
+	// Reserve the requested center chunk first, then fit nearest neighbors, then restore document order.
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].IsCenter != all[j].IsCenter {
+			return all[i].IsCenter
+		}
+		if centerIdx >= 0 {
+			di := all[i].ChunkIndex - centerIdx
+			if di < 0 {
+				di = -di
+			}
+			dj := all[j].ChunkIndex - centerIdx
+			if dj < 0 {
+				dj = -dj
+			}
+			if di != dj {
+				return di < dj
+			}
+		}
+		return all[i].ChunkIndex < all[j].ChunkIndex
+	})
+
+	chunks := make([]ChunkItem, 0, len(all))
+	truncated := false
+	for _, item := range all {
+		if len(chunks) > 0 && usedTokens+item.TokenCount > maxTokens {
+			truncated = true
+			continue
+		}
+		usedTokens += item.TokenCount
+		chunks = append(chunks, item)
+	}
+	sort.SliceStable(chunks, func(i, j int) bool {
+		return chunks[i].ChunkIndex < chunks[j].ChunkIndex
+	})
 	return chunks, usedTokens, truncated, nil
 }

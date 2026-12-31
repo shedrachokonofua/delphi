@@ -222,11 +222,10 @@ func (j *LiteLLMDecisionJudge) scorePassages(ctx context.Context, req ScoreReque
 	questions := make([]map[string]any, len(ps))
 	position := make(map[string]int, len(ps))
 	for i, p := range ps {
-		fmt.Fprintf(&input, "[P%d]\n%s\n", i, p.text)
 		if p.imageDataURI != "" {
-			fmt.Fprintf(&input, "[P%d_IMAGE_ATTACHED]\n", i)
+			return nil, "", fmt.Errorf("%s: multimodal image scoring is not supported on text-only /v1/decisions endpoint", j.ProviderName)
 		}
-		input.WriteString("\n")
+		fmt.Fprintf(&input, "[P%d]\n%s\n\n", i, p.text)
 		name := fmt.Sprintf("p_%d", i)
 		position[name] = i
 		if req.Mode == "rubric" {

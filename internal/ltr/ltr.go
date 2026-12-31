@@ -336,39 +336,24 @@ func (s *Service) LoadClickPriors(ctx context.Context, colID int, externalIDs []
 	return s.LoadClickPriorsForCaller(ctx, colID, "", "", externalIDs)
 }
 
-// LoadClickPriorsForCaller scopes relevance click priors to a specific authenticated principal when provided,
-// preventing cross-user feedback leakage inside shared collections.
+// LoadClickPriorsForCaller scopes relevance click priors strictly to a verified authenticated principal.
+// When issuer or subject is missing, it fails closed with an empty map so callers never inherit another user's priors.
 func (s *Service) LoadClickPriorsForCaller(ctx context.Context, colID int, issuer, subject string, externalIDs []string) map[string]float64 {
 	out := map[string]float64{}
-	if s == nil || s.Store == nil || len(externalIDs) == 0 {
+	if s == nil || s.Store == nil || len(externalIDs) == 0 || issuer == "" || subject == "" {
 		return out
 	}
-	var rows pgx.Rows
-	var err error
-	if issuer != "" && subject != "" {
-		rows, err = s.Store.Pool.Query(ctx, `
-			SELECT record_external_id, SUM(weight)
-			FROM feedback_events
-			WHERE collection_id = $1 AND record_external_id = ANY($2)
-			  AND issuer = $3 AND subject = $4
-			  AND dimension = 'relevance'
-			  AND retracted_at IS NULL
-			  AND (expires_at IS NULL OR expires_at > now())
-			GROUP BY record_external_id`,
-			colID, externalIDs, issuer, subject,
-		)
-	} else {
-		rows, err = s.Store.Pool.Query(ctx, `
-			SELECT record_external_id, SUM(weight)
-			FROM feedback_events
-			WHERE collection_id = $1 AND record_external_id = ANY($2)
-			  AND dimension = 'relevance'
-			  AND retracted_at IS NULL
-			  AND (expires_at IS NULL OR expires_at > now())
-			GROUP BY record_external_id`,
-			colID, externalIDs,
-		)
-	}
+	rows, err := s.Store.Pool.Query(ctx, `
+		SELECT record_external_id, SUM(weight)
+		FROM feedback_events
+		WHERE collection_id = $1 AND record_external_id = ANY($2)
+		  AND issuer = $3 AND subject = $4
+		  AND dimension = 'relevance'
+		  AND retracted_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > now())
+		GROUP BY record_external_id`,
+		colID, externalIDs, issuer, subject,
+	)
 	if err != nil {
 		return out
 	}
