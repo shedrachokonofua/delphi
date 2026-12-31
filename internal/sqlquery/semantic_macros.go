@@ -43,18 +43,27 @@ func (c *compiler) compileDelphiMatchMacro(fc *FuncCallExpr, scope *selectScope)
 		targetCol = c.catalog.PrimaryCol
 		switch len(fc.Args) {
 		case 1:
-			ql, ok := fc.Args[0].(*StringLit)
+			qv, ok, aerr := c.extractStringArg(fc.Args[0])
+			if aerr != nil {
+				return "", aerr
+			}
 			if !ok {
-				return "", fmt.Errorf("%w: delphi_match('query' [, threshold]) requires string literal query", ErrInvalid)
+				return "", fmt.Errorf("%w: delphi_match('query' [, threshold]) requires string literal or :param query", ErrInvalid)
 			}
-			queryStr = ql.Val
+			queryStr = qv
 		case 2:
-			ql, ok0 := fc.Args[0].(*StringLit)
-			th, ok1 := extractNumericLiteral(fc.Args[1])
-			if !ok0 || !ok1 {
-				return "", fmt.Errorf("%w: delphi_match('query', threshold) requires string literal query and numeric threshold", ErrInvalid)
+			qv, ok0, aerr := c.extractStringArg(fc.Args[0])
+			if aerr != nil {
+				return "", aerr
 			}
-			queryStr = ql.Val
+			th, ok1, terr := c.extractNumericArg(fc.Args[1])
+			if terr != nil {
+				return "", terr
+			}
+			if !ok0 || !ok1 {
+				return "", fmt.Errorf("%w: delphi_match('query', threshold) requires string literal/:param query and numeric literal/:param threshold", ErrInvalid)
+			}
+			queryStr = qv
 			threshold = th
 		default:
 			return "", fmt.Errorf("%w: delphi_match() takes 1 or 2 args in single-collection SQL", ErrInvalid)
@@ -62,28 +71,43 @@ func (c *compiler) compileDelphiMatchMacro(fc *FuncCallExpr, scope *selectScope)
 	} else {
 		switch len(fc.Args) {
 		case 2:
-			cl, ok0 := fc.Args[0].(*StringLit)
-			ql, ok1 := fc.Args[1].(*StringLit)
+			cv, ok0, cerr := c.extractStringArg(fc.Args[0])
+			if cerr != nil {
+				return "", cerr
+			}
+			qv, ok1, qerr := c.extractStringArg(fc.Args[1])
+			if qerr != nil {
+				return "", qerr
+			}
 			if !ok0 || !ok1 {
-				return "", fmt.Errorf("%w: delphi_match('col', 'query' [, threshold]) requires string literals", ErrInvalid)
+				return "", fmt.Errorf("%w: delphi_match('col', 'query' [, threshold]) requires string literals or :params", ErrInvalid)
 			}
-			targetCol, err = c.resolveMacroCollection(cl.Val)
+			targetCol, err = c.resolveMacroCollection(cv)
 			if err != nil {
 				return "", err
 			}
-			queryStr = ql.Val
+			queryStr = qv
 		case 3:
-			cl, ok0 := fc.Args[0].(*StringLit)
-			ql, ok1 := fc.Args[1].(*StringLit)
-			th, ok2 := extractNumericLiteral(fc.Args[2])
-			if !ok0 || !ok1 || !ok2 {
-				return "", fmt.Errorf("%w: delphi_match('col', 'query', threshold) requires string literals and numeric threshold", ErrInvalid)
+			cv, ok0, cerr := c.extractStringArg(fc.Args[0])
+			if cerr != nil {
+				return "", cerr
 			}
-			targetCol, err = c.resolveMacroCollection(cl.Val)
+			qv, ok1, qerr := c.extractStringArg(fc.Args[1])
+			if qerr != nil {
+				return "", qerr
+			}
+			th, ok2, terr := c.extractNumericArg(fc.Args[2])
+			if terr != nil {
+				return "", terr
+			}
+			if !ok0 || !ok1 || !ok2 {
+				return "", fmt.Errorf("%w: delphi_match('col', 'query', threshold) requires string literals/:params and numeric threshold", ErrInvalid)
+			}
+			targetCol, err = c.resolveMacroCollection(cv)
 			if err != nil {
 				return "", err
 			}
-			queryStr = ql.Val
+			queryStr = qv
 			threshold = th
 		default:
 			return "", fmt.Errorf("%w: delphi_match() takes 2 or 3 args in cross-collection SQL", ErrInvalid)
@@ -123,26 +147,35 @@ func (c *compiler) compileDelphiSimilarMacro(fc *FuncCallExpr, scope *selectScop
 		if len(fc.Args) != 1 {
 			return "", fmt.Errorf("%w: delphi_similar('external_id') takes 1 argument", ErrInvalid)
 		}
-		sl, ok := fc.Args[0].(*StringLit)
-		if !ok || strings.TrimSpace(sl.Val) == "" {
-			return "", fmt.Errorf("%w: delphi_similar() requires non-empty string literal external_id", ErrInvalid)
+		sv, ok, serr := c.extractStringArg(fc.Args[0])
+		if serr != nil {
+			return "", serr
+		}
+		if !ok || strings.TrimSpace(sv) == "" {
+			return "", fmt.Errorf("%w: delphi_similar() requires non-empty string literal or :param external_id", ErrInvalid)
 		}
 		targetCol = c.catalog.PrimaryCol
-		seedID = strings.TrimSpace(sl.Val)
+		seedID = strings.TrimSpace(sv)
 	} else {
 		if len(fc.Args) != 2 {
 			return "", fmt.Errorf("%w: delphi_similar('col', 'external_id') takes 2 arguments", ErrInvalid)
 		}
-		cl, ok0 := fc.Args[0].(*StringLit)
-		sl, ok1 := fc.Args[1].(*StringLit)
-		if !ok0 || !ok1 || strings.TrimSpace(sl.Val) == "" {
-			return "", fmt.Errorf("%w: delphi_similar('col', 'external_id') requires string literals", ErrInvalid)
+		cv, ok0, cerr := c.extractStringArg(fc.Args[0])
+		if cerr != nil {
+			return "", cerr
 		}
-		targetCol, err = c.resolveMacroCollection(cl.Val)
+		sv, ok1, serr := c.extractStringArg(fc.Args[1])
+		if serr != nil {
+			return "", serr
+		}
+		if !ok0 || !ok1 || strings.TrimSpace(sv) == "" {
+			return "", fmt.Errorf("%w: delphi_similar('col', 'external_id') requires string literals or :params", ErrInvalid)
+		}
+		targetCol, err = c.resolveMacroCollection(cv)
 		if err != nil {
 			return "", err
 		}
-		seedID = strings.TrimSpace(sl.Val)
+		seedID = strings.TrimSpace(sv)
 	}
 	idSQL, err := inferExternalIDExpr(scope, targetCol.Collection.ID)
 	if err != nil {
@@ -174,18 +207,27 @@ func (c *compiler) compileDelphiNeighborsMacro(fc *FuncCallExpr, scope *selectSc
 		targetCol = c.catalog.PrimaryCol
 		switch len(fc.Args) {
 		case 1:
-			sl, ok := fc.Args[0].(*StringLit)
+			sv, ok, serr := c.extractStringArg(fc.Args[0])
+			if serr != nil {
+				return "", serr
+			}
 			if !ok {
-				return "", fmt.Errorf("%w: delphi_neighbors('external_id' [, hops]) requires string literal", ErrInvalid)
+				return "", fmt.Errorf("%w: delphi_neighbors('external_id' [, hops]) requires string literal or :param", ErrInvalid)
 			}
-			seedID = strings.TrimSpace(sl.Val)
+			seedID = strings.TrimSpace(sv)
 		case 2:
-			sl, ok0 := fc.Args[0].(*StringLit)
-			hv, ok1 := extractNumericLiteral(fc.Args[1])
-			if !ok0 || !ok1 {
-				return "", fmt.Errorf("%w: delphi_neighbors('external_id', hops) requires string literal and integer hops", ErrInvalid)
+			sv, ok0, serr := c.extractStringArg(fc.Args[0])
+			if serr != nil {
+				return "", serr
 			}
-			seedID = strings.TrimSpace(sl.Val)
+			hv, ok1, herr := c.extractNumericArg(fc.Args[1])
+			if herr != nil {
+				return "", herr
+			}
+			if !ok0 || !ok1 {
+				return "", fmt.Errorf("%w: delphi_neighbors('external_id', hops) requires string literal/:param and integer hops", ErrInvalid)
+			}
+			seedID = strings.TrimSpace(sv)
 			hops = int(hv)
 		default:
 			return "", fmt.Errorf("%w: delphi_neighbors() takes 1 or 2 args", ErrInvalid)
@@ -193,28 +235,43 @@ func (c *compiler) compileDelphiNeighborsMacro(fc *FuncCallExpr, scope *selectSc
 	} else {
 		switch len(fc.Args) {
 		case 2:
-			cl, ok0 := fc.Args[0].(*StringLit)
-			sl, ok1 := fc.Args[1].(*StringLit)
+			cv, ok0, cerr := c.extractStringArg(fc.Args[0])
+			if cerr != nil {
+				return "", cerr
+			}
+			sv, ok1, serr := c.extractStringArg(fc.Args[1])
+			if serr != nil {
+				return "", serr
+			}
 			if !ok0 || !ok1 {
-				return "", fmt.Errorf("%w: delphi_neighbors('col', 'external_id' [, hops]) requires string literals", ErrInvalid)
+				return "", fmt.Errorf("%w: delphi_neighbors('col', 'external_id' [, hops]) requires string literals or :params", ErrInvalid)
 			}
-			targetCol, err = c.resolveMacroCollection(cl.Val)
+			targetCol, err = c.resolveMacroCollection(cv)
 			if err != nil {
 				return "", err
 			}
-			seedID = strings.TrimSpace(sl.Val)
+			seedID = strings.TrimSpace(sv)
 		case 3:
-			cl, ok0 := fc.Args[0].(*StringLit)
-			sl, ok1 := fc.Args[1].(*StringLit)
-			hv, ok2 := extractNumericLiteral(fc.Args[2])
-			if !ok0 || !ok1 || !ok2 {
-				return "", fmt.Errorf("%w: delphi_neighbors('col', 'external_id', hops) requires string literals and integer hops", ErrInvalid)
+			cv, ok0, cerr := c.extractStringArg(fc.Args[0])
+			if cerr != nil {
+				return "", cerr
 			}
-			targetCol, err = c.resolveMacroCollection(cl.Val)
+			sv, ok1, serr := c.extractStringArg(fc.Args[1])
+			if serr != nil {
+				return "", serr
+			}
+			hv, ok2, herr := c.extractNumericArg(fc.Args[2])
+			if herr != nil {
+				return "", herr
+			}
+			if !ok0 || !ok1 || !ok2 {
+				return "", fmt.Errorf("%w: delphi_neighbors('col', 'external_id', hops) requires string literals/:params and integer hops", ErrInvalid)
+			}
+			targetCol, err = c.resolveMacroCollection(cv)
 			if err != nil {
 				return "", err
 			}
-			seedID = strings.TrimSpace(sl.Val)
+			seedID = strings.TrimSpace(sv)
 			hops = int(hv)
 		default:
 			return "", fmt.Errorf("%w: delphi_neighbors() takes 2 or 3 args in cross-collection SQL", ErrInvalid)
@@ -259,7 +316,10 @@ func (c *compiler) compileDelphiClusterMacro(fc *FuncCallExpr, scope *selectScop
 		if len(fc.Args) != 1 {
 			return "", fmt.Errorf("%w: delphi_cluster(k) takes 1 integer argument", ErrInvalid)
 		}
-		kv, ok := extractNumericLiteral(fc.Args[0])
+		kv, ok, kerr := c.extractNumericArg(fc.Args[0])
+		if kerr != nil {
+			return "", kerr
+		}
 		if !ok || kv < 1 || kv > 64 {
 			return "", fmt.Errorf("%w: delphi_cluster(k) requires 1 <= k <= 64", ErrInvalid)
 		}
@@ -269,12 +329,18 @@ func (c *compiler) compileDelphiClusterMacro(fc *FuncCallExpr, scope *selectScop
 		if len(fc.Args) != 2 {
 			return "", fmt.Errorf("%w: delphi_cluster('col', k) takes 2 arguments", ErrInvalid)
 		}
-		cl, ok0 := fc.Args[0].(*StringLit)
-		kv, ok1 := extractNumericLiteral(fc.Args[1])
-		if !ok0 || !ok1 || kv < 1 || kv > 64 {
-			return "", fmt.Errorf("%w: delphi_cluster('col', k) requires collection string and 1 <= k <= 64", ErrInvalid)
+		cv, ok0, cerr := c.extractStringArg(fc.Args[0])
+		if cerr != nil {
+			return "", cerr
 		}
-		targetCol, err = c.resolveMacroCollection(cl.Val)
+		kv, ok1, kerr := c.extractNumericArg(fc.Args[1])
+		if kerr != nil {
+			return "", kerr
+		}
+		if !ok0 || !ok1 || kv < 1 || kv > 64 {
+			return "", fmt.Errorf("%w: delphi_cluster('col', k) requires collection string/:param and 1 <= k <= 64", ErrInvalid)
+		}
+		targetCol, err = c.resolveMacroCollection(cv)
 		if err != nil {
 			return "", err
 		}
@@ -310,7 +376,10 @@ func (c *compiler) compileDelphiDeduplicateMacro(fc *FuncCallExpr, scope *select
 		switch len(fc.Args) {
 		case 0:
 		case 1:
-			tv, ok := extractNumericLiteral(fc.Args[0])
+			tv, ok, terr := c.extractNumericArg(fc.Args[0])
+			if terr != nil {
+				return "", terr
+			}
 			if !ok || tv <= 0 || tv > 1.0 {
 				return "", fmt.Errorf("%w: delphi_deduplicate(threshold) requires 0 < threshold <= 1.0", ErrInvalid)
 			}
@@ -321,21 +390,30 @@ func (c *compiler) compileDelphiDeduplicateMacro(fc *FuncCallExpr, scope *select
 	} else {
 		switch len(fc.Args) {
 		case 1:
-			cl, ok := fc.Args[0].(*StringLit)
-			if !ok {
-				return "", fmt.Errorf("%w: delphi_deduplicate('col' [, threshold]) requires collection string", ErrInvalid)
+			cv, ok, cerr := c.extractStringArg(fc.Args[0])
+			if cerr != nil {
+				return "", cerr
 			}
-			targetCol, err = c.resolveMacroCollection(cl.Val)
+			if !ok {
+				return "", fmt.Errorf("%w: delphi_deduplicate('col' [, threshold]) requires collection string or :param", ErrInvalid)
+			}
+			targetCol, err = c.resolveMacroCollection(cv)
 			if err != nil {
 				return "", err
 			}
 		case 2:
-			cl, ok0 := fc.Args[0].(*StringLit)
-			tv, ok1 := extractNumericLiteral(fc.Args[1])
-			if !ok0 || !ok1 || tv <= 0 || tv > 1.0 {
-				return "", fmt.Errorf("%w: delphi_deduplicate('col', threshold) requires collection string and 0 < threshold <= 1.0", ErrInvalid)
+			cv, ok0, cerr := c.extractStringArg(fc.Args[0])
+			if cerr != nil {
+				return "", cerr
 			}
-			targetCol, err = c.resolveMacroCollection(cl.Val)
+			tv, ok1, terr := c.extractNumericArg(fc.Args[1])
+			if terr != nil {
+				return "", terr
+			}
+			if !ok0 || !ok1 || tv <= 0 || tv > 1.0 {
+				return "", fmt.Errorf("%w: delphi_deduplicate('col', threshold) requires collection string/:param and 0 < threshold <= 1.0", ErrInvalid)
+			}
+			targetCol, err = c.resolveMacroCollection(cv)
 			if err != nil {
 				return "", err
 			}
@@ -383,38 +461,53 @@ func (c *compiler) compileDelphiFuzzyMacro(fc *FuncCallExpr, scope *selectScope)
 		if len(fc.Args) < 3 || len(fc.Args) > 5 {
 			return "", fmt.Errorf("%w: delphi_fuzzy('col', 'field', 'query' [, threshold [, 'match_mode']]) takes 3 to 5 arguments", ErrInvalid)
 		}
-		cl, ok := fc.Args[0].(*StringLit)
-		if !ok {
-			return "", fmt.Errorf("%w: delphi_fuzzy() first arg in cross-collection SQL must be collection string literal", ErrInvalid)
+		cv, ok, cerr := c.extractStringArg(fc.Args[0])
+		if cerr != nil {
+			return "", cerr
 		}
-		targetCol, err = c.resolveMacroCollection(cl.Val)
+		if !ok {
+			return "", fmt.Errorf("%w: delphi_fuzzy() first arg in cross-collection SQL must be collection string literal or :param", ErrInvalid)
+		}
+		targetCol, err = c.resolveMacroCollection(cv)
 		if err != nil {
 			return "", err
 		}
 		argOffset = 1
 	}
 
-	fl, okF := fc.Args[argOffset].(*StringLit)
-	ql, okQ := fc.Args[argOffset+1].(*StringLit)
-	if !okF || !okQ || strings.TrimSpace(fl.Val) == "" || strings.TrimSpace(ql.Val) == "" {
-		return "", fmt.Errorf("%w: delphi_fuzzy() requires non-empty string literal field and query", ErrInvalid)
+	fv, okF, ferr := c.extractStringArg(fc.Args[argOffset])
+	if ferr != nil {
+		return "", ferr
 	}
-	fieldName = strings.TrimSpace(fl.Val)
-	queryStr = strings.TrimSpace(ql.Val)
+	qv, okQ, qerr := c.extractStringArg(fc.Args[argOffset+1])
+	if qerr != nil {
+		return "", qerr
+	}
+	if !okF || !okQ || strings.TrimSpace(fv) == "" || strings.TrimSpace(qv) == "" {
+		return "", fmt.Errorf("%w: delphi_fuzzy() requires non-empty string literal or :param field and query", ErrInvalid)
+	}
+	fieldName = strings.TrimSpace(fv)
+	queryStr = strings.TrimSpace(qv)
 
 	if len(fc.Args) > argOffset+2 {
-		th, okT := extractNumericLiteral(fc.Args[argOffset+2])
+		th, okT, terr := c.extractNumericArg(fc.Args[argOffset+2])
+		if terr != nil {
+			return "", terr
+		}
 		if !okT || th <= 0 || th > 1.0 {
 			return "", fmt.Errorf("%w: delphi_fuzzy() threshold must be numeric in (0, 1]", ErrInvalid)
 		}
 		threshold = th
 	}
 	if len(fc.Args) > argOffset+3 {
-		ml, okM := fc.Args[argOffset+3].(*StringLit)
-		if !okM {
-			return "", fmt.Errorf("%w: delphi_fuzzy() match_mode must be a string literal", ErrInvalid)
+		mv, okM, merr := c.extractStringArg(fc.Args[argOffset+3])
+		if merr != nil {
+			return "", merr
 		}
-		matchMode = strings.TrimSpace(ml.Val)
+		if !okM {
+			return "", fmt.Errorf("%w: delphi_fuzzy() match_mode must be a string literal or :param", ErrInvalid)
+		}
+		matchMode = strings.TrimSpace(mv)
 	}
 
 	idSQL, err := inferExternalIDExpr(scope, targetCol.Collection.ID)

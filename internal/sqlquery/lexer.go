@@ -25,6 +25,7 @@ const (
 	tokSemicolon
 	tokStar
 	tokDoubleColon
+	tokParam
 )
 
 type token struct {
@@ -114,12 +115,12 @@ func tokenize(input string) ([]token, error) {
 			continue
 		}
 
-		// Reject dollar quoting and bind placeholders ($1, $$, ?)
+		// Reject dollar quoting and legacy bind placeholders ($1, $$, ?) — guide callers to :name
 		if ch == '$' {
-			return nil, fmt.Errorf("%w: '$' placeholders and dollar-quoted strings are not permitted; pass literals directly", ErrInvalid)
+			return nil, fmt.Errorf("%w: '$' placeholders and dollar-quoted strings are not permitted; use typed :name parameters", ErrInvalid)
 		}
 		if ch == '?' {
-			return nil, fmt.Errorf("%w: '?' bind placeholders are not permitted; pass literals directly", ErrInvalid)
+			return nil, fmt.Errorf("%w: '?' bind placeholders are not permitted; use typed :name parameters", ErrInvalid)
 		}
 
 		// Numbers
@@ -201,6 +202,22 @@ func tokenize(input string) ([]token, error) {
 
 		// Single-character punctuation & operators
 		switch ch {
+		case ':':
+			// Note: '::' type casts are matched above as tokDoubleColon.
+			if i+1 < n && isIdentStart(input[i+1]) {
+				start := i + 1
+				i += 2
+				for i < n && isIdentCont(input[i]) {
+					i++
+				}
+				name := input[start:i]
+				if len(name) > 64 {
+					return nil, fmt.Errorf("%w: parameter name :%s exceeds 64 bytes", ErrInvalid, name[:32])
+				}
+				out = append(out, token{kind: tokParam, val: name, pos: pos})
+				continue
+			}
+			return nil, fmt.Errorf("%w: unexpected ':' at byte %d; use :name for typed parameters or :: for casts", ErrInvalid, pos)
 		case '(':
 			out = append(out, token{kind: tokLParen, val: "(", pos: pos})
 		case ')':

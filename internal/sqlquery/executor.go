@@ -30,6 +30,7 @@ type Searcher interface {
 // QueryRequest specifies one analytical SQL execution.
 type QueryRequest struct {
 	SQL       string
+	Params    map[string]Param
 	MaxRows   int
 	TimeoutMs int
 }
@@ -218,7 +219,7 @@ func (e *Executor) execute(ctx context.Context, mode string, cat *Catalog, req Q
 		timeoutMs = MaxTimeoutMs
 	}
 
-	plan, err := Compile(cat, req.SQL)
+	plan, err := CompileWithParams(cat, req.SQL, req.Params)
 	if err != nil {
 		return nil, err
 	}

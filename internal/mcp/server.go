@@ -517,10 +517,11 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 	})
 
 	type sqlQueryInput struct {
-		Collection string `json:"collection,omitempty" jsonschema:"Optional collection name for single-collection SQL (exposes 'records' and 'links'). Omit for cross-collection SQL across all readable collections."`
-		SQL        string `json:"sql" jsonschema:"Read-only PostgreSQL SELECT/WITH query (supports delphi_score(...) hybrid search macros)."`
-		MaxRows    int    `json:"max_rows,omitempty" jsonschema:"Max rows to return (default 500, max 2000)."`
-		TimeoutMs  int    `json:"timeout_ms,omitempty" jsonschema:"Statement timeout in milliseconds (default 2000, max 5000)."`
+		Collection string                    `json:"collection,omitempty" jsonschema:"Optional collection name for single-collection SQL (exposes 'records' and 'links'). Omit for cross-collection SQL across all readable collections."`
+		SQL        string                    `json:"sql" jsonschema:"Read-only PostgreSQL SELECT/WITH query (supports typed :name parameters and delphi_score(...) hybrid search macros)."`
+		Params     map[string]sqlquery.Param `json:"params,omitempty" jsonschema:"Typed named parameters bound natively via PostgreSQL $N placeholders."`
+		MaxRows    int                       `json:"max_rows,omitempty" jsonschema:"Max rows to return (default 500, max 2000)."`
+		TimeoutMs  int                       `json:"timeout_ms,omitempty" jsonschema:"Statement timeout in milliseconds (default 2000, max 5000)."`
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "sql_query",
@@ -532,6 +533,7 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 		}
 		qreq := sqlquery.QueryRequest{
 			SQL:       in.SQL,
+			Params:    in.Params,
 			MaxRows:   in.MaxRows,
 			TimeoutMs: in.TimeoutMs,
 		}

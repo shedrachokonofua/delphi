@@ -166,11 +166,16 @@ func (p *parser) parseQuery() (*Query, error) {
 	// Parse LIMIT and OFFSET in either order (PostgreSQL supports both orders).
 	for {
 		if p.matchKeyword("LIMIT") {
-			if q.Limit != nil {
+			if q.Limit != nil || q.LimitParam != nil {
 				return nil, fmt.Errorf("%w: duplicate LIMIT clause", ErrInvalid)
 			}
 			if p.matchKeyword("ALL") {
 				// LIMIT ALL => leave nil so compiler applies max_rows cap
+				continue
+			}
+			if p.cur().kind == tokParam {
+				name := p.advance().val
+				q.LimitParam = &name
 				continue
 			}
 			v, err := p.parseNonNegInt("LIMIT")
@@ -181,8 +186,16 @@ func (p *parser) parseQuery() (*Query, error) {
 			continue
 		}
 		if p.matchKeyword("OFFSET") {
-			if q.Offset != nil {
+			if q.Offset != nil || q.OffsetParam != nil {
 				return nil, fmt.Errorf("%w: duplicate OFFSET clause", ErrInvalid)
+			}
+			if p.cur().kind == tokParam {
+				name := p.advance().val
+				q.OffsetParam = &name
+				if p.cur().isKeyword("ROW") || p.cur().isKeyword("ROWS") {
+					p.advance()
+				}
+				continue
 			}
 			v, err := p.parseNonNegInt("OFFSET")
 			if err != nil {
@@ -1123,6 +1136,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 
 	t := p.cur()
 	switch t.kind {
+	case tokParam:
+		p.advance()
+		return &ParamExpr{Name: t.val}, nil
+
 	case tokString:
 		p.advance()
 		return &StringLit{Val: t.val}, nil

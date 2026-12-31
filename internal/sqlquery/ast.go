@@ -2,11 +2,13 @@ package sqlquery
 
 // Query represents a parsed read-only SELECT / WITH / set-operation query.
 type Query struct {
-	With    *WithClause
-	Body    SetExpr
-	OrderBy []OrderByItem
-	Limit   *int64
-	Offset  *int64
+	With        *WithClause
+	Body        SetExpr
+	OrderBy     []OrderByItem
+	Limit       *int64
+	LimitParam  *string
+	Offset      *int64
+	OffsetParam *string
 }
 
 type WithClause struct {
@@ -129,12 +131,14 @@ type IntLit struct{ Val int64 }
 type FloatLit struct{ Val float64 }
 type BoolLit struct{ Val bool }
 type NullLit struct{}
+type ParamExpr struct{ Name string }
 
 func (*StringLit) exprNode() {}
 func (*IntLit) exprNode()    {}
 func (*FloatLit) exprNode()  {}
 func (*BoolLit) exprNode()   {}
 func (*NullLit) exprNode()   {}
+func (*ParamExpr) exprNode() {}
 
 type ArrayLit struct {
 	Elements []Expr

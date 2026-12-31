@@ -55,10 +55,24 @@ type CompiledQuery struct {
 	Args []any
 }
 
-// Compile parses, validates, and compiles untrusted SQL against the authorized virtual Catalog.
+// Compile parses, validates, and compiles untrusted SQL (without named params) against the authorized virtual Catalog.
 func Compile(cat *Catalog, sql string) (*Plan, error) {
+	return CompileWithParams(cat, sql, nil)
+}
+
+// CompileWithParams parses, validates, and compiles untrusted SQL with strictly typed :name parameters
+// bound natively via PostgreSQL $N placeholders. Missing, unused, or incorrectly typed parameters fail closed.
+func CompileWithParams(cat *Catalog, sql string, params map[string]Param) (*Plan, error) {
 	if cat == nil {
 		return nil, fmt.Errorf("%w: missing virtual catalog", ErrInvalid)
+	}
+	resolved := make(map[string]resolvedParam, len(params))
+	for name, p := range params {
+		rp, err := validateAndResolveParam(name, p)
+		if err != nil {
+			return nil, err
+		}
+		resolved[name] = rp
 	}
 	q, err := Parse(sql)
 	if err != nil {
@@ -69,10 +83,32 @@ func Compile(cat *Catalog, sql string) (*Plan, error) {
 		usedTables:   map[string]*VirtualTable{},
 		userCTENames: map[string]bool{},
 		macroIndex:   map[string]int{},
+		params:       resolved,
+		paramUsed:    make(map[string]bool, len(resolved)),
+		paramSlots:   make(map[string]string, len(resolved)),
+	}
+	if q.LimitParam != nil {
+		v, err := c.extractNonNegIntParam(*q.LimitParam, "LIMIT")
+		if err != nil {
+			return nil, err
+		}
+		q.Limit = &v
+	}
+	if q.OffsetParam != nil {
+		v, err := c.extractNonNegIntParam(*q.OffsetParam, "OFFSET")
+		if err != nil {
+			return nil, err
+		}
+		q.Offset = &v
 	}
 	userCTEs, body, err := c.compileRootQuery(q)
 	if err != nil {
 		return nil, err
+	}
+	for name := range c.params {
+		if !c.paramUsed[name] {
+			return nil, fmt.Errorf("%w: unused parameter :%s", ErrInvalid, name)
+		}
 	}
 	return &Plan{
 		catalog:      cat,
@@ -465,8 +501,82 @@ type compiler struct {
 	userCTENames map[string]bool
 	macros       []SearchMacro
 	macroIndex   map[string]int
+	params       map[string]resolvedParam
+	paramUsed    map[string]bool
+	paramSlots   map[string]string
 	args         []any
 	depth        int
+}
+
+func (c *compiler) lookupParam(name string) (resolvedParam, error) {
+	rp, ok := c.params[name]
+	if !ok {
+		return resolvedParam{}, fmt.Errorf("%w: missing required parameter :%s", ErrInvalid, name)
+	}
+	c.paramUsed[name] = true
+	return rp, nil
+}
+
+func (c *compiler) bindParamSlot(name string) (string, resolvedParam, error) {
+	rp, err := c.lookupParam(name)
+	if err != nil {
+		return "", rp, err
+	}
+	if slot, ok := c.paramSlots[name]; ok {
+		return slot, rp, nil
+	}
+	slot, err := c.pushArg(rp.val)
+	if err != nil {
+		return "", rp, err
+	}
+	c.paramSlots[name] = slot
+	return slot, rp, nil
+}
+
+func (c *compiler) extractNonNegIntParam(name, clause string) (int64, error) {
+	rp, err := c.lookupParam(name)
+	if err != nil {
+		return 0, err
+	}
+	if rp.kind != "int" || rp.intVal < 0 {
+		return 0, fmt.Errorf("%w: %s parameter :%s must have kind=int and non-negative value (got %s)", ErrInvalid, clause, name, rp.kind)
+	}
+	return rp.intVal, nil
+}
+
+func (c *compiler) extractStringArg(e Expr) (string, bool, error) {
+	switch v := e.(type) {
+	case *StringLit:
+		return v.Val, true, nil
+	case *ParamExpr:
+		rp, err := c.lookupParam(v.Name)
+		if err != nil {
+			return "", false, err
+		}
+		if rp.kind != "string" {
+			return "", false, fmt.Errorf("%w: parameter :%s must have kind=string (got %s)", ErrInvalid, v.Name, rp.kind)
+		}
+		return rp.strVal, true, nil
+	default:
+		return "", false, nil
+	}
+}
+
+func (c *compiler) extractNumericArg(e Expr) (float64, bool, error) {
+	if n, ok := extractNumericLiteral(e); ok {
+		return n, true, nil
+	}
+	if pe, ok := e.(*ParamExpr); ok {
+		rp, err := c.lookupParam(pe.Name)
+		if err != nil {
+			return 0, false, err
+		}
+		if rp.kind != "int" && rp.kind != "float" {
+			return 0, false, fmt.Errorf("%w: parameter :%s must have kind=int or float (got %s)", ErrInvalid, pe.Name, rp.kind)
+		}
+		return rp.numVal, true, nil
+	}
+	return 0, false, nil
 }
 
 func (c *compiler) enter() error {
@@ -587,6 +697,20 @@ func (c *compiler) compileSubquery(q *Query, parentScope *selectScope) (string, 
 			return "", err
 		}
 		out += " " + ob
+	}
+	if q.LimitParam != nil {
+		v, err := c.extractNonNegIntParam(*q.LimitParam, "LIMIT")
+		if err != nil {
+			return "", err
+		}
+		q.Limit = &v
+	}
+	if q.OffsetParam != nil {
+		v, err := c.extractNonNegIntParam(*q.OffsetParam, "OFFSET")
+		if err != nil {
+			return "", err
+		}
+		q.Offset = &v
 	}
 	if q.Limit != nil {
 		p, err := c.pushArg(*q.Limit)
@@ -984,6 +1108,19 @@ func (c *compiler) compileExprMaybeTS(expr Expr, coerceTS bool, scope *selectSco
 			}
 			return "CAST(" + p + " AS timestamptz)", nil
 		}
+		if pe, ok := expr.(*ParamExpr); ok {
+			slot, rp, err := c.bindParamSlot(pe.Name)
+			if err != nil {
+				return "", err
+			}
+			if rp.kind == "timestamp" {
+				return "CAST(" + slot + " AS timestamptz)", nil
+			}
+			if rp.kind == "string" {
+				return "CAST(" + slot + " AS timestamptz)", nil
+			}
+			return "", fmt.Errorf("%w: parameter :%s compared to timestamp must have kind=timestamp or string (got %s)", ErrInvalid, pe.Name, rp.kind)
+		}
 	}
 	return c.compileExpr(expr, scope)
 }
@@ -1041,6 +1178,16 @@ func (c *compiler) compileExprInner(expr Expr, scope *selectScope) (string, erro
 
 	case *NullLit:
 		return "NULL", nil
+
+	case *ParamExpr:
+		slot, rp, err := c.bindParamSlot(e.Name)
+		if err != nil {
+			return "", err
+		}
+		if rp.castTo != "" {
+			return "CAST(" + slot + " AS " + rp.castTo + ")", nil
+		}
+		return slot, nil
 
 	case *ArrayLit:
 		elems := make([]string, len(e.Elements))
@@ -1348,24 +1495,32 @@ func (c *compiler) compileExprInner(expr Expr, scope *selectScope) (string, erro
 }
 
 func (c *compiler) compileBinary(e *BinaryExpr, scope *selectScope) (string, error) {
-	// Regex operators strictly require a bounded string literal pattern.
+	// Regex operators strictly require a bounded string literal or kind=string parameter pattern.
 	switch e.Op {
 	case "~", "~*", "!~", "!~*":
-		patLit, ok := e.Right.(*StringLit)
-		if !ok {
-			return "", fmt.Errorf("%w: regex operator %s requires a string literal pattern", ErrInvalid, e.Op)
+		pat, ok, err := c.extractStringArg(e.Right)
+		if err != nil {
+			return "", err
 		}
-		if patLit.Val == "" {
+		if !ok {
+			return "", fmt.Errorf("%w: regex operator %s requires a string literal or :param pattern", ErrInvalid, e.Op)
+		}
+		if pat == "" {
 			return "", fmt.Errorf("%w: regex pattern cannot be empty", ErrInvalid)
 		}
-		if utf8.RuneCountInString(patLit.Val) > MaxRegexChars {
+		if utf8.RuneCountInString(pat) > MaxRegexChars {
 			return "", fmt.Errorf("%w: regex pattern exceeds maximum length of %d characters", ErrInvalid, MaxRegexChars)
 		}
 		lhs, err := c.compileExpr(e.Left, scope)
 		if err != nil {
 			return "", err
 		}
-		rhs, err := c.pushArg(patLit.Val)
+		var rhs string
+		if pe, isParam := e.Right.(*ParamExpr); isParam {
+			rhs, _, err = c.bindParamSlot(pe.Name)
+		} else {
+			rhs, err = c.pushArg(pat)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -1585,36 +1740,40 @@ func extractNumericLiteral(e Expr) (float64, bool) {
 func (c *compiler) tryCompileDelphiScorePushdown(e *BinaryExpr, scope *selectScope) (string, bool, error) {
 	// Case 1: delphi_score(...) > t (t >= 0) OR delphi_score(...) >= t (t > 0)
 	if fc, ok := isDelphiScoreCall(e.Left); ok {
-		if num, okNum := extractNumericLiteral(e.Right); okNum {
-			if (e.Op == ">" && num >= 0) || (e.Op == ">=" && num > 0) {
-				slot, idSQL, scoreSQL, err := c.compileDelphiScoreMacroParts(fc, scope)
-				if err != nil {
-					return "", false, err
-				}
-				rhs, err := c.compileExpr(e.Right, scope)
-				if err != nil {
-					return "", false, err
-				}
-				semCTE := quoteIdent(fmt.Sprintf("%ssem_%d", internalPrefix, slot))
-				return fmt.Sprintf("(%s = ANY(SELECT external_id FROM %s) AND (%s %s %s))", idSQL, semCTE, scoreSQL, e.Op, rhs), true, nil
+		num, okNum, err := c.extractNumericArg(e.Right)
+		if err != nil {
+			return "", false, err
+		}
+		if okNum && ((e.Op == ">" && num >= 0) || (e.Op == ">=" && num > 0)) {
+			slot, idSQL, scoreSQL, err := c.compileDelphiScoreMacroParts(fc, scope)
+			if err != nil {
+				return "", false, err
 			}
+			rhs, err := c.compileExpr(e.Right, scope)
+			if err != nil {
+				return "", false, err
+			}
+			semCTE := quoteIdent(fmt.Sprintf("%ssem_%d", internalPrefix, slot))
+			return fmt.Sprintf("(%s = ANY(SELECT external_id FROM %s) AND (%s %s %s))", idSQL, semCTE, scoreSQL, e.Op, rhs), true, nil
 		}
 	}
 	// Case 2: t < delphi_score(...) (t >= 0) OR t <= delphi_score(...) (t > 0)
 	if fc, ok := isDelphiScoreCall(e.Right); ok {
-		if num, okNum := extractNumericLiteral(e.Left); okNum {
-			if (e.Op == "<" && num >= 0) || (e.Op == "<=" && num > 0) {
-				lhs, err := c.compileExpr(e.Left, scope)
-				if err != nil {
-					return "", false, err
-				}
-				slot, idSQL, scoreSQL, err := c.compileDelphiScoreMacroParts(fc, scope)
-				if err != nil {
-					return "", false, err
-				}
-				semCTE := quoteIdent(fmt.Sprintf("%ssem_%d", internalPrefix, slot))
-				return fmt.Sprintf("(%s = ANY(SELECT external_id FROM %s) AND (%s %s %s))", idSQL, semCTE, lhs, e.Op, scoreSQL), true, nil
+		num, okNum, err := c.extractNumericArg(e.Left)
+		if err != nil {
+			return "", false, err
+		}
+		if okNum && ((e.Op == "<" && num >= 0) || (e.Op == "<=" && num > 0)) {
+			lhs, err := c.compileExpr(e.Left, scope)
+			if err != nil {
+				return "", false, err
 			}
+			slot, idSQL, scoreSQL, err := c.compileDelphiScoreMacroParts(fc, scope)
+			if err != nil {
+				return "", false, err
+			}
+			semCTE := quoteIdent(fmt.Sprintf("%ssem_%d", internalPrefix, slot))
+			return fmt.Sprintf("(%s = ANY(SELECT external_id FROM %s) AND (%s %s %s))", idSQL, semCTE, lhs, e.Op, scoreSQL), true, nil
 		}
 	}
 	return "", false, nil
@@ -1642,53 +1801,70 @@ func (c *compiler) compileDelphiScoreMacroParts(fc *FuncCallExpr, scope *selectS
 		targetCol = c.catalog.PrimaryCol
 		switch len(fc.Args) {
 		case 1:
-			// delphi_score('query')
-			ql, ok := fc.Args[0].(*StringLit)
-			if !ok {
-				return 0, "", "", fmt.Errorf("%w: delphi_score('query') requires a string literal query", ErrInvalid)
+			// delphi_score('query' | :query)
+			qv, ok, aerr := c.extractStringArg(fc.Args[0])
+			if aerr != nil {
+				return 0, "", "", aerr
 			}
-			queryStr = ql.Val
+			if !ok {
+				return 0, "", "", fmt.Errorf("%w: delphi_score('query') requires a string literal or :param query", ErrInvalid)
+			}
+			queryStr = qv
 			idSQL, err = inferExternalIDExpr(scope, targetCol.Collection.ID)
 			if err != nil {
 				return 0, "", "", err
 			}
 		case 2:
 			// delphi_score('query', 'profile') OR delphi_score(external_id_expr, 'query')
-			if ql, ok0 := fc.Args[0].(*StringLit); ok0 {
-				pl, ok1 := fc.Args[1].(*StringLit)
-				if !ok1 {
-					return 0, "", "", fmt.Errorf("%w: delphi_score('query', 'profile') requires a string literal profile", ErrInvalid)
+			if qv, ok0, aerr := c.extractStringArg(fc.Args[0]); aerr != nil {
+				return 0, "", "", aerr
+			} else if ok0 {
+				pv, ok1, perr := c.extractStringArg(fc.Args[1])
+				if perr != nil {
+					return 0, "", "", perr
 				}
-				queryStr = ql.Val
-				profStr = pl.Val
+				if !ok1 {
+					return 0, "", "", fmt.Errorf("%w: delphi_score('query', 'profile') requires a string literal or :param profile", ErrInvalid)
+				}
+				queryStr = qv
+				profStr = pv
 				idSQL, err = inferExternalIDExpr(scope, targetCol.Collection.ID)
 				if err != nil {
 					return 0, "", "", err
 				}
 			} else {
-				ql, ok1 := fc.Args[1].(*StringLit)
+				qv, ok1, qerr := c.extractStringArg(fc.Args[1])
+				if qerr != nil {
+					return 0, "", "", qerr
+				}
 				if !ok1 {
-					return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'query') requires a string literal query", ErrInvalid)
+					return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'query') requires a string literal or :param query", ErrInvalid)
 				}
 				idSQL, err = c.compileExpr(fc.Args[0], scope)
 				if err != nil {
 					return 0, "", "", err
 				}
-				queryStr = ql.Val
+				queryStr = qv
 			}
 		case 3:
 			// delphi_score(external_id_expr, 'query', 'profile')
-			ql, ok1 := fc.Args[1].(*StringLit)
-			pl, ok2 := fc.Args[2].(*StringLit)
+			qv, ok1, qerr := c.extractStringArg(fc.Args[1])
+			if qerr != nil {
+				return 0, "", "", qerr
+			}
+			pv, ok2, perr := c.extractStringArg(fc.Args[2])
+			if perr != nil {
+				return 0, "", "", perr
+			}
 			if !ok1 || !ok2 {
-				return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'query', 'profile') requires string literal query and profile", ErrInvalid)
+				return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'query', 'profile') requires string literal or :param query and profile", ErrInvalid)
 			}
 			idSQL, err = c.compileExpr(fc.Args[0], scope)
 			if err != nil {
 				return 0, "", "", err
 			}
-			queryStr = ql.Val
-			profStr = pl.Val
+			queryStr = qv
+			profStr = pv
 		default:
 			return 0, "", "", fmt.Errorf("%w: delphi_score() takes 1 to 3 arguments in single-collection SQL: delphi_score([external_id,] 'query' [, 'profile'])", ErrInvalid)
 		}
@@ -1705,46 +1881,66 @@ func (c *compiler) compileDelphiScoreMacroParts(fc *FuncCallExpr, scope *selectS
 		}
 		switch len(fc.Args) {
 		case 2:
-			cl, ok0 := fc.Args[0].(*StringLit)
-			ql, ok1 := fc.Args[1].(*StringLit)
-			if !ok0 || !ok1 {
-				return 0, "", "", fmt.Errorf("%w: 2-arg delphi_score('collection', 'query') requires string literals", ErrInvalid)
+			cv, ok0, cerr := c.extractStringArg(fc.Args[0])
+			if cerr != nil {
+				return 0, "", "", cerr
 			}
-			targetCol, err = resolveCrossCol(cl.Val)
+			qv, ok1, qerr := c.extractStringArg(fc.Args[1])
+			if qerr != nil {
+				return 0, "", "", qerr
+			}
+			if !ok0 || !ok1 {
+				return 0, "", "", fmt.Errorf("%w: 2-arg delphi_score('collection', 'query') requires string literals or :params", ErrInvalid)
+			}
+			targetCol, err = resolveCrossCol(cv)
 			if err != nil {
 				return 0, "", "", err
 			}
-			queryStr = ql.Val
+			queryStr = qv
 			idSQL, err = inferExternalIDExpr(scope, targetCol.Collection.ID)
 			if err != nil {
 				return 0, "", "", err
 			}
 		case 3:
-			if cl, ok0 := fc.Args[0].(*StringLit); ok0 {
+			if cv, ok0, cerr := c.extractStringArg(fc.Args[0]); cerr != nil {
+				return 0, "", "", cerr
+			} else if ok0 {
 				// delphi_score('collection', 'query', 'profile')
-				ql, ok1 := fc.Args[1].(*StringLit)
-				pl, ok2 := fc.Args[2].(*StringLit)
-				if !ok1 || !ok2 {
-					return 0, "", "", fmt.Errorf("%w: delphi_score('collection', 'query', 'profile') requires string literals", ErrInvalid)
+				qv, ok1, qerr := c.extractStringArg(fc.Args[1])
+				if qerr != nil {
+					return 0, "", "", qerr
 				}
-				targetCol, err = resolveCrossCol(cl.Val)
+				pv, ok2, perr := c.extractStringArg(fc.Args[2])
+				if perr != nil {
+					return 0, "", "", perr
+				}
+				if !ok1 || !ok2 {
+					return 0, "", "", fmt.Errorf("%w: delphi_score('collection', 'query', 'profile') requires string literals or :params", ErrInvalid)
+				}
+				targetCol, err = resolveCrossCol(cv)
 				if err != nil {
 					return 0, "", "", err
 				}
-				queryStr = ql.Val
-				profStr = pl.Val
+				queryStr = qv
+				profStr = pv
 				idSQL, err = inferExternalIDExpr(scope, targetCol.Collection.ID)
 				if err != nil {
 					return 0, "", "", err
 				}
 			} else {
 				// delphi_score(alias.external_id, 'collection', 'query')
-				cl, ok1 := fc.Args[1].(*StringLit)
-				ql, ok2 := fc.Args[2].(*StringLit)
-				if !ok1 || !ok2 {
-					return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'collection', 'query') requires string literal collection and query", ErrInvalid)
+				cv, ok1, cerr := c.extractStringArg(fc.Args[1])
+				if cerr != nil {
+					return 0, "", "", cerr
 				}
-				targetCol, err = resolveCrossCol(cl.Val)
+				qv, ok2, qerr := c.extractStringArg(fc.Args[2])
+				if qerr != nil {
+					return 0, "", "", qerr
+				}
+				if !ok1 || !ok2 {
+					return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'collection', 'query') requires string literal or :param collection and query", ErrInvalid)
+				}
+				targetCol, err = resolveCrossCol(cv)
 				if err != nil {
 					return 0, "", "", err
 				}
@@ -1752,17 +1948,26 @@ func (c *compiler) compileDelphiScoreMacroParts(fc *FuncCallExpr, scope *selectS
 				if err != nil {
 					return 0, "", "", err
 				}
-				queryStr = ql.Val
+				queryStr = qv
 			}
 		case 4:
 			// delphi_score(alias.external_id, 'collection', 'query', 'profile')
-			cl, ok1 := fc.Args[1].(*StringLit)
-			ql, ok2 := fc.Args[2].(*StringLit)
-			pl, ok3 := fc.Args[3].(*StringLit)
-			if !ok1 || !ok2 || !ok3 {
-				return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'collection', 'query', 'profile') requires string literal collection, query, and profile", ErrInvalid)
+			cv, ok1, cerr := c.extractStringArg(fc.Args[1])
+			if cerr != nil {
+				return 0, "", "", cerr
 			}
-			targetCol, err = resolveCrossCol(cl.Val)
+			qv, ok2, qerr := c.extractStringArg(fc.Args[2])
+			if qerr != nil {
+				return 0, "", "", qerr
+			}
+			pv, ok3, perr := c.extractStringArg(fc.Args[3])
+			if perr != nil {
+				return 0, "", "", perr
+			}
+			if !ok1 || !ok2 || !ok3 {
+				return 0, "", "", fmt.Errorf("%w: delphi_score(external_id, 'collection', 'query', 'profile') requires string literal or :param collection, query, and profile", ErrInvalid)
+			}
+			targetCol, err = resolveCrossCol(cv)
 			if err != nil {
 				return 0, "", "", err
 			}
@@ -1770,8 +1975,8 @@ func (c *compiler) compileDelphiScoreMacroParts(fc *FuncCallExpr, scope *selectS
 			if err != nil {
 				return 0, "", "", err
 			}
-			queryStr = ql.Val
-			profStr = pl.Val
+			queryStr = qv
+			profStr = pv
 		default:
 			return 0, "", "", fmt.Errorf("%w: delphi_score() takes 2 to 4 arguments in cross-collection SQL: delphi_score([alias.external_id,] 'collection', 'query' [, 'profile'])", ErrInvalid)
 		}

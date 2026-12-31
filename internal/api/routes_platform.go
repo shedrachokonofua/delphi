@@ -435,9 +435,10 @@ type DeleteNamespaceGrantResult struct {
 // --- Safe Analytical SQL DTOs (OpenAPI 3.0.3-safe: zero oneOf/prefixItems/any) ---
 
 type SQLQueryRequest struct {
-	SQL       string `json:"sql" minLength:"1" maxLength:"16384" doc:"Read-only PostgreSQL SELECT/WITH query (supports delphi_score(...) hybrid search macros)."`
-	MaxRows   int    `json:"max_rows,omitempty" minimum:"1" maximum:"2000" required:"false" doc:"Max rows to return (default 500, max 2000)."`
-	TimeoutMs int    `json:"timeout_ms,omitempty" minimum:"100" maximum:"5000" required:"false" doc:"Statement timeout in milliseconds (default 2000, max 5000)."`
+	SQL       string                    `json:"sql" minLength:"1" maxLength:"16384" doc:"Read-only PostgreSQL SELECT/WITH query (supports typed :name parameters and delphi_score(...) hybrid search macros)."`
+	Params    map[string]sqlquery.Param `json:"params,omitempty" doc:"Typed named parameters bound natively via PostgreSQL $N placeholders (never interpolated; missing, unused, or mistyped params are rejected)."`
+	MaxRows   int                       `json:"max_rows,omitempty" minimum:"1" maximum:"2000" required:"false" doc:"Max rows to return (default 500, max 2000)."`
+	TimeoutMs int                       `json:"timeout_ms,omitempty" minimum:"100" maximum:"5000" required:"false" doc:"Statement timeout in milliseconds (default 2000, max 5000)."`
 }
 
 type SQLColumn struct {
@@ -1383,6 +1384,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		}
 		res, err := s.SQL.QueryCollection(ctx, ac, readable, sqlquery.QueryRequest{
 			SQL:       in.Body.SQL,
+			Params:    in.Body.Params,
 			MaxRows:   in.Body.MaxRows,
 			TimeoutMs: in.Body.TimeoutMs,
 		})
@@ -1431,6 +1433,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 		}
 		res, err := s.SQL.QueryCrossCollection(ctx, readable, sqlquery.QueryRequest{
 			SQL:       in.Body.SQL,
+			Params:    in.Body.Params,
 			MaxRows:   in.Body.MaxRows,
 			TimeoutMs: in.Body.TimeoutMs,
 		})
