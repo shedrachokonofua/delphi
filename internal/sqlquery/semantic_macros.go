@@ -540,21 +540,49 @@ func (e *Executor) evalNeighborsMacro(ctx context.Context, m SearchMacro) ([]Sco
 	scores := map[string]float64{m.TargetExternalID: 1.0}
 	frontier := []string{m.TargetExternalID}
 
+	// Compile MandatoryFilter once so every traversed hop enforces NOT deleted + MandatoryFilter.
+	srcScope, err := filter.CompilePredicateOnly(col, m.AuthCol.MandatoryFilter, "sr", "sr", 3)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
+	}
+	dstScope, err := filter.CompilePredicateOnly(col, m.AuthCol.MandatoryFilter, "dr", "dr", 3)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrForbidden, err)
+	}
+
+	// Verify seed node itself is authorized before traversing out from it.
+	seedCheckArgs := append([]any{col.ID, []string{m.TargetExternalID}}, srcScope.Args...)
+	var seedOK bool
+	if err := e.Store.Pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT EXISTS (
+			SELECT 1 FROM %s sr
+			WHERE sr.collection_id = $1 AND sr.external_id = ANY($2) AND NOT sr.deleted AND (%s)
+		)`, col.RecordsTable(), srcScope.SQL), seedCheckArgs...).Scan(&seedOK); err != nil || !seedOK {
+		return nil, err
+	}
+
 	type edge struct {
 		dst string
 		w   float64
 	}
 	adj := map[string][]edge{}
 	for hop := 0; hop < hops && len(frontier) > 0; hop++ {
-		rows, err := e.Store.Pool.Query(ctx, `
-			SELECT src_external_id, dst_external_id, weight
-			FROM record_links
-			WHERE src_collection_id = $1 AND dst_collection_id = $1 AND src_external_id = ANY($2)
+		args := append([]any{col.ID, frontier}, srcScope.Args...)
+		rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
+			SELECT rl.src_external_id, rl.dst_external_id, rl.weight
+			FROM record_links rl
+			JOIN %s sr ON sr.external_id = rl.src_external_id AND NOT sr.deleted AND (%s)
+			JOIN %s dr ON dr.external_id = rl.dst_external_id AND NOT dr.deleted AND (%s)
+			WHERE rl.src_collection_id = $1 AND rl.dst_collection_id = $1 AND rl.src_external_id = ANY($2)
 			UNION ALL
-			SELECT dst_external_id, src_external_id, weight * 0.7
-			FROM record_links
-			WHERE src_collection_id = $1 AND dst_collection_id = $1 AND dst_external_id = ANY($2)`,
-			col.ID, frontier)
+			SELECT rl.dst_external_id, rl.src_external_id, rl.weight * 0.7
+			FROM record_links rl
+			JOIN %s sr ON sr.external_id = rl.dst_external_id AND NOT sr.deleted AND (%s)
+			JOIN %s dr ON dr.external_id = rl.src_external_id AND NOT dr.deleted AND (%s)
+			WHERE rl.src_collection_id = $1 AND rl.dst_collection_id = $1 AND rl.dst_external_id = ANY($2)`,
+			col.RecordsTable(), srcScope.SQL, col.RecordsTable(), dstScope.SQL,
+			col.RecordsTable(), srcScope.SQL, col.RecordsTable(), dstScope.SQL,
+		), args...)
 		if err != nil {
 			return nil, err
 		}

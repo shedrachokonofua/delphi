@@ -270,7 +270,7 @@ func NewHandler(store *db.Store, authz *auth.Authorizer, ing *ingest.Service, en
 				if h.MediaURI == nil || *h.MediaURI == "" {
 					continue
 				}
-				if attached < 4 && eng != nil && eng.MediaFetcher != nil && (h.Modality == "image" || h.Modality == "pdf_page") {
+				if attached < 4 && eng != nil && eng.MediaFetcher != nil && (h.Modality == "image" || h.Modality == "pdf_page") && eng.MediaFetcher.IsAllowed(*h.MediaURI) {
 					if fetched, ferr := eng.MediaFetcher.Fetch(ctx, *h.MediaURI, "", ""); ferr == nil {
 						if norm, nmime, _, _, nerr := media.NormalizeImage(fetched.Data, fetched.MimeType, 512); nerr == nil {
 							contents = append(contents, &mcp.ImageContent{

@@ -256,7 +256,10 @@ func buildLinksCTESQL(cat *Catalog, vt *VirtualTable, args *[]any) (string, erro
 					colRef, idParam, recAlias, recAlias, idParam, recAlias, extRef, recAlias,
 				))
 			} else {
-				clauses = append(clauses, fmt.Sprintf("(%s = %s)", colRef, idParam))
+				clauses = append(clauses, fmt.Sprintf(
+					"(%s = %s AND EXISTS (SELECT 1 FROM records %s WHERE %s.collection_id = %s AND %s.external_id = %s AND %s.deleted = false))",
+					colRef, idParam, recAlias, recAlias, idParam, recAlias, extRef, recAlias,
+				))
 			}
 		}
 		return "(" + strings.Join(clauses, " OR ") + ")", nil

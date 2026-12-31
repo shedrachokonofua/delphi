@@ -1040,15 +1040,18 @@ func (s *Server) registerRoutes(humaAPI huma.API) {
 		return &struct{ Body SearchResult }{Body: convertSearchResult(resp)}, nil
 	})
 
-	// 5. Stats
+	// 5. Stats (global admin only)
 	huma.Register(humaAPI, huma.Operation{
 		OperationID: "getStats",
 		Method:      http.MethodGet,
 		Path:        "/v1/stats",
 		Summary:     "Get stats",
-		Description: "Inspect collection counts and async embedding queue status.",
+		Description: "Inspect collection counts and async embedding queue status (global admin only).",
 		Tags:        []string{"Admin"},
 	}, func(ctx context.Context, _ *struct{}) (*struct{ Body StatsResult }, error) {
+		if err := s.requireGlobalAdmin(ctx); err != nil {
+			return nil, err
+		}
 		var st StatsResult
 		_ = s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM collections`).Scan(&st.Collections)
 		_ = s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE status = 'pending'`).Scan(&st.PendingJobs)

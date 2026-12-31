@@ -31,6 +31,7 @@ type Request struct {
 	Where               *filter.Node
 	Modalities          []string     // optional modality filter (text, image, pdf_page, audio_segment, video_segment)
 	MandatoryFilter     *filter.Node // Authz row-level scope filter enforced on both seeds and candidate retrieval
+	ScopeHash           string       // Deterministic SHA-256 hex digest of MandatoryFilter for cache isolation
 	Limit               int
 	MMRDiversity        float64 // 0.0 = pure relevance, 0.5 = balanced, 1.0 = max diversity
 	Novelty             float64 // 0.0..1.0 exploration boost for less-obvious neighbors
@@ -276,6 +277,7 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 				MaxCandidates: 40,
 				MaxTokens:     16000,
 				DeadlineMs:    4000,
+				CacheScope:    req.ScopeHash,
 			}); err == nil {
 				rubricApplied = true
 				for i := range cands {

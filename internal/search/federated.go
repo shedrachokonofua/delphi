@@ -209,6 +209,18 @@ func (e *Engine) SearchFederated(ctx context.Context, req FederatedRequest) (*Fe
 					Text: txt,
 				})
 			}
+			// Derive a deterministic cross-collection CacheScope so judge scores never leak across authz scopes.
+			scopeParts := make([]string, 0, len(req.Targets))
+			for _, tgt := range req.Targets {
+				sh := tgt.ScopeHash
+				if sh == "" {
+					sh = "unscoped"
+				}
+				scopeParts = append(scopeParts, tgt.Collection.Name+"="+sh)
+			}
+			sort.Strings(scopeParts)
+			fedCacheScope := HashCacheKey(ScopedCacheKey("federated", scopeParts...))
+
 			tJudge := time.Now()
 			jResp, err := j.Score(ctx, judge.ScoreRequest{
 				Query:         req.Query,
@@ -217,6 +229,7 @@ func (e *Engine) SearchFederated(ctx context.Context, req FederatedRequest) (*Fe
 				MaxCandidates: 40,
 				MaxTokens:     16000,
 				DeadlineMs:    4000,
+				CacheScope:    fedCacheScope,
 			})
 			if err != nil {
 				st := "error"

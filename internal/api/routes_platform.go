@@ -16,6 +16,7 @@ import (
 	"github.com/shedrachokonofua/delphi/internal/eval"
 	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/fuzzy"
+	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/ltr"
 	"github.com/shedrachokonofua/delphi/internal/recommend"
 	"github.com/shedrachokonofua/delphi/internal/search"
@@ -515,9 +516,18 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 	}, func(ctx context.Context, in *struct {
 		Body FeedbackRequest `json:"body"`
 	}) (*struct{ Body FeedbackResult }, error) {
-		col, err := s.requireCollectionPerm(ctx, in.Body.Collection, "read")
+		col, dec, err := s.resolveCollectionAccess(ctx, in.Body.Collection, "read")
 		if err != nil {
 			return nil, err
+		}
+		// Enforce row-level scope_filter on feedback target so scoped callers cannot probe or poison out-of-scope records.
+		if dec.MandatoryFilter != nil {
+			if _, gerr := s.Ingest.GetRecordScoped(ctx, col, in.Body.RecordExternalID, dec.MandatoryFilter); gerr != nil {
+				if errors.Is(gerr, ingest.ErrNotFound) {
+					return nil, huma.Error404NotFound("record not found")
+				}
+				return nil, huma.Error500InternalServerError(gerr.Error())
+			}
 		}
 		iss, sub := "anonymous", "anonymous"
 		if p, ok := auth.PrincipalFromContext(ctx); ok {
@@ -909,6 +919,7 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			FilterExpr:          in.Body.Filter,
 			Where:               wn,
 			MandatoryFilter:     dec.MandatoryFilter,
+			ScopeHash:           dec.ScopeHash,
 			Limit:               in.Body.Limit,
 			MMRDiversity:        in.Body.MMRDiversity,
 			Novelty:             in.Body.Novelty,

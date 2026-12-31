@@ -57,8 +57,50 @@ func buildVersionedCitation(colName, externalID string, version int64, chunkID *
 	return base
 }
 
+// compileHopScope compiles a mandatory scope predicate for one table alias during graph traversal.
+func compileHopScope(col *db.Collection, mandatory *filter.Node, alias string, startParam int) (string, []any, error) {
+	if mandatory == nil {
+		return "TRUE", nil, nil
+	}
+	compiled, err := filter.CompilePredicateOnly(col, mandatory, alias, alias, startParam)
+	if err != nil {
+		return "", nil, err
+	}
+	return compiled.SQL, compiled.Args, nil
+}
+
+// filterAuthorizedExternalIDs returns the subset of externalIDs that exist, are not deleted,
+// and satisfy the collection's MandatoryFilter.
+func (e *Engine) filterAuthorizedExternalIDs(ctx context.Context, ac AuthorizedCollection, extIDs []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(extIDs))
+	if ac.Collection == nil || len(extIDs) == 0 {
+		return out, nil
+	}
+	scopeSQL, scopeArgs, err := compileHopScope(ac.Collection, ac.MandatoryFilter, "r", 2)
+	if err != nil {
+		return nil, err
+	}
+	args := append([]any{extIDs}, scopeArgs...)
+	rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
+		SELECT r.external_id FROM %s r
+		WHERE r.external_id = ANY($1) AND NOT r.deleted AND (%s)`,
+		ac.Collection.RecordsTable(), scopeSQL), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ext string
+		if err := rows.Scan(&ext); err == nil {
+			out[ext] = true
+		}
+	}
+	return out, rows.Err()
+}
+
 // applyCrossCollectionPPR runs 1-2 hop Personalized PageRank across all caller-authorized collections
-// over record_links, strictly enforcing each target collection's MandatoryFilter and egress policy.
+// over record_links, strictly enforcing each target collection's MandatoryFilter and NOT deleted
+// on every hop (never propagating PPR mass through or leaking existence of unauthorized nodes).
 func (e *Engine) applyCrossCollectionPPR(
 	ctx context.Context,
 	originCol *db.Collection,
@@ -105,6 +147,14 @@ func (e *Engine) applyCrossCollectionPPR(
 		scores[nk] += seeds[i].rrfScore
 	}
 
+	// Cache per-node authorization decisions across hops so each node is verified at most once.
+	authChecked := map[nodeKey]bool{}
+	authAllowed := map[nodeKey]bool{}
+	for _, nk := range frontier {
+		authChecked[nk] = true
+		authAllowed[nk] = true
+	}
+
 	adj := map[nodeKey][]edge{}
 	for hop := 0; hop < hops && len(frontier) > 0; hop++ {
 		// Group frontier by collection ID for indexed lookups
@@ -112,7 +162,15 @@ func (e *Engine) applyCrossCollectionPPR(
 		for _, nk := range frontier {
 			byCol[nk.colID] = append(byCol[nk.colID], nk.extID)
 		}
-		nextSet := map[nodeKey]bool{}
+		type rawEdge struct {
+			src nodeKey
+			dst nodeKey
+			w   float64
+		}
+		var hopEdges []rawEdge
+		toCheck := map[int][]string{}
+		toCheckSeen := map[nodeKey]bool{}
+
 		for cid, exts := range byCol {
 			rows, err := e.Store.Pool.Query(ctx, `
 				SELECT src_collection_id, src_external_id, dst_collection_id, dst_external_id, weight
@@ -137,13 +195,39 @@ func (e *Engine) applyCrossCollectionPPR(
 					}
 					srcK := nodeKey{colID: sc, extID: se}
 					dstK := nodeKey{colID: dc, extID: de}
-					adj[srcK] = append(adj[srcK], edge{dst: dstK, weight: w})
-					if _, known := scores[dstK]; !known {
-						nextSet[dstK] = true
+					hopEdges = append(hopEdges, rawEdge{src: srcK, dst: dstK, w: w})
+					if !authChecked[dstK] && !toCheckSeen[dstK] {
+						toCheckSeen[dstK] = true
+						toCheck[dc] = append(toCheck[dc], de)
 					}
 				}
 			}
 			rows.Close()
+		}
+
+		// Batch-authorize all newly reached destination nodes per collection before adding edges or propagating mass.
+		for dc, exts := range toCheck {
+			ac := authorized[dc]
+			allowedSet, err := e.filterAuthorizedExternalIDs(ctx, ac, exts)
+			if err != nil {
+				return err
+			}
+			for _, ext := range exts {
+				nk := nodeKey{colID: dc, extID: ext}
+				authChecked[nk] = true
+				authAllowed[nk] = allowedSet[ext]
+			}
+		}
+
+		nextSet := map[nodeKey]bool{}
+		for _, re := range hopEdges {
+			if !authAllowed[re.src] || !authAllowed[re.dst] {
+				continue
+			}
+			adj[re.src] = append(adj[re.src], edge{dst: re.dst, weight: re.w})
+			if _, known := scores[re.dst]; !known {
+				nextSet[re.dst] = true
+			}
 		}
 
 		nextScores := map[nodeKey]float64{}

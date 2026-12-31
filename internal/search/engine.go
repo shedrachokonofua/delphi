@@ -1124,10 +1124,13 @@ func (e *Engine) Search(ctx context.Context, col *db.Collection, req Request) (r
 				Text:       txt,
 				TokenCount: c.tokenCount,
 			}
-			// Pillar 1: Attach resized thumbnail for visual hits (bounded by MaxImages)
+			// Pillar 1: Attach resized thumbnail for visual hits (bounded by MaxImages).
+			// Defense-in-depth: never fetch or forward media thumbnails to an external judge unless egress is permitted.
 			if e.MediaFetcher != nil && imagesAttached < jReq.MaxImages &&
+				(!activeJudge.RequiresEgress() || col.EgressAllowed) &&
 				(c.modality == "image" || c.modality == "pdf_page") &&
-				c.mediaURI != nil && *c.mediaURI != "" {
+				c.mediaURI != nil && *c.mediaURI != "" &&
+				e.MediaFetcher.IsAllowed(*c.mediaURI) {
 				if fetched, ferr := e.MediaFetcher.Fetch(stepCtx, *c.mediaURI, "", ""); ferr == nil {
 					if norm, nmime, _, _, nerr := media.NormalizeImage(fetched.Data, fetched.MimeType, 768); nerr == nil {
 						cand.ImageDataURI = media.ToDataURI(nmime, norm)
@@ -2000,16 +2003,34 @@ func (e *Engine) applyGraphPPR(ctx context.Context, col *db.Collection, g *Graph
 	}
 	adj := map[string][]edge{}
 
+	// Compile mandatory authz scope once so every hop enforces NOT deleted + MandatoryFilter
+	// (prevents leaking edge existence or propagating PPR mass through unauthorized nodes).
+	srcScopeSQL, srcScopeArgs, err := compileHopScope(col, mandatoryFilter, "sr", 3)
+	if err != nil {
+		return err
+	}
+	dstScopeSQL, _, err := compileHopScope(col, mandatoryFilter, "dr", 3)
+	if err != nil {
+		return err
+	}
+
 	for hop := 0; hop < hops && len(frontier) > 0; hop++ {
-		rows, err := e.Store.Pool.Query(ctx, `
-			SELECT src_external_id, dst_external_id, weight
-			FROM record_links
-			WHERE src_collection_id = $1 AND dst_collection_id = $1 AND src_external_id = ANY($2)
+		args := append([]any{col.ID, frontier}, srcScopeArgs...)
+		rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
+			SELECT rl.src_external_id, rl.dst_external_id, rl.weight
+			FROM record_links rl
+			JOIN %s sr ON sr.external_id = rl.src_external_id AND NOT sr.deleted AND (%s)
+			JOIN %s dr ON dr.external_id = rl.dst_external_id AND NOT dr.deleted AND (%s)
+			WHERE rl.src_collection_id = $1 AND rl.dst_collection_id = $1 AND rl.src_external_id = ANY($2)
 			UNION ALL
-			SELECT dst_external_id, src_external_id, weight * 0.7
-			FROM record_links
-			WHERE src_collection_id = $1 AND dst_collection_id = $1 AND dst_external_id = ANY($2)`,
-			col.ID, frontier)
+			SELECT rl.dst_external_id, rl.src_external_id, rl.weight * 0.7
+			FROM record_links rl
+			JOIN %s sr ON sr.external_id = rl.dst_external_id AND NOT sr.deleted AND (%s)
+			JOIN %s dr ON dr.external_id = rl.src_external_id AND NOT dr.deleted AND (%s)
+			WHERE rl.src_collection_id = $1 AND rl.dst_collection_id = $1 AND rl.dst_external_id = ANY($2)`,
+			col.RecordsTable(), srcScopeSQL, col.RecordsTable(), dstScopeSQL,
+			col.RecordsTable(), srcScopeSQL, col.RecordsTable(), dstScopeSQL,
+		), args...)
 		if err != nil {
 			return err
 		}
