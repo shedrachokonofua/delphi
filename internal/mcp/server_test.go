@@ -71,7 +71,8 @@ func TestStatelessMCPAcrossIndependentPods(t *testing.T) {
 	var listed struct {
 		Result struct {
 			Tools []struct {
-				Name        string `json:"name"`
+				Name        string         `json:"name"`
+				InputSchema map[string]any `json:"inputSchema"`
 				Annotations *struct {
 					ReadOnlyHint    bool  `json:"readOnlyHint"`
 					DestructiveHint *bool `json:"destructiveHint"`
@@ -90,7 +91,9 @@ func TestStatelessMCPAcrossIndependentPods(t *testing.T) {
 		IdempotentHint  bool
 		OpenWorldHint   bool
 	}{}
+	schemas := map[string]map[string]any{}
 	for _, tool := range listed.Result.Tools {
+		schemas[tool.Name] = tool.InputSchema
 		if tool.Annotations == nil {
 			t.Fatalf("tool %q missing MCP annotations", tool.Name)
 		}
@@ -132,6 +135,35 @@ func TestStatelessMCPAcrossIndependentPods(t *testing.T) {
 	}
 	if len(byName) != 17 {
 		t.Fatalf("expected 17 tools, got %d", len(byName))
+	}
+
+	// Verify rank_candidates schema exposes profile and typed examples without image_uri.
+	rcSchema := schemas["rank_candidates"]
+	rcProps, _ := rcSchema["properties"].(map[string]any)
+	profSchema, ok := rcProps["profile"].(map[string]any)
+	if !ok {
+		t.Fatalf("rank_candidates inputSchema missing profile property: %v", rcProps)
+	}
+	profProps, _ := profSchema["properties"].(map[string]any)
+	for _, field := range []string{"collection", "dimensions", "context_key", "context_tags"} {
+		if _, has := profProps[field]; !has {
+			t.Fatalf("rank_candidates profile schema missing %q: %v", field, profProps)
+		}
+	}
+	prefsSchema, _ := rcProps["preferences"].(map[string]any)
+	prefsProps, _ := prefsSchema["properties"].(map[string]any)
+	for _, listField := range []string{"positive_examples", "negative_examples"} {
+		listSchema, _ := prefsProps[listField].(map[string]any)
+		itemSchema, _ := listSchema["items"].(map[string]any)
+		itemProps, _ := itemSchema["properties"].(map[string]any)
+		for _, field := range []string{"text", "attributes", "image_base64", "image_mime", "record_ref"} {
+			if _, has := itemProps[field]; !has {
+				t.Fatalf("rank_candidates %s item schema missing %q: %v", listField, field, itemProps)
+			}
+		}
+		if _, has := itemProps["image_uri"]; has {
+			t.Fatalf("rank_candidates %s item schema must not expose image_uri: %v", listField, itemProps)
+		}
 	}
 
 	// 3. tools/call hits a brand-new podC instance with zero prior handshake on podC!

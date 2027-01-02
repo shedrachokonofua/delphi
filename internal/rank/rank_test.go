@@ -1,8 +1,14 @@
 package rank
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"strings"
 	"testing"
 
@@ -10,18 +16,20 @@ import (
 )
 
 type fakeRankJudge struct {
-	name      string
-	egress    bool
-	gotReq    judge.ScoreRequest
-	failErr   error
-	omitKey   string
-	scoreMap  map[string]float64
-	probMap   map[string]float64
+	name       string
+	egress     bool
+	supportsIm bool
+	gotReq     judge.ScoreRequest
+	failErr    error
+	omitKey    string
+	scoreMap   map[string]float64
+	probMap    map[string]float64
 	calibrated bool
 }
 
 func (f *fakeRankJudge) Name() string          { return f.name }
 func (f *fakeRankJudge) RequiresEgress() bool  { return f.egress }
+func (f *fakeRankJudge) SupportsImages() bool  { return f.supportsIm }
 func (f *fakeRankJudge) Prewarm(context.Context) {}
 func (f *fakeRankJudge) Score(_ context.Context, req judge.ScoreRequest) (*judge.ScoreResponse, error) {
 	f.gotReq = req
@@ -95,7 +103,7 @@ func TestRankTransientNoCacheDealbreakersAndEgress(t *testing.T) {
 		Provider: "local_rerank",
 		Preferences: &Preferences{
 			Summary:          "matte black leather, lug sole",
-			NegativeExamples: []string{"glossy patent leather"},
+			NegativeExamples: []Example{{Text: "glossy patent leather"}},
 		},
 		Rubric: &Rubric{
 			Criteria:     []Criterion{{Name: "weatherproof", Weight: 2}, {Name: "silhouette", Weight: 1}},
@@ -177,5 +185,161 @@ func TestRankGracefulAbstention(t *testing.T) {
 	}
 	if res3.Outcome != OutcomeAbstain || !strings.Contains(res3.AbstainReason, "top_score_below_threshold") {
 		t.Fatalf("expected threshold abstention, got %+v", res3)
+	}
+}
+
+func makeTinyPNGBase64(t *testing.T, c color.RGBA) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestRankTypedExamplesVisualHonestyAndLimits(t *testing.T) {
+	pngA := makeTinyPNGBase64(t, color.RGBA{20, 20, 20, 255})
+	pngB := makeTinyPNGBase64(t, color.RGBA{200, 20, 20, 255})
+
+	// 1. Legacy plain string examples and typed object examples both decode cleanly; image_uri is rejected.
+	var prefs Preferences
+	if err := json.Unmarshal([]byte(`{
+		"positive_examples": ["matte chelsea", {"text": "vibram lug", "attributes": {"sole": "lug"}}],
+		"negative_examples": ["patent leather"]
+	}`), &prefs); err != nil {
+		t.Fatalf("decode mixed legacy/typed examples: %v", err)
+	}
+	if len(prefs.PositiveExamples) != 2 || prefs.PositiveExamples[0].Text != "matte chelsea" || prefs.PositiveExamples[1].Attributes["sole"] != "lug" {
+		t.Fatalf("unexpected decoded positive examples: %+v", prefs.PositiveExamples)
+	}
+	var bad Example
+	if err := json.Unmarshal([]byte(`{"text":"sneaker","image_uri":"https://evil.example/x.png"}`), &bad); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("expected ErrBadRequest for example image_uri, got %v", err)
+	}
+
+	// 2. Non-visual judge never claims visual comparison even when candidate and example images are supplied.
+	textOnly := &fakeRankJudge{name: "local_rerank", supportsIm: false, scoreMap: map[string]float64{"c1": 0.8}}
+	resNoVis, err := NewEngine(nil, textOnly).Rank(context.Background(), Request{
+		Preferences: &Preferences{
+			PositiveExamples: []Example{{Text: "black boot", ImageBase64: pngA, ImageMime: "image/png"}},
+		},
+		Candidates: []Candidate{{ID: "c1", Text: "boot", ImageBase64: pngB, ImageMime: "image/png"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resNoVis.VisualEvidenceUsed || !strings.Contains(resNoVis.VisualNote, "does not support image") {
+		t.Fatalf("expected honest non-visual note, got used=%v note=%q", resNoVis.VisualEvidenceUsed, resNoVis.VisualNote)
+	}
+	if textOnly.gotReq.QueryImageDataURI != "" {
+		t.Fatal("non-visual judge must not receive QueryImageDataURI")
+	}
+
+	// 3. Visual judge receives first positive image as QueryImageDataURI; extra positive and negative images
+	// are skipped honestly instead of consuming budget or overclaiming visual comparison.
+	visJudge := &fakeRankJudge{name: "local_rerank", supportsIm: true, scoreMap: map[string]float64{"c1": 0.9}}
+	resVis, err := NewEngine(nil, visJudge).Rank(context.Background(), Request{
+		Preferences: &Preferences{
+			PositiveExamples: []Example{
+				{Text: "liked black", Attributes: map[string]string{"color": "black"}, ImageBase64: pngA, ImageMime: "image/png"},
+				{Text: "second liked", ImageBase64: pngB, ImageMime: "image/png"},
+			},
+			NegativeExamples: []Example{
+				{Text: "disliked glossy", ImageBase64: pngB, ImageMime: "image/png"},
+			},
+		},
+		Candidates: []Candidate{{ID: "c1", Text: "chelsea", ImageBase64: pngA, ImageMime: "image/png"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resVis.VisualEvidenceUsed || !strings.HasPrefix(visJudge.gotReq.QueryImageDataURI, "data:image/") {
+		t.Fatalf("expected visual evidence used with QueryImageDataURI, got used=%v note=%q", resVis.VisualEvidenceUsed, resVis.VisualNote)
+	}
+	if !strings.Contains(resVis.VisualNote, "1 candidate image(s) and 1 reference example image(s)") || !strings.Contains(resVis.VisualNote, "2 negative or extra") {
+		t.Fatalf("expected honest skipped-example visual note, got %q", resVis.VisualNote)
+	}
+	if !strings.Contains(visJudge.gotReq.Criteria, "color=black") || !strings.Contains(visJudge.gotReq.Criteria, "disliked glossy") {
+		t.Fatalf("expected example attributes and text in criteria, got %q", visJudge.gotReq.Criteria)
+	}
+	foundSkipped := false
+	for _, leg := range resVis.Coverage.DegradedLegs {
+		if leg == "extra_example_image_skipped" {
+			foundSkipped = true
+		}
+	}
+	if !foundSkipped {
+		t.Fatalf("expected extra_example_image_skipped degraded leg, got %v", resVis.Coverage.DegradedLegs)
+	}
+
+	// 4. Shared MaxImagesPerReq=16 budget covers positive example image (1) + 15 candidate images; 16th candidate hits budget.
+	cands := make([]Candidate, 16)
+	scores := map[string]float64{}
+	for i := range cands {
+		id := "c" + string(rune('a'+i))
+		cands[i] = Candidate{ID: id, Text: "item " + id, ImageBase64: pngA, ImageMime: "image/png"}
+		scores[id] = 0.5
+	}
+	budgetJudge := &fakeRankJudge{name: "local_rerank", supportsIm: true, scoreMap: scores}
+	resBudget, err := NewEngine(nil, budgetJudge).Rank(context.Background(), Request{
+		Preferences: &Preferences{PositiveExamples: []Example{{Text: "ref", ImageBase64: pngB, ImageMime: "image/png"}}},
+		Candidates:  cands,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBudget := false
+	for _, leg := range resBudget.Coverage.DegradedLegs {
+		if leg == "image_budget_exceeded" {
+			foundBudget = true
+		}
+	}
+	if !foundBudget || !strings.Contains(resBudget.VisualNote, "15 candidate image(s) and 1 reference example image(s)") {
+		t.Fatalf("expected shared 16-image budget cap (15 cand + 1 ex), got note=%q legs=%v", resBudget.VisualNote, resBudget.Coverage.DegradedLegs)
+	}
+
+	// 5. Negative example image alone without candidate images never claims visual comparison.
+	negOnlyJudge := &fakeRankJudge{name: "local_rerank", supportsIm: true, scoreMap: map[string]float64{"c1": 0.6}}
+	resNegImg, err := NewEngine(nil, negOnlyJudge).Rank(context.Background(), Request{
+		Preferences: &Preferences{NegativeExamples: []Example{{Text: "bad", ImageBase64: pngB, ImageMime: "image/png"}}},
+		Candidates:  []Candidate{{ID: "c1", Text: "boot"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resNegImg.VisualEvidenceUsed || negOnlyJudge.gotReq.QueryImageDataURI != "" || !strings.Contains(resNegImg.VisualNote, "not supported") {
+		t.Fatalf("expected negative-only example image not to claim visual scoring, got used=%v note=%q", resNegImg.VisualEvidenceUsed, resNegImg.VisualNote)
+	}
+
+	// 6. Profile validation: missing collection, unauthenticated caller, and unavailable store.
+	if _, err := NewEngine(nil, textOnly).Rank(context.Background(), Request{
+		Profile:    &ProfileRef{Collection: ""},
+		Candidates: []Candidate{{ID: "c1", Text: "a"}},
+	}); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("expected ErrBadRequest for empty profile.collection, got %v", err)
+	}
+	if _, err := NewEngine(nil, textOnly).Rank(context.Background(), Request{
+		Profile:    &ProfileRef{Collection: "closet"},
+		Candidates: []Candidate{{ID: "c1", Text: "a"}},
+	}); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("expected ErrBadRequest for unauthenticated profile request, got %v", err)
+	}
+	resUnavail, err := NewEngine(nil, textOnly).Rank(context.Background(), Request{
+		Profile:    &ProfileRef{Collection: "closet"},
+		Issuer:     "iss",
+		Subject:    "sub",
+		Candidates: []Candidate{{ID: "c1", Text: "a"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resUnavail.ProfileCoverage == nil || resUnavail.ProfileCoverage.MissingReason != "profile_unavailable" || resUnavail.Outcome != OutcomeDegraded {
+		t.Fatalf("expected degraded profile_unavailable, got %+v", resUnavail)
 	}
 }

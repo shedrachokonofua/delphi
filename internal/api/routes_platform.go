@@ -1856,6 +1856,14 @@ func (s *Server) registerPlatformRoutes(humaAPI huma.API) {
 			}
 			// Fail closed: uncollected transient ranking grants external model egress strictly to global admins.
 			req.CallerCanEgress = p.IsAdmin
+			req.Issuer, req.Subject = p.Issuer, p.Subject
+		}
+		req.ResolveCollection = func(c context.Context, colName string) (*db.Collection, *filter.Node, error) {
+			col, dec, err := s.resolveCollectionAccess(c, colName, "read")
+			if err != nil {
+				return nil, nil, err
+			}
+			return col, dec.MandatoryFilter, nil
 		}
 		res, err := s.Rank.Rank(ctx, req)
 		if err != nil {

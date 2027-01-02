@@ -204,6 +204,7 @@ func main() {
 	evalSvc := eval.NewService(store, eng)
 	recEng := recommend.NewEngine(store, localJudge, decisionJudge, geminiJudge, jevJudge)
 	rankEng := rank.NewEngine(mediaFetcher, localJudge, decisionJudge, geminiJudge, jevJudge)
+	rankEng.Store = store
 	sqlExec := sqlquery.NewExecutor(store, eng)
 	sqlExec.Metrics = reg
 	sqlExec.Logger = logger

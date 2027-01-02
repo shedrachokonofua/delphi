@@ -749,7 +749,8 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	type rankCandidatesInput struct {
 		Query        string             `json:"query,omitempty" jsonschema:"Decision query describing what to pick."`
 		Candidates   []rank.Candidate   `json:"candidates" jsonschema:"Transient unindexed candidates (text, images, structured attributes; max 128). Never persisted."`
-		Preferences  *rank.Preferences  `json:"preferences,omitempty" jsonschema:"Caller-supplied personal preferences and positive/negative examples."`
+		Preferences  *rank.Preferences  `json:"preferences,omitempty" jsonschema:"Caller-supplied personal preferences and positive/negative examples (strings or typed objects with text, attributes, image_base64, image_mime, or record_ref)."`
+		Profile      *rank.ProfileRef   `json:"profile,omitempty" jsonschema:"Optional scoped feedback profile pulled server-side from an authorized Delphi collection (defaults to dimension=taste; excludes context_open/relevance)."`
 		Rubric       *rank.Rubric       `json:"rubric,omitempty" jsonschema:"Weighted rubric criteria and deterministic attribute dealbreakers."`
 		Provider     string             `json:"provider,omitempty" jsonschema:"Ranking provider (defaults to local_rerank)."`
 		EgressPolicy string             `json:"egress_policy,omitempty" jsonschema:"local_only (default) or allow_external (requires global admin)."`
@@ -769,6 +770,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 			return nil, nil, fmt.Errorf("transient ranking engine not configured")
 		}
 		callerCanEgress := false
+		iss, sub := "", ""
 		if authz == nil {
 			callerCanEgress = true
 		} else {
@@ -777,21 +779,39 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 				return nil, nil, auth.ErrUnauthenticated
 			}
 			callerCanEgress = p.IsAdmin
+			iss, sub = p.Issuer, p.Subject
 		}
 		res, err := rankEng.Rank(ctx, rank.Request{
 			Query:           in.Query,
 			Candidates:      in.Candidates,
 			Preferences:     in.Preferences,
+			Profile:         in.Profile,
 			Rubric:          in.Rubric,
 			Provider:        in.Provider,
 			EgressPolicy:    in.EgressPolicy,
 			CallerCanEgress: callerCanEgress,
-			Limit:           in.Limit,
-			DeadlineMs:      in.DeadlineMs,
-			MaxTokens:       in.MaxTokens,
-			AbstainBelow:    in.AbstainBelow,
-			MinMargin:       in.MinMargin,
-			OnFailure:       in.OnFailure,
+			Issuer:          iss,
+			Subject:         sub,
+			ResolveCollection: func(c context.Context, colName string) (*db.Collection, *filter.Node, error) {
+				if store == nil {
+					return nil, nil, fmt.Errorf("collection store not configured")
+				}
+				col, err := store.GetCollection(c, colName)
+				if err != nil {
+					return nil, nil, err
+				}
+				dec, err := resolveRead(c, col)
+				if err != nil {
+					return nil, nil, err
+				}
+				return col, dec.MandatoryFilter, nil
+			},
+			Limit:        in.Limit,
+			DeadlineMs:   in.DeadlineMs,
+			MaxTokens:    in.MaxTokens,
+			AbstainBelow: in.AbstainBelow,
+			MinMargin:    in.MinMargin,
+			OnFailure:    in.OnFailure,
 		})
 		if err != nil {
 			return nil, nil, err

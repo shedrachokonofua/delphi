@@ -11,6 +11,7 @@ import (
 
 	pgvector "github.com/pgvector/pgvector-go"
 	"github.com/shedrachokonofua/delphi/internal/db"
+	"github.com/shedrachokonofua/delphi/internal/feedbackprofile"
 	"github.com/shedrachokonofua/delphi/internal/filter"
 	"github.com/shedrachokonofua/delphi/internal/ingest"
 	"github.com/shedrachokonofua/delphi/internal/judge"
@@ -55,13 +56,16 @@ type Item struct {
 }
 
 type RecommendResult struct {
-	Collection    string              `json:"collection"`
-	Items         []Item              `json:"items" nullable:"false"`
-	PositiveSeeds int                 `json:"positive_seeds"`
-	NegativeSeeds int                 `json:"negative_seeds"`
-	RubricApplied bool                `json:"rubric_applied"`
-	Coverage      db.SemanticCoverage `json:"coverage"`
-	TimingTotalMs int                 `json:"timing_total_ms"`
+	Collection      string                     `json:"collection"`
+	Items           []Item                     `json:"items" nullable:"false"`
+	PositiveSeeds   int                        `json:"positive_seeds"`
+	NegativeSeeds   int                        `json:"negative_seeds"`
+	RubricApplied   bool                       `json:"rubric_applied"`
+	ProfileRevision string                     `json:"profile_revision,omitempty"`
+	ProfileCoverage *feedbackprofile.Coverage  `json:"profile_coverage,omitempty"`
+	ProfileEvidence []feedbackprofile.Evidence `json:"profile_evidence,omitempty"`
+	Coverage        db.SemanticCoverage        `json:"coverage"`
+	TimingTotalMs   int                        `json:"timing_total_ms"`
 }
 
 type Engine struct {
@@ -99,58 +103,25 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 	posIDs := append([]string{}, req.PositiveExternalIDs...)
 	negIDs := append([]string{}, req.NegativeExternalIDs...)
 
-	// Optionally merge durable user preference signals strictly filtered by dimension
-	// (default: "taste" only; NEVER retrieval activity like context_open/cite/click/read),
-	// active non-retracted status, expiration, and optional context tags/key.
+	// Optionally merge durable user preference signals via the shared,
+	// visibility-checked feedback profile loader (default: "taste" only; NEVER
+	// context_open unless relevance is requested; DB errors are surfaced).
+	var prof *feedbackprofile.Profile
 	if req.UseFeedbackProfile && req.Issuer != "" && req.Subject != "" {
-		dims := req.Dimensions
-		if len(dims) == 0 {
-			dims = []string{"taste"}
+		var perr error
+		prof, perr = feedbackprofile.Load(ctx, e.Store, col, feedbackprofile.Request{
+			Issuer:          req.Issuer,
+			Subject:         req.Subject,
+			Dimensions:      req.Dimensions,
+			ContextKey:      req.ContextKey,
+			ContextTags:     req.ContextTags,
+			MandatoryFilter: req.MandatoryFilter,
+		})
+		if perr != nil {
+			return nil, perr
 		}
-		allowRelevance := false
-		for _, d := range dims {
-			if d == "relevance" {
-				allowRelevance = true
-			}
-		}
-		fbArgs := []any{req.Issuer, req.Subject, col.ID, dims}
-		fbWhere := `
-			issuer = $1 AND subject = $2 AND collection_id = $3
-			AND retracted_at IS NULL
-			AND (expires_at IS NULL OR expires_at > now())
-			AND dimension = ANY($4)`
-		if !allowRelevance {
-			fbWhere += ` AND action <> 'context_open'`
-		}
-		if len(req.ContextTags) > 0 {
-			fbArgs = append(fbArgs, req.ContextTags)
-			fbWhere += fmt.Sprintf(` AND context_tags && $%d::text[]`, len(fbArgs))
-		}
-		if req.ContextKey != "" {
-			fbArgs = append(fbArgs, req.ContextKey)
-			fbWhere += fmt.Sprintf(` AND context_key = $%d`, len(fbArgs))
-		}
-		rows, err := e.Store.Pool.Query(ctx, fmt.Sprintf(`
-			SELECT record_external_id, sum(weight) AS w
-			FROM feedback_events
-			WHERE %s
-			GROUP BY record_external_id
-			ORDER BY max(created_at) DESC
-			LIMIT 50`, fbWhere), fbArgs...)
-		if err == nil {
-			for rows.Next() {
-				var ext string
-				var w float64
-				if err := rows.Scan(&ext, &w); err == nil {
-					if w > 0 {
-						posIDs = append(posIDs, ext)
-					} else if w < 0 {
-						negIDs = append(negIDs, ext)
-					}
-				}
-			}
-			rows.Close()
-		}
+		posIDs = append(posIDs, prof.PositiveIDs...)
+		negIDs = append(negIDs, prof.NegativeIDs...)
 	}
 
 	if len(posIDs) == 0 {
@@ -484,7 +455,7 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 	}
 	cov.Finalize()
 
-	return &RecommendResult{
+	out := &RecommendResult{
 		Collection:    col.Name,
 		Items:         items,
 		PositiveSeeds: len(posVecs),
@@ -492,7 +463,14 @@ func (e *Engine) Recommend(ctx context.Context, col *db.Collection, req Request)
 		RubricApplied: rubricApplied,
 		Coverage:      cov,
 		TimingTotalMs: int(time.Since(t0).Milliseconds()),
-	}, nil
+	}
+	if prof != nil {
+		out.ProfileRevision = prof.Revision
+		pc := prof.Coverage
+		out.ProfileCoverage = &pc
+		out.ProfileEvidence = prof.Evidence
+	}
+	return out, nil
 }
 
 func (e *Engine) loadRecordVectors(ctx context.Context, col *db.Collection, extIDs []string, mandatory *filter.Node) ([][]float32, error) {
