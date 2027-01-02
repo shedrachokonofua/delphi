@@ -59,15 +59,79 @@ func TestStatelessMCPAcrossIndependentPods(t *testing.T) {
 		t.Fatalf("podB tools/list failed: status=%d body=%s", listRec.Code, listRec.Body.String())
 	}
 	body := listRec.Body.String()
-	for _, tool := range []string{
+	jsonLine := body
+	if strings.Contains(body, "data:") {
+		for _, line := range strings.Split(body, "\n") {
+			if strings.HasPrefix(line, "data:") {
+				jsonLine = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				break
+			}
+		}
+	}
+	var listed struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				Annotations *struct {
+					ReadOnlyHint    bool  `json:"readOnlyHint"`
+					DestructiveHint *bool `json:"destructiveHint"`
+					IdempotentHint  bool  `json:"idempotentHint"`
+					OpenWorldHint   *bool `json:"openWorldHint"`
+				} `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(jsonLine), &listed); err != nil {
+		t.Fatalf("decode tools/list response: %v body=%s", err, body)
+	}
+	byName := map[string]struct {
+		ReadOnlyHint    bool
+		DestructiveHint bool
+		IdempotentHint  bool
+		OpenWorldHint   bool
+	}{}
+	for _, tool := range listed.Result.Tools {
+		if tool.Annotations == nil {
+			t.Fatalf("tool %q missing MCP annotations", tool.Name)
+		}
+		if tool.Annotations.DestructiveHint == nil || tool.Annotations.OpenWorldHint == nil {
+			t.Fatalf("tool %q missing explicit destructiveHint/openWorldHint", tool.Name)
+		}
+		byName[tool.Name] = struct {
+			ReadOnlyHint    bool
+			DestructiveHint bool
+			IdempotentHint  bool
+			OpenWorldHint   bool
+		}{
+			ReadOnlyHint:    tool.Annotations.ReadOnlyHint,
+			DestructiveHint: *tool.Annotations.DestructiveHint,
+			IdempotentHint:  tool.Annotations.IdempotentHint,
+			OpenWorldHint:   *tool.Annotations.OpenWorldHint,
+		}
+	}
+	wantRead := []string{
 		"list_collections", "search", "get_record", "get_context", "pack_context",
 		"sql_schema", "sql_query", "match_field", "rank_candidates",
-		"recommend", "collection_coverage", "record_feedback", "retract_feedback",
+		"recommend", "collection_coverage",
 		"list_changes", "graph_neighbors", "graph_path", "graph_subgraph",
-	} {
-		if !strings.Contains(body, tool) {
-			t.Fatalf("expected tool %q in stateless tools/list response: %s", tool, body)
+	}
+	for _, name := range wantRead {
+		got, ok := byName[name]
+		if !ok {
+			t.Fatalf("expected tool %q in stateless tools/list response: %s", name, body)
 		}
+		if !got.ReadOnlyHint || got.DestructiveHint || !got.IdempotentHint || got.OpenWorldHint {
+			t.Fatalf("tool %q annotations mismatch: got=%+v", name, got)
+		}
+	}
+	if got, ok := byName["record_feedback"]; !ok || got.ReadOnlyHint || got.DestructiveHint || !got.IdempotentHint || got.OpenWorldHint {
+		t.Fatalf("record_feedback annotations mismatch: ok=%v got=%+v", ok, got)
+	}
+	if got, ok := byName["retract_feedback"]; !ok || got.ReadOnlyHint || !got.DestructiveHint || !got.IdempotentHint || got.OpenWorldHint {
+		t.Fatalf("retract_feedback annotations mismatch: ok=%v got=%+v", ok, got)
+	}
+	if len(byName) != 17 {
+		t.Fatalf("expected 17 tools, got %d", len(byName))
 	}
 
 	// 3. tools/call hits a brand-new podC instance with zero prior handshake on podC!

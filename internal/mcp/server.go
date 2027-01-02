@@ -103,11 +103,16 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 		Version: "0.1.0",
 	}, nil)
 	srv.AddReceivingMiddleware(traceTools)
+	boolPtr := func(v bool) *bool { return &v }
+	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: boolPtr(false), IdempotentHint: true, OpenWorldHint: boolPtr(false)}
+	writeFeedback := &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), IdempotentHint: true, OpenWorldHint: boolPtr(false)}
+	retractFeedback := &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: true, OpenWorldHint: boolPtr(false)}
 
 	type listInput struct{}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_collections",
 		Description: "List Delphi search collections the caller is authorized to read, with field schemas, profiles, and write watermarks.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ listInput) (*mcp.CallToolResult, any, error) {
 		readable, err := listReadable(ctx)
 		if err != nil {
@@ -209,6 +214,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search",
 		Description: "Search one or multiple authorized Delphi collections using hybrid BM25 + multimodal semantic retrieval + optional cross-collection graph boost, MMR diversity, inline neighbor expansion, and stance summary.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
 		lim := in.Limit
 		if lim <= 0 {
@@ -416,6 +422,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_record",
 		Description: "Fetch full record text, metadata, and provenance by (collection, external_id) for grounding after search.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getRecordInput) (*mcp.CallToolResult, any, error) {
 		col, err := store.GetCollection(ctx, in.Collection)
 		if err != nil {
@@ -450,6 +457,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_context",
 		Description: "Assemble tree-aware surrounding chunks and parent document headers fitted to max_tokens with strict passage resolution and optional version/hash fences.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getContextInput) (*mcp.CallToolResult, any, error) {
 		col, err := store.GetCollection(ctx, in.Collection)
 		if err != nil {
@@ -525,6 +533,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "pack_context",
 		Description: "Batch-assemble and deduplicate surrounding chunks and parent context for multiple ranked search hits in one roundtrip with strict passage resolution and version fences.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in packContextInput) (*mcp.CallToolResult, any, error) {
 		col, err := store.GetCollection(ctx, in.Collection)
 		if err != nil {
@@ -593,6 +602,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "sql_schema",
 		Description: "Inspect virtual SQL tables, columns, types, and example queries (including delphi_score(...) hybrid search macros) available to the caller.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sqlSchemaInput) (*mcp.CallToolResult, any, error) {
 		var info sqlquery.SchemaInfo
 		if in.Collection != "" {
@@ -633,6 +643,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "sql_query",
 		Description: "Run safe read-only analytical PostgreSQL SELECT/WITH queries over authorized Delphi collections (with aggregations, window functions, CTEs, JOINs, and delphi_score(...) hybrid search macros).",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sqlQueryInput) (*mcp.CallToolResult, any, error) {
 		readable, err := listReadable(ctx)
 		if err != nil {
@@ -697,6 +708,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "match_field",
 		Description: "Field-scoped fuzzy lexical matching, autocomplete, and canonical entity resolution across indexed record metadata and aliases.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in matchFieldInput) (*mcp.CallToolResult, any, error) {
 		col, err := store.GetCollection(ctx, in.Collection)
 		if err != nil {
@@ -751,6 +763,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "rank_candidates",
 		Description: "Statelessly rank arbitrary unindexed candidates (text, images, structured attributes) against personal preferences and a typed rubric. Zero persistence, NoCache=true, explicit egress controls, per-item scores/uncertainty/explanations, and graceful abstention.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in rankCandidatesInput) (*mcp.CallToolResult, any, error) {
 		if rankEng == nil {
 			return nil, nil, fmt.Errorf("transient ranking engine not configured")
@@ -810,6 +823,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "recommend",
 		Description: "Generate personalized recommendations from seed records and/or the caller's dimensional taste profile with MMR diversity, novelty, optional taste rubric scoring, and honest coverage.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recommendInput) (*mcp.CallToolResult, any, error) {
 		if recEng == nil {
 			return nil, nil, fmt.Errorf("recommendation engine not configured")
@@ -867,6 +881,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "collection_coverage",
 		Description: "Inspect collection freshness, record/passage totals, embedded/unembedded counts, and pending/failed embed jobs.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in coverageInput) (*mcp.CallToolResult, any, error) {
 		col, err := store.GetCollection(ctx, in.Collection)
 		if err != nil {
@@ -917,6 +932,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "record_feedback",
 		Description: "Explicitly record permissioned, dimensional user feedback (relevance, taste, intent, outcome) with optional context tags, expiration, and atomic correction via supersedes_id.",
+		Annotations: writeFeedback,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recordFeedbackInput) (*mcp.CallToolResult, any, error) {
 		if evalSvc == nil {
 			return nil, nil, fmt.Errorf("feedback service not configured")
@@ -983,6 +999,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "retract_feedback",
 		Description: "Undo a previously recorded feedback event owned by the authenticated caller while keeping audit history.",
+		Annotations: retractFeedback,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in retractFeedbackInput) (*mcp.CallToolResult, any, error) {
 		if evalSvc == nil {
 			return nil, nil, fmt.Errorf("feedback service not configured")
@@ -1010,6 +1027,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_changes",
 		Description: "Read the permission-aware, cursor-resumable change feed for a collection (including derived_updated and rubric_invalidated events).",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listChangesInput) (*mcp.CallToolResult, any, error) {
 		if changesSvc == nil {
 			return nil, nil, fmt.Errorf("change feed service not configured")
@@ -1055,6 +1073,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "graph_neighbors",
 		Description: "Explore incoming/outgoing/both neighbors and backlinks for a record with edge provenance evidence and per-hop permission enforcement.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in graph.NeighborsRequest) (*mcp.CallToolResult, any, error) {
 		if graphSvc == nil {
 			return nil, nil, fmt.Errorf("graph service not configured")
@@ -1076,6 +1095,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "graph_path",
 		Description: "Find the shortest bounded path (<=4 hops) between two records with edge provenance evidence and per-hop permission enforcement.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in graph.PathRequest) (*mcp.CallToolResult, any, error) {
 		if graphSvc == nil {
 			return nil, nil, fmt.Errorf("graph service not configured")
@@ -1097,6 +1117,7 @@ func NewHandlerWithExtras(store *db.Store, authz *auth.Authorizer, ing *ingest.S
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "graph_subgraph",
 		Description: "Extract a bounded visualization subgraph around seed records with edge provenance evidence, truncation status, and honest coverage.",
+		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in graph.SubgraphRequest) (*mcp.CallToolResult, any, error) {
 		if graphSvc == nil {
 			return nil, nil, fmt.Errorf("graph service not configured")
