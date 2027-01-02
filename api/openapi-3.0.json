@@ -632,6 +632,46 @@
         ],
         "type": "object"
       },
+      "Coverage": {
+        "additionalProperties": false,
+        "properties": {
+          "applied_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "excluded_visibility": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "limit": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "missing_reason": {
+            "type": "string"
+          },
+          "negative_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "positive_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "applied_count",
+          "positive_count",
+          "negative_count",
+          "excluded_visibility",
+          "truncated",
+          "limit"
+        ],
+        "type": "object"
+      },
       "CoverageStats": {
         "additionalProperties": false,
         "properties": {
@@ -1351,6 +1391,73 @@
           "event_kind",
           "occurred_at"
         ],
+        "type": "object"
+      },
+      "Evidence": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "context_key": {
+            "type": "string"
+          },
+          "context_tags": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "dimension": {
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "interaction_id": {
+            "type": "string"
+          },
+          "weight": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "interaction_id",
+          "collection",
+          "external_id",
+          "dimension",
+          "action",
+          "weight"
+        ],
+        "type": "object"
+      },
+      "Example": {
+        "additionalProperties": false,
+        "properties": {
+          "attributes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "image_base64": {
+            "type": "string"
+          },
+          "image_mime": {
+            "type": "string"
+          },
+          "record_ref": {
+            "$ref": "#/components/schemas/RecordRef"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "ExecutionInfo": {
@@ -3940,7 +4047,7 @@
           },
           "negative_examples": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Example"
             },
             "maxItems": 12,
             "nullable": true,
@@ -3948,7 +4055,7 @@
           },
           "positive_examples": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Example"
             },
             "maxItems": 12,
             "nullable": true,
@@ -3958,6 +4065,40 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "ProfileRef": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "context_key": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "context_tags": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "nullable": true,
+            "type": "array"
+          },
+          "dimensions": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "nullable": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "collection"
+        ],
         "type": "object"
       },
       "QueryMediaInput": {
@@ -4267,6 +4408,19 @@
           "positive_seeds": {
             "format": "int64",
             "type": "integer"
+          },
+          "profile_coverage": {
+            "$ref": "#/components/schemas/Coverage"
+          },
+          "profile_evidence": {
+            "items": {
+              "$ref": "#/components/schemas/Evidence"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "profile_revision": {
+            "type": "string"
           },
           "rubric_applied": {
             "type": "boolean"
@@ -4679,6 +4833,26 @@
         ],
         "type": "object"
       },
+      "RecordRef": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "external_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "external_id"
+        ],
+        "type": "object"
+      },
       "RecordResult": {
         "additionalProperties": false,
         "properties": {
@@ -5032,6 +5206,9 @@
           "preferences": {
             "$ref": "#/components/schemas/Preferences"
           },
+          "profile": {
+            "$ref": "#/components/schemas/ProfileRef"
+          },
           "provider": {
             "type": "string"
           },
@@ -5089,12 +5266,31 @@
           "persisted": {
             "type": "boolean"
           },
+          "profile_coverage": {
+            "$ref": "#/components/schemas/Coverage"
+          },
+          "profile_evidence": {
+            "items": {
+              "$ref": "#/components/schemas/Evidence"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "profile_revision": {
+            "type": "string"
+          },
           "provider": {
             "type": "string"
           },
           "timing_ms": {
             "format": "int64",
             "type": "integer"
+          },
+          "visual_evidence_used": {
+            "type": "boolean"
+          },
+          "visual_note": {
+            "type": "string"
           }
         },
         "required": [
@@ -5103,6 +5299,7 @@
           "egress_used",
           "calibration_state",
           "persisted",
+          "visual_evidence_used",
           "items",
           "coverage",
           "timing_ms"
